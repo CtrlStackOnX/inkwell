@@ -747,6 +747,156 @@ __global__ void __launch_bounds__(128) inkwell_exl3_gemm_dp4a_wide_core(
     }
 }
 
+
+// 128-row wide dense INT8 core for large prefill batches.  Eight warps decode
+// four column tiles from two consecutive K tiles in parallel, then all warps
+// compute both tiles; compared with the 64-row core this halves weight-decode
+// work per dp4a while preserving the same per-128 integer accumulation order.
+__global__ void __launch_bounds__(256) inkwell_exl3_gemm_dp4a_wide128_core(
+        const uint32_t* __restrict__ trel,
+        const int32_t* __restrict__ xq, const float* __restrict__ xscale,
+        const float* __restrict__ rowsum, float* __restrict__ y,
+        int M, int tk, int tn, int ka, int hk) {
+    constexpr int BM = 128, BN = 64, RM = 4, RN = 8;
+    constexpr int NTILE = BN / 16;
+    const int tid = threadIdx.x;
+    const int m0 = blockIdx.y * BM;
+    const int tn0 = blockIdx.x * NTILE;
+    const int w = pf_rbits_words(ka, hk);
+    const int r_bits = hk ? 256 * ka + 128 : 256 * ka;
+    const int nw = r_bits >> 5;
+    const float KINV = __half2float(__ushort_as_half(0x1eee));
+    const float KOFF_C = 1024.f * KINV + __half2float(__ushort_as_half(0xc931)) + 512.f * KINV;
+    const int kb = tk >> 3;
+
+    __shared__ __align__(16) uint32_t Ws[2][8][BN + 4];
+    __shared__ __align__(16) int32_t Xs[2][8][BM + 4];
+
+    const int wid = tid >> 5;
+    const int dtile = wid & 3;
+    const int dh = wid >> 2;
+    const int du = tid & 31;
+    const int dc = du >> 1;
+    const int dm = du & 1;
+    PfDecodePlan plan[2];
+#pragma unroll
+    for (int z = 0; z < 2; ++z) {
+        const int dmz = dm + 2 * z;
+        const int i0 = 32 * (dc & 7) + 8 * dmz + 4 * (dc >> 3);
+        plan[z] = pf_decode_plan(i0, ka, hk, r_bits, nw);
+    }
+
+    const int ty = tid >> 3;
+    const int tx = tid & 7;
+    float acc[RM][RN];
+    int iacc[RM][RN];
+#pragma unroll
+    for (int im = 0; im < RM; ++im)
+#pragma unroll
+        for (int in = 0; in < RN; ++in) {
+            acc[im][in] = 0.f;
+            iacc[im][in] = 0;
+        }
+
+    uint4 xreg[2] = {make_uint4(0u, 0u, 0u, 0u), make_uint4(0u, 0u, 0u, 0u)};
+    uint32_t ringv = 0u;
+    auto load_tile = [&](int tk0) {
+        const int tn_i = tn0 + dtile;
+#pragma unroll
+        for (int h = 0; h < 2; ++h) {
+            const int tk_i = tk0 + h;
+            if (tid < BM) {
+                const int gm = m0 + tid;
+                xreg[h] = (tk_i < tk && gm < M)
+                    ? *(const uint4*)(xq + (size_t)gm * (tk * 4) + tk_i * 4)
+                    : make_uint4(0u, 0u, 0u, 0u);
+            }
+        }
+        ringv = 0u;
+        const int tk_w = tk0 + dh;
+        if (tk_w < tk && tn_i < tn && du < w)
+            ringv = __ldg(trel + ((size_t)tk_w * tn + tn_i) * (size_t)w + du);
+    };
+    auto store_tile = [&](int buf) {
+        const int tn_i = tn0 + dtile;
+        if (tid < BM) {
+            const int mm = tid;
+#pragma unroll
+            for (int h = 0; h < 2; ++h) {
+                Xs[buf][4 * h][mm] = (int32_t)xreg[h].x;
+                Xs[buf][4 * h + 1][mm] = (int32_t)xreg[h].y;
+                Xs[buf][4 * h + 2][mm] = (int32_t)xreg[h].z;
+                Xs[buf][4 * h + 3][mm] = (int32_t)xreg[h].w;
+            }
+        }
+        if (tn_i < tn) {
+            const int col = dtile * 16 + dc;
+            const int wcol = (col & 7) + (col >> 3) * 4 + ((col & 4) ? 28 : 0);
+#pragma unroll
+            for (int z = 0; z < 2; ++z) {
+                const int dmz = dm + 2 * z;
+                const uint32_t r0 = __shfl_sync(0xffffffffu, ringv, plan[z].m0w);
+                const uint32_t r1 = __shfl_sync(0xffffffffu, ringv, plan[z].m1w);
+                Ws[buf][4 * dh + dmz][wcol] = pf_decode4_words_q8(r0, r1, plan[z]);
+            }
+        }
+    };
+
+    load_tile(0);
+    store_tile(0);
+    __syncthreads();
+    for (int tk_i = 0; tk_i < tk; tk_i += 2) {
+        const int cur = (tk_i >> 1) & 1;
+        const bool have_next = tk_i + 2 < tk;
+        if (have_next) load_tile(tk_i + 2);
+#pragma unroll
+        for (int k4 = 0; k4 < 8; ++k4) {
+            const int4 xv4 = *(const int4*)&Xs[cur][k4][ty * RM];
+            const int xv[RM] = {xv4.x, xv4.y, xv4.z, xv4.w};
+            const int4 wa4 = *(const int4*)&Ws[cur][k4][tx * 4];
+            const int4 wb4 = *(const int4*)&Ws[cur][k4][32 + tx * 4];
+            const uint32_t wv[RN] = {
+                (uint32_t)wa4.x, (uint32_t)wa4.y, (uint32_t)wa4.z, (uint32_t)wa4.w,
+                (uint32_t)wb4.x, (uint32_t)wb4.y, (uint32_t)wb4.z, (uint32_t)wb4.w
+            };
+#pragma unroll
+            for (int im = 0; im < RM; ++im)
+#pragma unroll
+                for (int in = 0; in < RN; ++in)
+                    iacc[im][in] = pf_dp4a_s32_s32(xv[im], wv[in], iacc[im][in]);
+        }
+        if (((tk_i + 1) & 7) == 7) {
+            const int b128 = (tk_i + 1) >> 3;
+#pragma unroll
+            for (int im = 0; im < RM; ++im) {
+                const int gm = m0 + ty * RM + im;
+                const float sc = (gm < M) ? xscale[(size_t)gm * kb + b128] : 0.f;
+#pragma unroll
+                for (int in = 0; in < RN; ++in) {
+                    acc[im][in] = fmaf((float)iacc[im][in], sc, acc[im][in]);
+                    iacc[im][in] = 0;
+                }
+            }
+        }
+        if (have_next) store_tile(cur ^ 1);
+        __syncthreads();
+    }
+
+    const int N = tn * 16;
+#pragma unroll
+    for (int im = 0; im < RM; ++im) {
+        const int gm = m0 + ty * RM + im;
+        if (gm < M) {
+            const float off = KOFF_C * rowsum[gm];
+#pragma unroll
+            for (int in = 0; in < RN; ++in) {
+                const int gn = tn0 * 16 + tx * RN + in;
+                if (gn < N) y[(size_t)gm * N + gn] = fmaf(4.0f * KINV, acc[im][in], off);
+            }
+        }
+    }
+}
+
 // Narrow dense-tile INT8 core for small-N shapes; same arithmetic as the wide
 // core, with BM=32/BN=64 and a 4x4 register tile.
 __global__ void __launch_bounds__(128) inkwell_exl3_gemm_dp4a_narrow_core(
@@ -919,8 +1069,13 @@ extern "C" void ink_launch_exl3_gemm_smem(const void* trel, const void* suh, con
             dim3 g((tn + 3) / 4, (M + 31) / 32);
             inkwell_exl3_gemm_dp4a_narrow_core<<<g, 128, 0, st>>>((const uint32_t*)trel, xq, xscale, rowsum, t, M, tk, tn, (int)ka, (int)halfk);
         } else {
-            dim3 g((tn + 3) / 4, (M + 63) / 64);
-            inkwell_exl3_gemm_dp4a_wide_core<<<g, 128, 0, st>>>((const uint32_t*)trel, xq, xscale, rowsum, t, M, tk, tn, (int)ka, (int)halfk);
+            if ((M & 127) == 0) {
+                dim3 g((tn + 3) / 4, M / 128);
+                inkwell_exl3_gemm_dp4a_wide128_core<<<g, 256, 0, st>>>((const uint32_t*)trel, xq, xscale, rowsum, t, M, tk, tn, (int)ka, (int)halfk);
+            } else {
+                dim3 g((tn + 3) / 4, (M + 63) / 64);
+                inkwell_exl3_gemm_dp4a_wide_core<<<g, 128, 0, st>>>((const uint32_t*)trel, xq, xscale, rowsum, t, M, tk, tn, (int)ka, (int)halfk);
+            }
         }
     } else {
     dim3 gih((unsigned)(k / 128), (unsigned)M);
