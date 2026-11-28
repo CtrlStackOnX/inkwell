@@ -147,7 +147,11 @@ extern "C" {
         tau: *const f32, state: *mut f32, k_region_off: i32, v_region_off: i32,
         out: *mut f32, kvpos: *const i32, kdst: *mut c_void, vdst: *mut c_void, kvcap: i32,
         hd: i32, nh: i32, hkv: i32, nrel: i32,
-        conv_scale: f32, qk_thr: f32, rel_thr: f32, stream: *mut c_void);
+        conv_scale: f32, qk_thr: f32, rel_thr: f32,
+        sink_w: *const c_void, sink_inp: *const f32, sink_rel_bias: *const c_void,
+        sink_pos: *const c_void, sink_dnkv: *const i32,
+        sink_bias_off: i32, sink_ystride: i32, sink_nkv_static: i32, sink_ncols2: i32,
+        sink_mode: i32, sink_swa: i32, sink_rel_extent: i32, stream: *mut c_void);
     fn ink_launch_exl3_gemv_mz(trel: *const *const c_void, suh: *const *const c_void, svh: *const *const c_void, x: *const *const f32, y: *mut f32, ystride: i64, scr: *const *mut f32, k: *const i64, n: *const i64, ka: *const i64, halfk: *const i64, nz: i32, stream: *mut c_void);
     fn ink_launch_expert_wsum(dn: *const f32, w: *const f32, sd: *const f32, out: *mut f32, ncols: i64, nslots: i64, stream: *mut c_void);
     fn ink_launch_mmvq_iq2_xs_moe(wp: *const *const c_void, x: *const f32, y: *mut f32, nrows: i64, ncols: i64, x_stride: i64, nslots: i32, stream: *mut c_void);
@@ -998,10 +1002,16 @@ pub unsafe fn attn_qkvr_prep_async(proj: *const f32, nmax: i32, dynkv: *const f3
     tau: *const f32, state: *mut f32, k_region_off: i32, v_region_off: i32,
     out: *mut f32, kvpos: *const i32, kdst: *mut c_void, vdst: *mut c_void, kvcap: i32,
     hd: i32, nh: i32, hkv: i32, nrel: i32,
-    conv_scale: f32, qk_thr: f32, rel_thr: f32) {
+    conv_scale: f32, qk_thr: f32, rel_thr: f32,
+    sink_w: *const c_void, sink_inp: *const f32, sink_rel_bias: *const c_void,
+    sink_pos: *const c_void, sink_dnkv: *const i32,
+    sink_bias_off: i32, sink_ystride: i32, sink_nkv_static: i32, sink_ncols2: i32,
+    sink_mode: i32, sink_swa: i32, sink_rel_extent: i32) {
     unsafe { ink_launch_attn_qkvr_prep(proj, nmax, dynkv, kw, vw, qw, rw, tau, state,
         k_region_off, v_region_off, out, kvpos, kdst, vdst, kvcap, hd, nh, hkv, nrel,
-        conv_scale, qk_thr, rel_thr, stream()) };
+        conv_scale, qk_thr, rel_thr, sink_w, sink_inp, sink_rel_bias, sink_pos, sink_dnkv,
+        sink_bias_off, sink_ystride, sink_nkv_static, sink_ncols2,
+        sink_mode, sink_swa, sink_rel_extent, stream()) };
 }
 /// Fused L2 clip: y = (x*w) * min(1, thr/(||(x*w)|| + eps)) per column of x `[d, h]`.
 ///

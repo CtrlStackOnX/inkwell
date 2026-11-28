@@ -251,6 +251,13 @@ __device__ __forceinline__ float df_conv_channel(
     return (x3 + acc) * scale;
 }
 
+__device__ __forceinline__ float df_bf16_lo(unsigned int u) {
+    return __uint_as_float(u << 16);
+}
+__device__ __forceinline__ float df_bf16_hi(unsigned int u) {
+    return __uint_as_float(u & 0xffff0000u);
+}
+
 __global__ void __launch_bounds__(256) inkwell_attn_qkvr_prep(
         const float* __restrict__ proj, int nmax,
         const float* __restrict__ dynkv,
@@ -261,8 +268,18 @@ __global__ void __launch_bounds__(256) inkwell_attn_qkvr_prep(
         float* __restrict__ out,
         const int* __restrict__ kvpos, __half* __restrict__ kdst, __half* __restrict__ vdst,
         int kvcap, int hd, int nh, int hkv, int nrel,
-        float conv_scale, float qk_thr, float rel_thr) {
+        float conv_scale, float qk_thr, float rel_thr,
+        const __nv_bfloat16* __restrict__ sink_w,
+        const float* __restrict__ sink_inp,
+        const __nv_bfloat16* __restrict__ sink_rel_bias,
+        const int* __restrict__ sink_pos,
+        const int* __restrict__ sink_dnkv,
+        int sink_bias_off, int sink_ystride, int sink_nkv_static, int sink_ncols2,
+        int sink_mode, int sink_swa, int sink_rel_extent) {
     __shared__ __align__(16) float s_conv[128];
+    __shared__ float s_sr[16];
+    __shared__ float s_sinkbuf[32];
+    __shared__ float s_sink;
     const int b = blockIdx.x;
     const int i = threadIdx.x;
     if (b < nh) {
@@ -335,10 +352,92 @@ __global__ void __launch_bounds__(256) inkwell_attn_qkvr_prep(
             if (rw) c *= rw[(size_t)h * nrel + i];
         }
         const float f = df_clip_factor(c, rel_thr);
+        float y = 0.f;
         if (i < nrel) {
-            float y = c * f;
+            y = c * f;
             if (tau) y *= tau[0];
             out[(size_t)(nh + 2 * hkv) * hd + (size_t)h * nrel + i] = y;
+        }
+        if (!sink_w) return;
+
+        // Optional fused attn_sink_proj + relative-bias gather. The rel block
+        // for each head already owns exactly the 16 clipped r values consumed
+        // by inkwell_sink_relbias_fused; the reduction and fmaf chains below
+        // deliberately replicate that kernel operation-for-operation.
+        if (i < 32) s_sinkbuf[i] = 0.0f;
+        if (i < 16) s_sr[i] = y;
+        __syncthreads();
+
+        const __nv_bfloat162* x2 = (const __nv_bfloat162*)(sink_w + (size_t)h * (sink_ncols2 * 2));
+        const float2* y2 = (const float2*)sink_inp;
+        float sumf = 0.0f;
+        for (int col2 = i; col2 < sink_ncols2; col2 += 256) {
+            const __nv_bfloat162 tmpx = x2[col2];
+            const float2 tmpy = __ldg(&y2[col2]);
+            sumf += __bfloat162float(tmpx.x) * tmpy.x;
+            sumf += __bfloat162float(tmpx.y) * tmpy.y;
+        }
+#pragma unroll
+        for (int m = 16; m > 0; m >>= 1) sumf += __shfl_xor_sync(0xffffffffu, sumf, m);
+        s_sinkbuf[i >> 5] = sumf;
+        __syncthreads();
+        if (i < 32) {
+            sumf = s_sinkbuf[i];
+#pragma unroll
+            for (int m = 16; m > 0; m >>= 1) sumf += __shfl_xor_sync(0xffffffffu, sumf, m);
+            if (i == 0) s_sink = sumf;
+        }
+        __syncthreads();
+
+        const float sk = s_sink;
+        const float4 r0 = ((const float4*)s_sr)[0];
+        const float4 r1 = ((const float4*)s_sr)[1];
+        const float4 r2 = ((const float4*)s_sr)[2];
+        const float4 r3 = ((const float4*)s_sr)[3];
+        const int nkv = sink_dnkv ? *sink_dnkv : sink_nkv_static;
+        const int pos = (sink_mode >= 0) ? *sink_pos : 0;
+        float* kq_b = out + sink_bias_off;
+        for (int j = i; j < nkv; j += 256) {
+            int rp2;
+            if (sink_mode < 0) {
+                rp2 = __ldg(&sink_pos[j]);
+            } else if (sink_mode == 1) {
+                const int dpos = pos - j;
+                if (pos < sink_swa) {
+                    rp2 = dpos;
+                } else if ((sink_swa & (sink_swa - 1)) == 0) {
+                    rp2 = dpos & (sink_swa - 1);
+                } else {
+                    rp2 = dpos % sink_swa;
+                    if (rp2 < 0) rp2 += sink_swa;
+                }
+            } else if (sink_mode == 2) {
+                rp2 = nkv - 1 - j;
+            } else {
+                rp2 = pos - j;
+            }
+            if (sink_mode >= 0) rp2 = min(rp2, sink_rel_extent);
+            const uint4* rb = (const uint4*)(sink_rel_bias + (size_t)rp2 * 16);
+            const uint4 q0 = __ldg(&rb[0]);
+            const uint4 q1 = __ldg(&rb[1]);
+            float acc = 0.0f;
+            acc = fmaf(df_bf16_lo(q0.x), r0.x, acc);
+            acc = fmaf(df_bf16_hi(q0.x), r0.y, acc);
+            acc = fmaf(df_bf16_lo(q0.y), r0.z, acc);
+            acc = fmaf(df_bf16_hi(q0.y), r0.w, acc);
+            acc = fmaf(df_bf16_lo(q0.z), r1.x, acc);
+            acc = fmaf(df_bf16_hi(q0.z), r1.y, acc);
+            acc = fmaf(df_bf16_lo(q0.w), r1.z, acc);
+            acc = fmaf(df_bf16_hi(q0.w), r1.w, acc);
+            acc = fmaf(df_bf16_lo(q1.x), r2.x, acc);
+            acc = fmaf(df_bf16_hi(q1.x), r2.y, acc);
+            acc = fmaf(df_bf16_lo(q1.y), r2.z, acc);
+            acc = fmaf(df_bf16_hi(q1.y), r2.w, acc);
+            acc = fmaf(df_bf16_lo(q1.z), r3.x, acc);
+            acc = fmaf(df_bf16_hi(q1.z), r3.y, acc);
+            acc = fmaf(df_bf16_lo(q1.w), r3.z, acc);
+            acc = fmaf(df_bf16_hi(q1.w), r3.w, acc);
+            kq_b[(size_t)h * sink_ystride + j] = __fsub_rn(acc, sk);
         }
     }
 }
@@ -349,11 +448,19 @@ extern "C" void ink_launch_attn_qkvr_prep(
         const float* tau, float* state, int k_region_off, int v_region_off,
         float* out, const int* kvpos, void* kdst, void* vdst, int kvcap,
         int hd, int nh, int hkv, int nrel,
-        float conv_scale, float qk_thr, float rel_thr, void* stream) {
+        float conv_scale, float qk_thr, float rel_thr,
+        const void* sink_w, const float* sink_inp, const void* sink_rel_bias,
+        const void* sink_pos, const int* sink_dnkv,
+        int sink_bias_off, int sink_ystride, int sink_nkv_static, int sink_ncols2,
+        int sink_mode, int sink_swa, int sink_rel_extent, void* stream) {
     inkwell_attn_qkvr_prep<<<2 * nh + 2 * hkv, 256, 0, (cudaStream_t)stream>>>(
         proj, nmax, dynkv, kw, vw, qw, rw, tau, state, k_region_off, v_region_off,
         out, kvpos, (__half*)kdst, (__half*)vdst, kvcap, hd, nh, hkv, nrel,
-        conv_scale, qk_thr, rel_thr);
+        conv_scale, qk_thr, rel_thr,
+        (const __nv_bfloat16*)sink_w, sink_inp, (const __nv_bfloat16*)sink_rel_bias,
+        (const int*)sink_pos, sink_dnkv,
+        sink_bias_off, sink_ystride, sink_nkv_static, sink_ncols2,
+        sink_mode, sink_swa, sink_rel_extent);
 }
 
 #endif
