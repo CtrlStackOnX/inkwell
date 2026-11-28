@@ -1,4 +1,4 @@
-// exl3_gemv_v2.cuh — issue-lean EXL3 trellis GEMVs for sm_61 (Pascal).
+// exl3_gemv_pascal.cuh — issue-lean EXL3 trellis GEMVs for sm_61 (Pascal).
 //
 // Why these exist (measured; opt/ledger.md "custo real da decodificacao"): the
 // EXL3 GEMVs are bound by instructions issued (~3.7 of 4 slots/cycle), so the
@@ -35,7 +35,7 @@ __host__ __device__ constexpr bool pairable_ka(int ka, int halfk) {
 
 // bytesum(w16 * M) as float; decode = KINV*bytesum + KOFF is applied around the dot product
 __device__ __forceinline__ float bs_f32(uint32_t w16) {
-    return (float)__dp4a(w16 * 0x83DCD12Du, 0x01010101u, 0u);
+    return (float)ink_bytesum_u32(w16 * 0x83DCD12Du, 0u);
 }
 
 __device__ __forceinline__ void affine_consts(float& kinv, float& koff) {
@@ -180,10 +180,17 @@ __device__ __forceinline__ void tile_row_d4(const uint32_t* __restrict__ ring, c
         const uint4 xp4 = ((const uint4*)xq[tt])[roff >> 2 & ~3u];   // uint4 idx = g*4 (xqb has +m)
         // dp4a.s32.u32: signed int8 splat x UNSIGNED plane bytes (exact weight bytesum)
         int isum = 0;
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 610
         asm volatile("dp4a.s32.u32 %0, %1, %2, %3;" : "+r"(isum) : "r"(xp4.x), "r"(p0), "r"(0));
         asm volatile("dp4a.s32.u32 %0, %1, %2, %3;" : "+r"(isum) : "r"(xp4.y), "r"(p1), "r"(isum));
         asm volatile("dp4a.s32.u32 %0, %1, %2, %3;" : "+r"(isum) : "r"(xp4.z), "r"(p2), "r"(isum));
         asm volatile("dp4a.s32.u32 %0, %1, %2, %3;" : "+r"(isum) : "r"(xp4.w), "r"(p3), "r"(isum));
+#else
+        isum = (int)ink_bytesum_u32(p0, 0u) * (int)(int8_t)(xp4.x & 0xFFu)
+             + (int)ink_bytesum_u32(p1, 0u) * (int)(int8_t)(xp4.y & 0xFFu)
+             + (int)ink_bytesum_u32(p2, 0u) * (int)(int8_t)(xp4.z & 0xFFu)
+             + (int)ink_bytesum_u32(p3, 0u) * (int)(int8_t)(xp4.w & 0xFFu);
+#endif
         s[tt] = fmaf((float)isum, xqs[tt][gidx], s[tt]);
     }
 }

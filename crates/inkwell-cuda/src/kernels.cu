@@ -11,7 +11,7 @@
 #include <cuda_fp16.h>
 #include <cuda_bf16.h>
 #include "gpu_caps.cuh"
-#include "exl3_gemv_v2.cuh"
+#include "exl3_gemv_pascal.cuh"
 
 extern "C" int inkwell_cuda_has_dp4a(void) {
     return ink_gpu_has_dp4a() ? 1 : 0;
@@ -4236,7 +4236,7 @@ __device__ __forceinline__ uint32_t exl3_window(const uint32_t* __restrict__ rin
 
 __device__ __forceinline__ float exl3_mul1(uint32_t w) {
     w *= 0x83DCD12Du;
-    const uint32_t s = __dp4a(w, 0x01010101u, 0x6400u); // bytesum + fp16 bits 0x6400
+    const uint32_t s = ink_bytesum_u32(w, 0x6400u); // bytesum + fp16 bits 0x6400
     const __half h = __ushort_as_half((uint16_t)s);
     // fp32 fma + single fp16 rounding == __hfma(h, k_inv, k_bias) exactly
     const float hf = __half2float(h);
@@ -4480,8 +4480,12 @@ __global__ void inkwell_exl3_gemv_dp4a_x8(const uint32_t* __restrict__ trel,
                     const uint64_t v = ((uint64_t)rg[b * 80 + (wi & 127)] << 32)
                                      | (uint64_t)rg[b * 80 + ((wi >> 7) & 127)];
                     const uint32_t w16 = (uint32_t)(v >> (wi >> 14)) & 0xffffu;
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 610
                     asm volatile("dp4a.u32.s32 %0, %1, %2, %0;" : "+r"(qint)
                                  : "r"(w16 * 0x83DCD12Du), "r"(x8b[q]));
+#else
+                    qint += (int)ink_bytesum_u32(w16 * 0x83DCD12Du, 0u) * (int)(int8_t)(x8b[q] & 0xFFu);
+#endif
                     sxl += (float)(int8_t)x8b[q];
                 }
                 s += scb * (float)qint;
@@ -4591,7 +4595,7 @@ __global__ void inkwell_exl3_gemv_dp4a(const uint32_t* __restrict__ trel,
                     const uint64_t v = ((uint64_t)rg[b * 80 + (wi & 127)] << 32)
                                      | (uint64_t)rg[b * 80 + ((wi >> 7) & 127)];
                     const uint32_t w16 = (uint32_t)(v >> (wi >> 14)) & 0xffffu;
-                    const int bs = (int)__dp4a(w16 * 0x83DCD12Du, 0x01010101u, 0u);
+                    const int bs = (int)ink_bytesum_u32(w16 * 0x83DCD12Du, 0u);
                     s += xhb[b][r] * (float)bs;
                     sx += xhb[b][r];
                 }
@@ -4659,8 +4663,8 @@ __device__ __forceinline__ uint32_t pw16_h1(uint32_t U, uint32_t cm) {
 }
 __device__ __forceinline__ void pw16_pair(uint32_t U, float x1, float x0,
                                           float& a1, float& a0, uint32_t cm) {
-    a1 = fmaf(x1, (float)(int)__dp4a(pw16_h1(U, cm), 0x01010101u, PW16_CENT), a1);
-    a0 = fmaf(x0, (float)(int)__dp4a(pw16_h0(U, cm), 0x01010101u, PW16_CENT), a0);
+    a1 = fmaf(x1, (float)(int)ink_bytesum_u32(pw16_h1(U, cm), PW16_CENT), a1);
+    a0 = fmaf(x0, (float)(int)ink_bytesum_u32(pw16_h0(U, cm), PW16_CENT), a0);
 }
 template <int KA, int H>
 __device__ __forceinline__ void pw16_run(const uint32_t* __restrict__ tb, int tn, int tn_i,
@@ -4711,7 +4715,7 @@ __device__ __forceinline__ void pw16_run(const uint32_t* __restrict__ tb, int tn
             const int r_loc = ((k & 2) ? 4 : 0) + 2 * s + (k & 1);
             float& acc = (k & 4) ? a1 : a0;
             const uint32_t p = h1 ? pw16_h1(U, cm) : pw16_h0(U, cm);
-            acc = fmaf(xv[r_loc], (float)(int)__dp4a(p, 0x01010101u, PW16_CENT), acc);
+            acc = fmaf(xv[r_loc], (float)(int)ink_bytesum_u32(p, PW16_CENT), acc);
         };
 #pragma unroll 1
         for (int a = a_lo; a < a_hi; ++a, p0 += stride, p1 += stride, p2 += stride) {
@@ -4771,7 +4775,7 @@ __device__ __forceinline__ void pw16_run(const uint32_t* __restrict__ tb, int tn
             const int r_loc = ((k & 2) ? 4 : 0) + 2 * s + (k & 1);
             float& acc = (k & 4) ? t1 : t0;
             const uint32_t p = h1 ? pw16_h1(U, cm) : pw16_h0(U, cm);
-            acc = fmaf(xv[r_loc], (float)(int)__dp4a(p, 0x01010101u, PW16_CENT), acc);
+            acc = fmaf(xv[r_loc], (float)(int)ink_bytesum_u32(p, PW16_CENT), acc);
         };
         if constexpr (KA == 4 && H == 0) {
             do_mac_j(0,  W[0], true, a0, a1); do_mac_j(4,  W[0], false, a0, a1);
@@ -5175,7 +5179,7 @@ __global__ void inkwell_exl3_gemv_dp4a_ntok(const uint32_t* __restrict__ trel,
                     const uint64_t v = ((uint64_t)rg[b * 80 + (wi & 127)] << 32)
                                      | (uint64_t)rg[b * 80 + ((wi >> 7) & 127)];
                     const uint32_t w16 = (uint32_t)(v >> (wi >> 14)) & 0xffffu;
-                    const int bs = (int)__dp4a(w16 * 0x83DCD12Du, 0x01010101u, 0u);
+                    const int bs = (int)ink_bytesum_u32(w16 * 0x83DCD12Du, 0u);
                     const float fbs = (float)bs;
 #pragma unroll
                     for (int tt = 0; tt < 8; ++tt) {
@@ -5265,7 +5269,7 @@ __global__ void inkwell_exl3_gemv_dp4a_dbg(const uint32_t* __restrict__ trel,
             const int i = ((((c & 7) << 2) | ((r >> 1) & 3)) << 3)
                         | (r & 1) | ((r & 8) >> 2) | ((c & 8) >> 1);
             const uint32_t win = exl3_window(ring, i, ka, halfk);
-            const int bs = (int)__dp4a(win * 0x83DCD12Du, 0x01010101u, 0u);
+            const int bs = (int)ink_bytesum_u32(win * 0x83DCD12Du, 0u);
             s += xhs[r] * (float)bs;
             sx += xhs[r];
         }
@@ -5532,7 +5536,7 @@ __global__ void inkwell_exl3_gemv_moe(const uint64_t* __restrict__ descs,
                     const uint64_t v = ((uint64_t)rg[b * 32 + (wi & 63)] << 32)
                                      | (uint64_t)rg[b * 32 + ((wi >> 6) & 63)];
                     const uint32_t w16 = (uint32_t)(v >> (wi >> 12)) & 0xffffu;
-                    const int bs = (int)__dp4a(w16 * 0x83DCD12Du, 0x01010101u, 0u);
+                    const int bs = (int)ink_bytesum_u32(w16 * 0x83DCD12Du, 0u);
                     s += xr[b][q] * (float)bs;
                     sx += xr[b][q];
                 }
@@ -5606,12 +5610,12 @@ __device__ __forceinline__ uint32_t ch2_mul16_hi(uint32_t U) {
 }
 __device__ __forceinline__ float ch2_bs_f32(uint32_t p) {
 #ifdef CH2_USE_MAGIC_FADD
-    const uint32_t bits = __dp4a(p, 0x01010101u, 0x4B000000u);
+    const uint32_t bits = ink_bytesum_u32(p, 0x4B000000u);
     return __uint_as_float(bits) - 8388608.f;
 #else
     // Same exact integer s, but uses the otherwise idle conversion pipe.
     // On sm_61 the magic-FADD form competes for the saturated main ALU pipe.
-    return (float)(int)__dp4a(p, 0x01010101u, 0u);
+    return (float)(int)ink_bytesum_u32(p, 0u);
 #endif
 }
 template <int KA, int H>
@@ -6046,7 +6050,7 @@ __device__ __forceinline__ void sgemv_run(const uint32_t* __restrict__ tb, int t
         const float2 xa = *(const float2*)&xs[kb], xc = *(const float2*)&xs[kb + 8];
         float f[8];
 #pragma unroll
-        for (int j = 0; j < 8; ++j) f[j] = (float)(int)__dp4a(pp[j], 0x01010101u, 0u);
+        for (int j = 0; j < 8; ++j) f[j] = (float)(int)ink_bytesum_u32(pp[j], 0u);
         a0 = fmaf(xa.x, f[0], a0); a0 = fmaf(xa.y, f[1], a0); a0 = fmaf(xc.x, f[2], a0); a0 = fmaf(xc.y, f[3], a0);
         a1 = fmaf(xa.x, f[4], a1); a1 = fmaf(xa.y, f[5], a1); a1 = fmaf(xc.x, f[6], a1); a1 = fmaf(xc.y, f[7], a1);
     }
@@ -8097,7 +8101,7 @@ __global__ void inkwell_exl3_gemv_moe_ntok(const uint64_t* __restrict__ descs,
                     const uint64_t v = ((uint64_t)rg[b * 32 + (wi & 63)] << 32)
                                      | (uint64_t)rg[b * 32 + ((wi >> 6) & 63)];
                     const uint32_t w16 = (uint32_t)(v >> (wi >> 12)) & 0xffffu;
-                    bs4[q][b] = (float)(int)__dp4a(w16 * 0x83DCD12Du, 0x01010101u, 0u);
+                    bs4[q][b] = (float)(int)ink_bytesum_u32(w16 * 0x83DCD12Du, 0u);
                 }
             }
             for (int c2 = 0; c2 < nc; ++c2) {

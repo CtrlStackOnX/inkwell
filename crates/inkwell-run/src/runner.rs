@@ -1141,6 +1141,119 @@ fn st_densew_parts(repo: &inkwell_st::StRepo, name: &str, bf16w: bool) -> (i32, 
     ((if keep_bf16 { BF16 } else { F32 }), dims, bytes)
 }
 
+/// Threshold separating the tuned 6 GiB (GTX 1060) placement/cache profile
+/// from dynamic multi-GPU scaling (8 GiB, 12 GiB, 16 GiB P100, 24 GiB+).
+const VRAM_6GB_PROFILE_MAX_BYTES: usize = 6_700usize << 20;
+
+/// Compute dynamic per-layer MoE VRAM placement for GPUs above the 6 GiB profile.
+/// Returns `(plan[24], expert_budget_bytes, cache_reserve_bytes)`.
+/// When all 24 layers fit with headroom (`post_loop_need`), every layer is
+/// placed `on_dev` with zero cache reserve and zero pinned expert RAM.
+fn plan_dynamic_expert_placement(
+    totals: &[usize; 24],
+    free_now: usize,
+    remaining_attn_exl3: usize,
+    kv_est_bytes: usize,
+) -> (Vec<bool>, usize, usize) {
+    let all_experts: usize = totals.iter().sum();
+    // Reserve headroom for staging, CUDA-graph capture, prefill arena, and desktop slack.
+    let runtime_headroom: usize = 512usize << 20;
+    let post_loop_need = remaining_attn_exl3
+        .saturating_add(kv_est_bytes)
+        .saturating_add(runtime_headroom);
+    if free_now > all_experts.saturating_add(post_loop_need) {
+        return (vec![true; 24], all_experts, 0);
+    }
+
+    // Partial fit (e.g. 8 GiB / 10 GiB GPU, or 12 GiB at very long context):
+    // keep a slice of free VRAM for the kslot expert cache on streamed layers,
+    // and greedily place the highest visits/byte layers (loop layers 6..18 run
+    // 3 passes/token) into VRAM.
+    let avail = free_now.saturating_sub(post_loop_need);
+    let cache_reserve = (avail / 5).clamp(256usize << 20, 1024usize << 20).min(avail);
+    let expert_bud = avail.saturating_sub(cache_reserve);
+    let mut ord: Vec<usize> = (0..24).collect();
+    ord.sort_by(|&a, &b| {
+        let va = if (6..18).contains(&a) { 3usize } else { 1 };
+        let vb = if (6..18).contains(&b) { 3usize } else { 1 };
+        (vb * totals[a]).cmp(&(va * totals[b])).then_with(|| a.cmp(&b))
+    });
+    let mut plan = vec![false; 24];
+    let mut used = 0usize;
+    for &il in &ord {
+        if used.saturating_add(totals[il]) <= expert_bud {
+            plan[il] = true;
+            used += totals[il];
+        }
+    }
+    (plan, expert_bud, cache_reserve)
+}
+
+/// Distribute `budget_mib` across streamed (`!on_dev`) layers weighted by
+/// per-token visits (3x for loop layers 6..18, 1x for outer layers), aligned to
+/// 4 MiB granules and capped at each layer's usable kslot limit (`kmax <= 64`).
+fn plan_dynamic_cache_mb(
+    on_dev: &[bool; 24],
+    totals: &[usize; 24],
+    max_slots: &[usize; 24],
+    budget_mib: usize,
+) -> (usize, [usize; 24]) {
+    let mut out = [0usize; 24];
+    if budget_mib < 16 {
+        return (0, out);
+    }
+    let mut caps = [0usize; 24];
+    let mut weights = [0usize; 24];
+    let mut total_w = 0usize;
+    for il in 0..24 {
+        if on_dev[il] || max_slots[il] == 0 {
+            continue;
+        }
+        // kslot claimed mask is u64 (at most 64 resident experts per layer).
+        let max_kslot_bytes = 64usize.saturating_mul(3).saturating_mul(max_slots[il]);
+        let cap_mib = (totals[il].min(max_kslot_bytes) >> 20) & !3usize;
+        if cap_mib == 0 {
+            continue;
+        }
+        caps[il] = cap_mib;
+        weights[il] = if (6..18).contains(&il) { 3 } else { 1 };
+        total_w += weights[il];
+    }
+    if total_w == 0 {
+        return (0, out);
+    }
+    // Proportional pass in 4 MiB steps, followed by greedy top-up for leftover budget.
+    let mut rem = budget_mib & !3usize;
+    for il in 0..24 {
+        if weights[il] == 0 {
+            continue;
+        }
+        let share = ((budget_mib * weights[il]) / total_w) & !3usize;
+        let alloc = share.min(caps[il]).min(rem);
+        out[il] = alloc;
+        rem = rem.saturating_sub(alloc);
+    }
+    // Distribute any remaining 4 MiB blocks to highest-weight layers below cap.
+    let mut order: Vec<usize> = (0..24).filter(|&il| weights[il] > 0).collect();
+    order.sort_by(|&a, &b| weights[b].cmp(&weights[a]).then_with(|| a.cmp(&b)));
+    let mut progress = true;
+    while rem >= 4 && progress {
+        progress = false;
+        for &il in &order {
+            if rem < 4 {
+                break;
+            }
+            if out[il] + 4 <= caps[il] {
+                out[il] += 4;
+                rem -= 4;
+                progress = true;
+            }
+        }
+    }
+    let sum: usize = out.iter().sum();
+    (sum, out)
+}
+
 /// Process device-memory estimate. NVML is exact; the fallback uses the
 /// cudaMemGetInfo baseline captured just after context creation plus a
 /// conservative fixed estimate for the context/ggml runtime itself.
@@ -1497,7 +1610,11 @@ impl Runner {
         crate::prof::init();
         let _g_rt = crate::prof::guard("rt_cuda_init");
         let rt = Rt::cuda();
-        let (vram_baseline_free, _) = inkwell_cuda::mem_info();
+        let (vram_baseline_free, vram_total) = inkwell_cuda::mem_info();
+        let is_6gb_profile = vram_total <= VRAM_6GB_PROFILE_MAX_BYTES;
+        vlog!("gpu_vram: total={}MiB baseline_free={}MiB profile={}",
+            vram_total >> 20, vram_baseline_free >> 20,
+            if is_6gb_profile { "6gb-tuned" } else { "dynamic" });
         let cpu = Ptr(unsafe { inkwell_ggml::ink_backend_cpu(4) });
         let cuda = unsafe { inkwell_ggml::ink_backend_cuda(0) };
         let buft_dev = rt.device_buft();
@@ -1672,24 +1789,64 @@ impl Runner {
         // index-order policy; INKWELL_DEV_LAYERS="6-17,..." forces an explicit set;
         // INKWELL_DEV_EXPERT_MB overrides the budget. A planned layer still falls
         // back to pinned at load time if it does not fit (same margin check).
-        let place_plan: Option<Vec<bool>> = if std::env::var_os("INKWELL_PLACE_INDEX").is_some() {
-            None
-        } else {
-            // sizing pre-pass: header metadata only, no data reads
-            let mut totals = [0usize; 24];
-            for il in 0..24usize {
-                let pre = lp(il, "mlp.experts");
-                for e in 0..128usize {
-                    for proj in ["gate_proj", "up_proj", "down_proj"] {
-                        for part in ["trellis", "suh", "svh"] {
-                            totals[il] += tp(&format!("{pre}.{e}.{proj}.{part}")).nbytes() as usize;
-                        }
+        //
+        // Precompute per-layer expert totals and remaining non-expert VRAM needs
+        // (attention EXL3 projections + KV/conv arenas) so GPUs with > 6 GiB VRAM
+        // automatically place as many layers (up to all 24) in VRAM as fit.
+        let mut expert_totals = [0usize; 24];
+        let mut attn_exl3_per_layer = [0usize; 24];
+        for il in 0..24usize {
+            let pre = lp(il, "mlp.experts");
+            for e in 0..128usize {
+                for proj in ["gate_proj", "up_proj", "down_proj"] {
+                    for part in ["trellis", "suh", "svh"] {
+                        expert_totals[il] += tp(&format!("{pre}.{e}.{proj}.{part}")).nbytes() as usize;
                     }
                 }
             }
+            let lpre = format!("model.llm.layers.{il}.");
+            for (name, (_, ti)) in &repo.tensors {
+                if !name.starts_with(&lpre) || name.contains(".experts.") {
+                    continue;
+                }
+                if name.ends_with(".trellis") || name.ends_with(".suh") || name.ends_with(".svh") {
+                    attn_exl3_per_layer[il] += ti.nbytes() as usize;
+                    if name.ends_with(".trellis") && ti.shape.len() >= 2 {
+                        let k = (ti.shape[0] * 16) as usize;
+                        let n = (ti.shape[1] * 16) as usize;
+                        attn_exl3_per_layer[il] += (k + 8 * n + 512) * 4;
+                    }
+                }
+            }
+        }
+        let kv_est_bytes: usize = {
+            let (hd, hkv, swa) = (128usize, 8usize, 1024usize);
+            let swa_oracle = std::env::var_os("INKWELL_SWA_ORACLE").is_some();
+            let swa_cap = if swa_oracle { max_ctx as usize } else { swa };
+            let kvfmt = KvQ::format_enabled(max_ctx);
+            let n_full = 12usize;
+            let n_swa = 36usize;
+            let bytes_per_tok = if kvfmt.quantized() {
+                // Conservative upper bound for quantized KV slots (1..2 bytes/elem + scales/hp).
+                hd * hkv * 2
+            } else {
+                // FP16 K + FP16 V
+                hd * hkv * 4
+            };
+            let full_bytes = n_full * (max_ctx as usize) * bytes_per_tok;
+            let swa_bytes = n_swa * swa_cap * bytes_per_tok;
+            let conv_bytes = 48usize * 3 * (2 * hd * hkv + 2 * 2304) * 4;
+            full_bytes + swa_bytes + conv_bytes
+        };
+        let mut dynamic_cache_reserve_bytes = 0usize;
+        let place_plan: Option<Vec<bool>> = if std::env::var_os("INKWELL_PLACE_INDEX").is_some() {
+            None
+        } else {
+            let totals = expert_totals;
             let mut plan = vec![false; 24];
             let mut budget = None;
-            let joint_default = std::env::var_os("INKWELL_NO_JOINTPLACE").is_none()
+            let joint_default = is_6gb_profile
+                && std::env::var_os("INKWELL_NO_JOINTPLACE").is_none()
                 && std::env::var("INKWELL_DEV_LAYERS").is_err()
                 && std::env::var("INKWELL_DEV_EXPERT_MB").is_err();
             if joint_default {
@@ -1706,11 +1863,31 @@ impl Runner {
                         for il in a..=b.min(23) { plan[il] = true; }
                     }
                 }
+            } else if let Ok(bud_mb) = std::env::var("INKWELL_DEV_EXPERT_MB")
+                .ok().and_then(|v| v.parse::<usize>().ok()).ok_or(()) {
+                let bud = bud_mb << 20;
+                budget = Some(bud);
+                let mut ord: Vec<usize> = (0..24).collect();
+                ord.sort_by(|&a, &b| {
+                    let va = if (6..18).contains(&a) { 3usize } else { 1 };
+                    let vb = if (6..18).contains(&b) { 3usize } else { 1 };
+                    (vb * totals[a]).cmp(&(va * totals[b]))
+                });
+                let mut used = 0usize;
+                for &il in &ord {
+                    if used + totals[il] <= bud { plan[il] = true; used += totals[il]; }
+                }
+            } else if !is_6gb_profile {
+                let (free_now, _) = inkwell_cuda::mem_info();
+                let rem_attn: usize = attn_exl3_per_layer.iter().sum();
+                let (dyn_plan, dyn_bud, dyn_cache_res) =
+                    plan_dynamic_expert_placement(&totals, free_now, rem_attn, kv_est_bytes);
+                plan = dyn_plan;
+                budget = Some(dyn_bud);
+                dynamic_cache_reserve_bytes = dyn_cache_res;
             } else {
-                // default = what index-order placed with the BEST env (layers 0-11)
-                let bud = std::env::var("INKWELL_DEV_EXPERT_MB").ok()
-                    .and_then(|v| v.parse::<usize>().ok()).map(|m| m << 20)
-                    .unwrap_or(3_121_348_608);
+                // 6 GiB profile with INKWELL_NO_JOINTPLACE=1 fallback
+                let bud = 3_121_348_608usize;
                 budget = Some(bud);
                 let mut ord: Vec<usize> = (0..24).collect();
                 ord.sort_by(|&a, &b| {
@@ -1725,12 +1902,15 @@ impl Runner {
             }
             let on: Vec<usize> = (0..24).filter(|&i| plan[i]).collect();
             let mib: usize = on.iter().map(|&i| totals[i] >> 20).sum();
-            vlog!("place: on_dev={on:?} experts={mib}MiB budget={}MiB",
-                budget.map_or("inf".to_string(), |b| (b >> 20).to_string()));
+            vlog!("place: on_dev={on:?} ({}/24) experts={mib}MiB budget={}MiB cache_reserve={}MiB kv_est={}MiB",
+                on.len(),
+                budget.map_or("inf".to_string(), |b| (b >> 20).to_string()),
+                dynamic_cache_reserve_bytes >> 20,
+                kv_est_bytes >> 20);
             Some(plan)
         };
 
-        let joint_place_active = place_plan.as_ref().map_or(false, |p| {
+        let joint_place_active = is_6gb_profile && place_plan.as_ref().map_or(false, |p| {
             [3usize, 6, 7, 8, 10, 11, 12, 14, 16, 17].iter().all(|&i| p[i])
                 && std::env::var_os("INKWELL_NO_JOINTPLACE").is_none()
                 && std::env::var("INKWELL_DEV_LAYERS").is_err()
@@ -1942,7 +2122,17 @@ impl Runner {
                 moe_gw.push(gxp);
                 let (f_free, _) = inkwell_cuda::mem_info();
                 vlog!("experts il={il}: free={}MiB total={}MiB", f_free >> 20, total >> 20);
-                let dev_margin: usize = std::env::var("INKWELL_DEV_MARGIN_MB").ok().and_then(|v| v.parse().ok()).unwrap_or(1300);
+                let rem_attn_after: usize = attn_exl3_per_layer[il + 1..].iter().sum();
+                let default_dev_margin: usize = if is_6gb_profile {
+                    1300
+                } else {
+                    (rem_attn_after
+                        .saturating_add(kv_est_bytes)
+                        .saturating_add(dynamic_cache_reserve_bytes)
+                        .saturating_add(384usize << 20)) >> 20
+                };
+                let dev_margin: usize = std::env::var("INKWELL_DEV_MARGIN_MB")
+                    .ok().and_then(|v| v.parse().ok()).unwrap_or(default_dev_margin);
                 let on_dev = place_plan.as_ref().map_or(true, |p| p[il])
                     && (f_free as usize) > total + (dev_margin << 20);
                 let mut host_base = 0usize;
@@ -2257,39 +2447,72 @@ impl Runner {
 
             let vramcap = std::env::var_os("INKWELL_NO_VRAMCAP").is_none();
             let budgeted = std::env::var_os("INKWELL_NO_CACHE_BUDGET").is_none();
-            let target_mib: usize = std::env::var("INKWELL_VRAM_CAP_MB").ok()
-                .and_then(|v| v.parse().ok()).unwrap_or(5080);
-            let reserve_mib: usize = std::env::var("INKWELL_RUNTIME_RESERVE_MB").ok()
-                .and_then(|v| v.parse().ok()).unwrap_or(if target_mib > 5080 { 48 } else { 56 });
             let (pre_cache_used, vram_src) = process_vram_bytes(vram_baseline_free);
+            let explicit_cap_mib = std::env::var("INKWELL_VRAM_CAP_MB").ok()
+                .and_then(|v| v.parse::<usize>().ok());
+            let (target_mib, reserve_mib) = if let Some(cap) = explicit_cap_mib {
+                let res = std::env::var("INKWELL_RUNTIME_RESERVE_MB").ok()
+                    .and_then(|v| v.parse().ok()).unwrap_or(if cap > 5080 { 48 } else { 56 });
+                (cap, res)
+            } else if is_6gb_profile {
+                let res = std::env::var("INKWELL_RUNTIME_RESERVE_MB").ok()
+                    .and_then(|v| v.parse().ok()).unwrap_or(56);
+                (5080usize, res)
+            } else {
+                // Dynamic GPU-agnostic cap for > 6 GiB VRAM: size directly from
+                // remaining free VRAM after dense weights, resident experts, KV
+                // arenas, and staging buffers.
+                let (free_post_kv, _) = inkwell_cuda::mem_info();
+                let res = std::env::var("INKWELL_RUNTIME_RESERVE_MB").ok()
+                    .and_then(|v| v.parse().ok()).unwrap_or(384);
+                let usable_free_mib = (free_post_kv >> 20).saturating_sub(res);
+                let tgt = (pre_cache_used >> 20).saturating_add(usable_free_mib).saturating_add(res);
+                (tgt, res)
+            };
             let target_bytes = target_mib << 20;
             let reserve_bytes = reserve_mib << 20;
             let budget_mib = target_bytes
                 .saturating_sub(pre_cache_used)
                 .saturating_sub(reserve_bytes) >> 20;
+            let dyn_table: [usize; 24];
             let (table_mib, table): (usize, &[usize; 24]) = if vramcap && budgeted {
-                let mut chosen: (usize, &'static [usize; 24]) = (0, &T0);
-                if joint_place_active {
-                    let tables: [(usize, &'static [usize; 24]); 19] = [
-                        (192, &T192J), (256, &T256J), (300, &T300J), (384, &T384J),
-                        (400, &T400J), (432, &T432J), (464, &T464J), (512, &T512J),
-                        (532, &T532J), (568, &T568J), (600, &T600J), (768, &T768J), (940, &T940J),
-                        (1024, &T1024J), (1164, &T1164J), (1200, &T1200J), (1216, &T1216J),
-                        (1232, &T1232J), (1264, &T1264J),
-                    ];
-                    for (total, candidate) in tables {
-                        if total <= budget_mib { chosen = (total, candidate); }
+                if !is_6gb_profile && explicit_cap_mib.is_none() {
+                    let mut on_dev_mask = [false; 24];
+                    let mut max_slots = [0usize; 24];
+                    for a in &moe_args_exl3 {
+                        let il = a.layer as usize;
+                        if il < 24 {
+                            on_dev_mask[il] = a.on_dev;
+                            max_slots[il] = a.max_slot;
+                        }
                     }
+                    let (sum, tbl) = plan_dynamic_cache_mb(&on_dev_mask, &expert_totals, &max_slots, budget_mib);
+                    dyn_table = tbl;
+                    (sum, &dyn_table)
                 } else {
-                    let tables: [(usize, &'static [usize; 24]); 8] = [
-                        (192, &T192), (256, &T256), (300, &T300), (384, &T384),
-                        (600, &T600), (940, &T940), (1200, &T1200), (1392, &T1400),
-                    ];
-                    for (total, candidate) in tables {
-                        if total <= budget_mib { chosen = (total, candidate); }
+                    let mut chosen: (usize, &'static [usize; 24]) = (0, &T0);
+                    if joint_place_active {
+                        let tables: [(usize, &'static [usize; 24]); 19] = [
+                            (192, &T192J), (256, &T256J), (300, &T300J), (384, &T384J),
+                            (400, &T400J), (432, &T432J), (464, &T464J), (512, &T512J),
+                            (532, &T532J), (568, &T568J), (600, &T600J), (768, &T768J), (940, &T940J),
+                            (1024, &T1024J), (1164, &T1164J), (1200, &T1200J), (1216, &T1216J),
+                            (1232, &T1232J), (1264, &T1264J),
+                        ];
+                        for (total, candidate) in tables {
+                            if total <= budget_mib { chosen = (total, candidate); }
+                        }
+                    } else {
+                        let tables: [(usize, &'static [usize; 24]); 8] = [
+                            (192, &T192), (256, &T256), (300, &T300), (384, &T384),
+                            (600, &T600), (940, &T940), (1200, &T1200), (1392, &T1400),
+                        ];
+                        for (total, candidate) in tables {
+                            if total <= budget_mib { chosen = (total, candidate); }
+                        }
                     }
+                    chosen
                 }
-                chosen
             } else {
                 (940, &CACHEL_MB)
             };
@@ -6594,5 +6817,75 @@ impl Runner {
             }
         }
         out_logits
+    }
+}
+
+#[cfg(test)]
+mod vram_plan_tests {
+    use super::{plan_dynamic_cache_mb, plan_dynamic_expert_placement};
+
+    #[test]
+    fn p100_16gb_places_all_24_layers_on_dev() {
+        let totals = [300usize << 20; 24]; // 7.2 GiB total experts
+        let (plan, bud, cache_res) = plan_dynamic_expert_placement(
+            &totals,
+            15_200usize << 20, // ~15.2 GiB free on P100 16 GB after dense/unembed
+            700usize << 20,    // remaining attention EXL3
+            200usize << 20,    // KV + conv at 4K ctx
+        );
+        assert!(plan.iter().all(|&x| x), "expected all 24 layers on_dev on 16 GB P100");
+        assert_eq!(bud, 24 * (300usize << 20));
+        assert_eq!(cache_res, 0);
+    }
+
+    #[test]
+    fn gpu_12gb_places_all_24_layers_at_standard_ctx() {
+        let totals = [300usize << 20; 24]; // 7.2 GiB total experts
+        let (plan, _, cache_res) = plan_dynamic_expert_placement(
+            &totals,
+            11_200usize << 20, // ~11.2 GiB free on 12 GB card
+            700usize << 20,
+            200usize << 20,
+        );
+        assert!(plan.iter().all(|&x| x), "expected all 24 layers on_dev on 12 GB GPU");
+        assert_eq!(cache_res, 0);
+    }
+
+    #[test]
+    fn gpu_8gb_prioritizes_loop_layers_and_reserves_cache() {
+        let totals = [300usize << 20; 24];
+        let (plan, _, cache_res) = plan_dynamic_expert_placement(
+            &totals,
+            7_400usize << 20, // ~7.4 GiB free on 8 GB card
+            700usize << 20,
+            200usize << 20,
+        );
+        let on_cnt = plan.iter().filter(|&&x| x).count();
+        assert!(on_cnt >= 14 && on_cnt < 24, "expected partial placement on 8 GB GPU, got {on_cnt}");
+        // All 12 loop layers (6..18) run 3x/token and must be prioritized first.
+        for il in 6..18 {
+            assert!(plan[il], "loop layer {il} should be prioritized on_dev on 8 GB GPU");
+        }
+        assert!(cache_res >= (256usize << 20), "expected cache reserve >= 256 MiB");
+    }
+
+    #[test]
+    fn dynamic_cache_distributes_by_visit_weight_and_respects_caps() {
+        let mut on_dev = [true; 24];
+        on_dev[0] = false;
+        on_dev[9] = false;  // loop layer (3x weight)
+        on_dev[15] = false; // loop layer (3x weight)
+        on_dev[23] = false;
+        let totals = [300usize << 20; 24];
+        let max_slots = [1usize << 20; 24]; // 64*3*1MiB = 192 MiB cap per layer
+        let (sum, tbl) = plan_dynamic_cache_mb(&on_dev, &totals, &max_slots, 400);
+        assert!(sum <= 400 && sum >= 380, "unexpected sum {sum}");
+        assert_eq!(tbl[6], 0, "on_dev layer should get 0 cache");
+        assert!(tbl[9] > tbl[0], "loop layer L9 should get more cache than outer L0: {tbl:?}");
+        assert!(tbl[15] > tbl[23], "loop layer L15 should get more cache than outer L23: {tbl:?}");
+        for il in 0..24 {
+            assert_eq!(tbl[il] % 4, 0, "granule alignment");
+            assert!(tbl[il] <= 192, "kslot u64 cap");
+        }
     }
 }

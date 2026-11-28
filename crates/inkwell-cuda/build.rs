@@ -67,6 +67,8 @@ fn main() {
     println!("cargo:rerun-if-changed={}", src.display());
     println!("cargo:rerun-if-changed={}", prefill_src.display());
     println!("cargo:rerun-if-changed=src/gpu_caps.cuh");
+    println!("cargo:rerun-if-changed=src/prefill_fp16.cuh");
+    println!("cargo:rerun-if-changed=src/prefill_tc_i8.cuh");
     println!("cargo:rerun-if-changed=src/attn_kvq_gqa3.cuh");
     println!("cargo:rerun-if-changed=../../opt/kbench/ch2/build_nopless.py");
     println!("cargo:rerun-if-changed=../../opt/kbench/ch2/reasm_loop_ranges.py");
@@ -74,7 +76,7 @@ fn main() {
     println!("cargo:rerun-if-changed=../../opt/kbench/ch2/reasm_assemble_with_repos.py");
     println!("cargo:rerun-if-changed=../../opt/kbench/ch2/patch_sass.py");
     println!("cargo:rerun-if-changed=src/decode_fuse.cuh");
-    println!("cargo:rerun-if-changed=src/exl3_gemv_v2.cuh");
+    println!("cargo:rerun-if-changed=src/exl3_gemv_pascal.cuh");
     println!("cargo:rerun-if-changed={}", ch2dir.join("build_nopless.py").display());
     println!("cargo:rerun-if-changed={}", ch2dir.join("patch_sass.py").display());
     println!("cargo:rerun-if-changed={}", ch2dir.join("reasm_remove_loop_nops.py").display());
@@ -89,7 +91,7 @@ fn main() {
 
     // Multi-architecture CUDA fatbin: Pascal (sm_61, primary/tuned) plus
     // experimental Turing/Ampere/Ada/Hopper CUBINs and PTX forward-compat.
-    let archs_s = env("INKWELL_CUDA_ARCHS", "61,75,80,86,89,90");
+    let archs_s = env("INKWELL_CUDA_ARCHS", "60,61,75,80,86,89,90");
     let mut gencodes: Vec<String> = Vec::new();
     let mut max_arch: u32 = 61;
     for tok in archs_s.split(',').map(str::trim).filter(|s| !s.is_empty()) {
@@ -103,10 +105,13 @@ fn main() {
     gencodes.push("-gencode".into());
     gencodes.push(format!("arch=compute_{max_arch},code=compute_{max_arch}"));
 
+    let nvcc_threads = env("INKWELL_NVCC_THREADS", "4");
+
     let obj = format!("{out}/kernels.o");
     let status = Command::new(&nvcc)
         .args([
             "-O3", "-std=c++17", "--use_fast_math",
+            "--threads", &nvcc_threads,
             "-ccbin", gxx.to_str().expect("gxx path"),
         ])
         .args(&gencodes)
@@ -120,6 +125,7 @@ fn main() {
     let status = Command::new(&nvcc)
         .args([
             "-O3", "-std=c++17", "--use_fast_math",
+            "--threads", &nvcc_threads,
             "-ccbin", gxx.to_str().expect("gxx path"),
         ])
         .args(&gencodes)

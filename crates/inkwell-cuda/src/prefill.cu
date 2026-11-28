@@ -28,7 +28,7 @@ __device__ __forceinline__ uint32_t pf_exl3_win(const uint32_t* ring, int i, int
 }
 
 __device__ __forceinline__ float pf_bs_f32(uint32_t w16) {
-    return (float)(int)__dp4a(w16 * 0x83DCD12Du, 0x01010101u, 0u);
+    return (float)(int)ink_bytesum_u32(w16 * 0x83DCD12Du, 0u);
 }
 
 // Rounded EXL3 byte-sum in exact uint8 range.  bytesum is at most 1020, so
@@ -40,7 +40,7 @@ __device__ __forceinline__ uint32_t pf_mul16_codebook(uint32_t w) {
     return r;
 }
 __device__ __forceinline__ uint32_t pf_bs_u8(uint32_t w16) {
-    return __dp4a(pf_mul16_codebook(w16), 0x01010101u, 2u) >> 2;
+    return ink_bytesum_u32(pf_mul16_codebook(w16), 2u) >> 2;
 }
 
 // Same product for a window already living in the high half of an aligned
@@ -52,12 +52,16 @@ __device__ __forceinline__ uint32_t pf_mul16_codebook_hi(uint32_t w) {
     return r;
 }
 __device__ __forceinline__ uint32_t pf_bs_u8_hi(uint32_t w) {
-    return __dp4a(pf_mul16_codebook_hi(w), 0x01010101u, 2u) >> 2;
+    return ink_bytesum_u32(pf_mul16_codebook_hi(w), 2u) >> 2;
 }
 
 __device__ __forceinline__ int pf_dp4a_s32_s32(int x, uint32_t w, int acc) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 610
     asm("dp4a.s32.s32 %0, %1, %2, %0;" : "+r"(acc) : "r"(x), "r"(w));
     return acc;
+#else
+    return __dp4a(x, (int)w, acc);
+#endif
 }
 
 __device__ __forceinline__ uint32_t pf_pack_q8(int q0, int q1, int q2, int q3) {
@@ -233,6 +237,9 @@ __device__ __forceinline__ uint32_t pf_decode4_words_q8(uint32_t r0, uint32_t r1
     const uint32_t b3 = pf_bs_u8(x >> (16 - p.s3));
     return (b0 | (b1 << 8) | (b2 << 16) | (b3 << 24)) ^ 0x80808080u;
 }
+
+#include "prefill_fp16.cuh"
+#include "prefill_tc_i8.cuh"
 
 // Register-tiled EXL3 GEMM core, adapted from the Phase-0 microbenchmark.
 // x is [M,K] row-major after the input Hadamard; t is [M,N] row-major before
@@ -1098,14 +1105,18 @@ extern "C" void ink_launch_exl3_gemm_smem(const void* trel, const void* suh, con
     float* t = scratch + (size_t)M * k;
     dim3 gi((unsigned)((k / 128 + 3) / 4), (unsigned)M);
     const int tk = (int)(k / 16), tn = (int)(n / 16);
-    const bool q8 = ink_pf_int8_enabled() && M > 32 && (k & 127) == 0;
+    const InkPfMode pf_mode = ink_pf_mode();
+    const bool q8 = (pf_mode == INK_PF_DP4A || pf_mode == INK_PF_TC_I8) && M > 32 && (k & 127) == 0;
+    const bool use_fp16 = (pf_mode == INK_PF_FP16) && M > 16;
     if (q8) {
         int32_t* xq = (int32_t*)scratch;
         float* xscale = scratch + (size_t)M * k / 4;
         float* rowsum = xscale + (size_t)M * (k / 128);
         ink_launch_pf_zero_f32(rowsum, M, st);
         inkwell_exl3_had_in_q8<<<gi, 128, 0, st>>>(x, (const uint16_t*)suh, xq, xscale, rowsum, M, (int)k);
-        if (tn <= 72) {
+        if (pf_mode == INK_PF_TC_I8) {
+            pf_launch_gemm_tc_i8((const uint32_t*)trel, xq, xscale, rowsum, t, M, tk, tn, (int)ka, (int)halfk, st);
+        } else if (tn <= 72) {
             dim3 g((tn + 3) / 4, (M + 31) / 32);
             inkwell_exl3_gemm_dp4a_narrow_core<<<g, 128, 0, st>>>((const uint32_t*)trel, xq, xscale, rowsum, t, M, tk, tn, (int)ka, (int)halfk);
         } else {
@@ -1117,6 +1128,10 @@ extern "C" void ink_launch_exl3_gemm_smem(const void* trel, const void* suh, con
                 inkwell_exl3_gemm_dp4a_wide_core<<<g, 128, 0, st>>>((const uint32_t*)trel, xq, xscale, rowsum, t, M, tk, tn, (int)ka, (int)halfk);
             }
         }
+    } else if (use_fp16) {
+        dim3 gih((unsigned)(k / 128), (unsigned)M);
+        inkwell_exl3_had_in_prefill<<<gih, 128, 0, st>>>(x, (const uint16_t*)suh, xh, M, (int)k);
+        pf_launch_gemm_fp16((const uint32_t*)trel, xh, t, M, tk, tn, (int)ka, (int)halfk, st);
     } else {
     dim3 gih((unsigned)(k / 128), (unsigned)M);
     inkwell_exl3_had_in_prefill<<<gih, 128, 0, st>>>(x, (const uint16_t*)suh, xh, M, (int)k);
@@ -2406,7 +2421,9 @@ extern "C" void ink_launch_exl3_moe_grouped_gemm_batch(
     dim3 hig((KG / 128 + 3) / 4, batch_rows);
     const char* bm64e = getenv("INKWELL_PF_MOE_BM64");
     const bool bm64 = bm64e == nullptr || bm64e[0] != '0';
-    const bool q8 = ink_pf_int8_enabled();
+    const InkPfMode pf_mode = ink_pf_mode();
+    const bool q8 = (pf_mode == INK_PF_DP4A || pf_mode == INK_PF_TC_I8);
+    const bool use_fp16 = (pf_mode == INK_PF_FP16);
     dim3 gg((NG / 16 + 7) / 8, tile_batches);
     dim3 gd((ND / 16 + 7) / 8, tile_batches);
     if (q8) {
@@ -2421,28 +2438,50 @@ extern "C" void ink_launch_exl3_moe_grouped_gemm_batch(
         inkwell_moe_zero_rowsum_pair<<<(batch_rows + 255) / 256, 256, 0, st>>>(rowsum_g, rowsum_u, row_base, batch_rows);
         inkwell_moe_had_in_rows_q8_pair<<<hig, 128, 0, st>>>((const uint64_t*)descs_g, (const uint64_t*)descs_u,
             row_expert, sorted_token, x, xqg, xsg, xqu, xsu, rowsum_g, rowsum_u, row_base, batch_rows, KG);
-        pf_launch_grouped_gemm_dp4a(bm64, gg, descs_g, tile_expert, tile_start, tile_count, tile_n,
-            xqg, xsg, rowsum_g, tg, KG / 16, NG / 16, tile_base, st);
-        pf_launch_grouped_gemm_dp4a(bm64, gg, descs_u, tile_expert, tile_start, tile_count, tile_n,
-            xqu, xsu, rowsum_u, tu, KG / 16, NG / 16, tile_base, st);
+        if (pf_mode == INK_PF_TC_I8) {
+            pf_launch_grouped_gemm_tc_i8(bm64, gg, descs_g, tile_expert, tile_start, tile_count, tile_n,
+                xqg, xsg, rowsum_g, tg, KG / 16, NG / 16, tile_base, st);
+            pf_launch_grouped_gemm_tc_i8(bm64, gg, descs_u, tile_expert, tile_start, tile_count, tile_n,
+                xqu, xsu, rowsum_u, tu, KG / 16, NG / 16, tile_base, st);
+        } else {
+            pf_launch_grouped_gemm_dp4a(bm64, gg, descs_g, tile_expert, tile_start, tile_count, tile_n,
+                xqg, xsg, rowsum_g, tg, KG / 16, NG / 16, tile_base, st);
+            pf_launch_grouped_gemm_dp4a(bm64, gg, descs_u, tile_expert, tile_start, tile_count, tile_n,
+                xqu, xsu, rowsum_u, tu, KG / 16, NG / 16, tile_base, st);
+        }
         dim3 hd((NG / 128 + 3) / 4, batch_rows);
         ink_launch_pf_zero_f32(rowsum + row_base, batch_rows, st);
         inkwell_moe_pair_situ_had_q8<<<hd, 128, 0, st>>>((const uint64_t*)descs_g, (const uint64_t*)descs_u,
             (const uint64_t*)descs_d, row_expert, tg, tu,
             xqd, xsd, rowsum, 4.f, 25.f, row_base, batch_rows, NG);
-        pf_launch_grouped_gemm_dp4a(bm64, gd, descs_d, tile_expert, tile_start, tile_count, tile_n,
-            xqd, xsd, rowsum, td, NG / 16, ND / 16, tile_base, st);
+        if (pf_mode == INK_PF_TC_I8) {
+            pf_launch_grouped_gemm_tc_i8(bm64, gd, descs_d, tile_expert, tile_start, tile_count, tile_n,
+                xqd, xsd, rowsum, td, NG / 16, ND / 16, tile_base, st);
+        } else {
+            pf_launch_grouped_gemm_dp4a(bm64, gd, descs_d, tile_expert, tile_start, tile_count, tile_n,
+                xqd, xsd, rowsum, td, NG / 16, ND / 16, tile_base, st);
+        }
         dim3 hod((ND / 128 + 3) / 4, batch_rows);
         inkwell_moe_had_out_rows<<<hod, 128, 0, st>>>((const uint64_t*)descs_d, row_expert, td, dn, row_base, batch_rows, ND);
     } else {
     inkwell_moe_had_in_rows<<<hig, 128, 0, st>>>((const uint64_t*)descs_g, row_expert, sorted_token, x, xhg, row_base, batch_rows, KG);
     pf_launch_moe_rowsum(xhg, rowsum, row_base, batch_rows, KG, st);
-    pf_launch_grouped_gemm_kernel(bm64, gg, descs_g,
-        tile_expert, tile_start, tile_count, tile_n, xhg, rowsum, tg, KG / 16, NG / 16, tile_base, st);
+    if (use_fp16) {
+        pf_launch_grouped_gemm_fp16(bm64, gg, descs_g,
+            tile_expert, tile_start, tile_count, tile_n, xhg, rowsum, tg, KG / 16, NG / 16, tile_base, st);
+    } else {
+        pf_launch_grouped_gemm_kernel(bm64, gg, descs_g,
+            tile_expert, tile_start, tile_count, tile_n, xhg, rowsum, tg, KG / 16, NG / 16, tile_base, st);
+    }
     inkwell_moe_had_in_rows<<<hig, 128, 0, st>>>((const uint64_t*)descs_u, row_expert, sorted_token, x, xhu, row_base, batch_rows, KG);
     pf_launch_moe_rowsum(xhu, rowsum, row_base, batch_rows, KG, st);
-    pf_launch_grouped_gemm_kernel(bm64, gg, descs_u,
-        tile_expert, tile_start, tile_count, tile_n, xhu, rowsum, tu, KG / 16, NG / 16, tile_base, st);
+    if (use_fp16) {
+        pf_launch_grouped_gemm_fp16(bm64, gg, descs_u,
+            tile_expert, tile_start, tile_count, tile_n, xhu, rowsum, tu, KG / 16, NG / 16, tile_base, st);
+    } else {
+        pf_launch_grouped_gemm_kernel(bm64, gg, descs_u,
+            tile_expert, tile_start, tile_count, tile_n, xhu, rowsum, tu, KG / 16, NG / 16, tile_base, st);
+    }
     dim3 hog((NG / 128 + 3) / 4, batch_rows, 2);
     // Write gate into gu[:,0,:] and up into gu[:,1,:] using a strided temporary layout.
     // tg/tu are contiguous rows; the epilogue kernels below interleave them into gu halves.
@@ -2451,8 +2490,13 @@ extern "C" void ink_launch_exl3_moe_grouped_gemm_batch(
     dim3 hd((NG / 128 + 3) / 4, batch_rows);
     inkwell_moe_situ_had_rows<<<hd, 128, 0, st>>>((const uint64_t*)descs_d, row_expert, gu, xhd, 4.f, 25.f, row_base, batch_rows, NG);
     pf_launch_moe_rowsum(xhd, rowsum, row_base, batch_rows, NG, st);
-    pf_launch_grouped_gemm_kernel(bm64, gd, descs_d,
-        tile_expert, tile_start, tile_count, tile_n, xhd, rowsum, td, NG / 16, ND / 16, tile_base, st);
+    if (use_fp16) {
+        pf_launch_grouped_gemm_fp16(bm64, gd, descs_d,
+            tile_expert, tile_start, tile_count, tile_n, xhd, rowsum, td, NG / 16, ND / 16, tile_base, st);
+    } else {
+        pf_launch_grouped_gemm_kernel(bm64, gd, descs_d,
+            tile_expert, tile_start, tile_count, tile_n, xhd, rowsum, td, NG / 16, ND / 16, tile_base, st);
+    }
     dim3 hod((ND / 128 + 3) / 4, batch_rows);
     inkwell_moe_had_out_rows<<<hod, 128, 0, st>>>((const uint64_t*)descs_d, row_expert, td, dn, row_base, batch_rows, ND);
     }

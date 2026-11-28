@@ -53,4 +53,4 @@ float. 4 weights share one 32-bit X but each needs its own window+mul+bytesum.
 - CUDA-graphable step_block would cut host overhead ~10-15%.
 
 All measurements in ~/inkwell/opt/ledger.md + HANDOFF.md, kernel at
-crates/inkwell-cuda/src/exl3_gemv_v2.cuh (tile_row, bs_f32).
+crates/inkwell-cuda/src/exl3_gemv_pascal.cuh (tile_row, bs_f32).

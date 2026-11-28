@@ -7,7 +7,7 @@
 #include <cmath>
 #include <cuda_runtime.h>
 #include "../../crates/inkwell-cuda/src/kernels.cu"
-#include "../../crates/inkwell-cuda/src/exl3_gemv_v2.cuh"
+#include "../../crates/inkwell-cuda/src/exl3_gemv_pascal.cuh"
 
 #define CK(x) do { cudaError_t e_ = (x); if (e_ != cudaSuccess) { \
     printf("CUDA error %s at %s:%d\n", cudaGetErrorString(e_), __FILE__, __LINE__); exit(1); } } while (0)

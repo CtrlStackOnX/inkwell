@@ -106,7 +106,7 @@ não muda o formato dos pesos.
 
 ## 3. Bug que gerou o "dead-end"
 
-`tile_row_d4` (`crates/inkwell-cuda/src/exl3_gemv_v2.cuh:181`) chama
+`tile_row_d4` (`crates/inkwell-cuda/src/exl3_gemv_pascal.cuh:181`) chama
 `__dp4a((int)splat, (int)p0, isum)`, que é **signed×signed** (IDP.4A.S8.S8). Os
 plane-bytes não têm sinal, então qualquer byte ≥128 entra negativo. Medido:
 **15.604.998 de 16.711.680 produtos errados (93%)**. Esse é o bug de corretude

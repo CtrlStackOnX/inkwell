@@ -1,4 +1,4 @@
-// kbench: v1 (kernels.cu) vs v2 (exl3_gemv_v2.cuh) EXL3 GEMVs on synthetic data.
+// kbench: v1 (kernels.cu) vs v2 (exl3_gemv_pascal.cuh) EXL3 GEMVs on synthetic data.
 //   dense : xh [8][2304] -> t for tk=144, tn=72 at ka/halfk in {(3,0),(3,1),(4,0),(5,0)},
 //           nky in {1,5,8}; checks every NTOK in {1,2,4,8} against the v1 ntok kernel.
 //   moe   : union GEMV over the real router ids of opt/kbench/ids_block.bin with
@@ -11,7 +11,7 @@
 #include <algorithm>
 #include <cuda_runtime.h>
 #include "../../crates/inkwell-cuda/src/kernels.cu"
-#include "../../crates/inkwell-cuda/src/exl3_gemv_v2.cuh"
+#include "../../crates/inkwell-cuda/src/exl3_gemv_pascal.cuh"
 
 #define CK(x) do { cudaError_t e_ = (x); if (e_ != cudaSuccess) { \
     printf("CUDA error %s at %s:%d\n", cudaGetErrorString(e_), __FILE__, __LINE__); exit(1); } } while (0)
