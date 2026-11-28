@@ -588,8 +588,26 @@ unsafe extern "C" fn mix_ptrs_cb(dst: *mut std::ffi::c_void, _ith: i32, _nth: i3
         inkwell_ggml::ink_tensor_data(dst).cast(), a.embd, a.rows, a.qcols, a.scale) };
 }
 
+unsafe extern "C" fn rmsnorm3_cb(dst: *mut std::ffi::c_void, _ith: i32, _nth: i32, _ud: *mut std::ffi::c_void) {
+    unsafe { inkwell_cuda::set_stream(inkwell_ggml::cuda_stream()) };
+    let mut xs = [std::ptr::null::<f32>(); 3];
+    let mut ws = [std::ptr::null::<f32>(); 3];
+    for i in 0..3 {
+        xs[i] = unsafe { inkwell_ggml::ink_tensor_data(inkwell_ggml::ink_tensor_src(dst, i as i32)) as *const f32 };
+        ws[i] = unsafe { inkwell_ggml::ink_tensor_data(inkwell_ggml::ink_tensor_src(dst, (i + 3) as i32)) as *const f32 };
+    }
+    unsafe {
+        inkwell_cuda::rmsnorm_mul3_async(xs.as_ptr(), ws.as_ptr(),
+            inkwell_ggml::ink_tensor_data(dst).cast(), 2304, 1e-6)
+    };
+}
+
 struct QkvrPrepArgs {
     state: *mut f32,
+    kvpos: *const i32,
+    kdst: *mut std::ffi::c_void,
+    vdst: *mut std::ffi::c_void,
+    kvcap: i32,
     k_region_off: i32,
     v_region_off: i32,
     nmax: i32,
@@ -619,8 +637,8 @@ unsafe extern "C" fn qkvr_prep_cb(dst: *mut std::ffi::c_void, _ith: i32, _nth: i
         inkwell_cuda::attn_qkvr_prep_async(src(0), a.nmax, opt_src(a.dyn_src),
             src(a.kw_src), src(a.vw_src), opt_src(a.qw_src), opt_src(a.rw_src), opt_src(a.tau_src),
             a.state, a.k_region_off, a.v_region_off,
-            inkwell_ggml::ink_tensor_data(dst).cast(), a.hd, a.nh, a.hkv, a.nrel,
-            a.conv_scale, a.qk_thr, a.rel_thr)
+            inkwell_ggml::ink_tensor_data(dst).cast(), a.kvpos, a.kdst, a.vdst, a.kvcap,
+            a.hd, a.nh, a.hkv, a.nrel, a.conv_scale, a.qk_thr, a.rel_thr)
     };
 }
 
@@ -2451,6 +2469,29 @@ impl Runner {
         t::mul(c, t::rms_norm(c, x, 1e-6), w)
     }
 
+    /// Three independent attention RMS norms in one kernel, bit-identical to
+    /// ggml's fused rms_norm+mul for one 2304-wide token row.
+    fn norm3(&self, xs: [Ptr; 3], ws: [Ptr; 3]) -> Option<[Ptr; 3]> {
+        let c = self.cur_ctx;
+        let n = self.cfg.n_embd as i64;
+        if n != 2304 || std::env::var_os("INKWELL_NO_RMS3").is_some() { return None; }
+        let ok = xs.iter().chain(ws.iter()).all(|x| unsafe {
+            inkwell_ggml::ink_is_contiguous(x.0) != 0
+                && inkwell_ggml::ink_tensor_type(x.0) == F32
+                && inkwell_ggml::ink_tensor_ne(x.0, 0) == n
+        }) && xs.iter().all(|x| t::ne(*x, 1) == 1);
+        if !ok { return None; }
+        let mut args = [xs[0].0, xs[1].0, xs[2].0, ws[0].0, ws[1].0, ws[2].0];
+        let out = Ptr(unsafe { inkwell_ggml::custom_4d(c.0, F32, [n, 3, 1, 1], &mut args,
+            rmsnorm3_cb as *const () as usize, std::ptr::null_mut()) });
+        let stride = t::nb(out, 1);
+        Some([
+            t::view2(c, out, n, 1, stride, 0),
+            t::view2(c, out, n, 1, stride, stride),
+            t::view2(c, out, n, 1, stride, 2 * stride),
+        ])
+    }
+
     /// register a tensor for post-compute dump (INKWELL_DUMP)
     fn dump(&self, name: &str, t0: Ptr) {
         if std::env::var("INKWELL_DUMP").is_err() && std::env::var_os("INKWELL_DUMP_IDS").is_none() { return; }
@@ -2938,15 +2979,25 @@ impl Runner {
             eprintln!("DBG attn_norm_w first8={nv:?} n0={}", t::ne(nw, 0));
         }
         if is_swa && messages.is_some() {
-            for inp in inputs.iter_mut() { *inp = self.norm(*inp, l.attn_norm.expect("attn_norm")); }
+            let w = l.attn_norm.expect("attn_norm");
+            if let Some(batched) = self.norm3(inputs, [w, w, w]) {
+                inputs = batched;
+            } else {
+                for inp in inputs.iter_mut() { *inp = self.norm(*inp, w); }
+            }
         } else if is_swa {
             inputs[0] = self.norm(inputs[0], l.attn_norm.expect("attn_norm"));
             inputs[1] = inputs[0];
             inputs[2] = inputs[0];
         } else {
-            inputs[0] = self.norm(inputs[0], l.attn_q_inp_norm.expect("q_inp"));
-            inputs[1] = self.norm(inputs[1], l.attn_k_inp_norm.expect("k_inp"));
-            inputs[2] = self.norm(inputs[2], l.attn_v_inp_norm.expect("v_inp"));
+            let ws = [l.attn_q_inp_norm.expect("q_inp"), l.attn_k_inp_norm.expect("k_inp"), l.attn_v_inp_norm.expect("v_inp")];
+            if let Some(batched) = self.norm3(inputs, ws) {
+                inputs = batched;
+            } else {
+                inputs[0] = self.norm(inputs[0], ws[0]);
+                inputs[1] = self.norm(inputs[1], ws[1]);
+                inputs[2] = self.norm(inputs[2], ws[2]);
+            }
         }
 
         // projections: on all-EXL3 layers fuse the 5 independent projections
@@ -3024,6 +3075,11 @@ impl Runner {
             }
         };
         let gqa = (hd * hkv) as i64;
+        let use_kvq = self.kvq.as_ref().is_some_and(|q| q.active(slot));
+        let kv_idx = if is_swa { step.kv_idx_swa } else { step.kv_idx_full };
+        let qkvr_kvwrite = !use_kvq && std::env::var_os("INKWELL_NO_QKVR_KVWRITE").is_none()
+            && unsafe { inkwell_ggml::ink_tensor_type(self.k_arena[slot].0) == F16 }
+            && unsafe { inkwell_ggml::ink_tensor_type(self.v_arena[slot].0) == F16 };
         let qkvr_active = std::env::var_os("INKWELL_NO_QKVR_FUSE").is_none()
             && mz_ok && hd == 128 && nh == 24 && hkv == 8 && n_rel == 16 && mz_nmax > 0
             && (is_swa || kv_dyn_batch)
@@ -3043,6 +3099,10 @@ impl Runner {
             let conv_scale = 1.0 / ((if is_swa { 1.0 } else { 2.0 }) * 4.0f32 + 1.0).sqrt();
             let ud = Box::leak(Box::new(QkvrPrepArgs {
                 state: unsafe { inkwell_ggml::ink_tensor_data(self.conv_state[slot].0) }.cast(),
+                kvpos: if qkvr_kvwrite { unsafe { inkwell_ggml::ink_tensor_data(kv_idx.0) }.cast() } else { std::ptr::null() },
+                kdst: if qkvr_kvwrite { unsafe { inkwell_ggml::ink_tensor_data(self.k_arena[slot].0) } } else { std::ptr::null_mut() },
+                vdst: if qkvr_kvwrite { unsafe { inkwell_ggml::ink_tensor_data(self.v_arena[slot].0) } } else { std::ptr::null_mut() },
+                kvcap: if qkvr_kvwrite { t::ne(self.k_arena[slot], 1) as i32 } else { 0 },
                 k_region_off: 0,
                 v_region_off: gqa as i32,
                 nmax: mz_nmax as i32,
@@ -3110,11 +3170,12 @@ impl Runner {
         } else {
             step.n_kv_full_pad
         };
-        let kv_idx = if is_swa { step.kv_idx_swa } else { step.kv_idx_full };
-        let use_kvq = self.kvq.as_ref().is_some_and(|q| q.active(slot));
+        let direct_kvwrite = qkvr_fused && qkvr_kvwrite;
         let (k_upd, v_upd, kvq_dep) = if use_kvq {
             let dep = self.kvq_append_op(c, k, v, step.pos, slot);
             (Ptr(std::ptr::null_mut()), Ptr(std::ptr::null_mut()), Some(dep))
+        } else if direct_kvwrite {
+            (self.k_arena[slot], self.v_arena[slot], None)
         } else {
             // set_rows wants b [hd, n_idx, hkv]: permute [hd,hkv,1] -> [hd,1,hkv]
             let k_rows = t::permute(c, k, 0, 2, 1, 3);
@@ -3317,14 +3378,26 @@ impl Runner {
         if il == 0 { self.dump("moe_in-0", fcur); self.dump("moe_ids-0", ids); self.dump("moe_w-0", weights3); }
         if let Some(mi) = l.moe_exl3 {
             let m = &self.moe_args_exl3[mi];
-            let mut args: Vec<*mut std::ffi::c_void> = vec![fcur.0, ids.0, weights3.0];
+            let pc = l.ffn_post_conv.expect("fpc");
+            let inkling_shape = n_embd == 2304 && hd == 128 && nh == 24 && hkv == 8
+                && n_rel == 16 && self.cfg.expert_ff == 1152 && self.cfg.n_expert == 128;
+            let fuse_moe_conv = inkling_shape
+                && unsafe { inkwell_ggml::ink_is_contiguous(pc.0) != 0 }
+                && unsafe { inkwell_ggml::ink_is_contiguous(ffn_inp.0) != 0 }
+                && std::env::var_os("INKWELL_NO_MOE_CONV").is_none()
+                && std::env::var_os("INKWELL_NO_HADVEC").is_none();
+            let mut args: Vec<*mut std::ffi::c_void> = vec![fcur.0, ids.0, weights3.0, pc.0, ffn_inp.0, self.conv_state[slot].0];
+            let ud = Box::leak(Box::new(crate::moe::MoeExl3Call {
+                args: &**m as *const crate::moe::MoeArgsExl3, fuse_conv: fuse_moe_conv }));
             let ffn_out = Ptr(unsafe {
                 inkwell_ggml::custom_4d(c.0, F32, [n_embd, 1, 1, 1], &mut args,
-                    crate::moe::moe_cb_exl3_addr(), (&**m as *const crate::moe::MoeArgsExl3).cast_mut().cast())
+                    crate::moe::moe_cb_exl3_addr(), (ud as *mut crate::moe::MoeExl3Call).cast())
             });
             // EXL3 experts are device-side (VRAM staging + pinned DMA): do NOT pin
             // ffn_out to CPU — that forced a backend split + host copies per layer.
-            let fcur = self.convolve_add(ffn_out, l.ffn_post_conv.expect("fpc"), None, slot, 2 * gqa + n_embd, stores, std::ptr::null_mut(), ffn_inp);
+            let fcur = if fuse_moe_conv { ffn_out } else {
+                self.convolve_add(ffn_out, pc, None, slot, 2 * gqa + n_embd, stores, std::ptr::null_mut(), ffn_inp)
+            };
             if il == 0 { self.dump("ffn_out-0", fcur); }
             let out = fcur;
             self.dump(&format!("s_lout{il}"), out);

@@ -56,13 +56,130 @@ __global__ void __launch_bounds__(256) inkwell_mix_fused_ptrs(InkMixPtrs rows,
     out[(size_t)qc * embd + e] = a;
 }
 
+// Inkling-2-Mini H=2304 variant. The generic kernel above keeps the whole
+// row and query strips in per-thread arrays (144 floats), which spills to
+// local memory on sm_61. Keep the query strip in shared memory and stream the
+// row strip twice instead; the t=0..71 accumulation order and xor-shuffle
+// trees are unchanged, so the result is bit-identical without the spill.
+__global__ void __launch_bounds__(256) inkwell_mix_fused_ptrs_h2304(InkMixPtrs rows,
+        const float* __restrict__ q, float* __restrict__ out,
+        int embd, int nrows, float scale) {
+    __shared__ float s_q[2304];
+    __shared__ float s_rms[64];
+    __shared__ float s_p[64];
+    const int qc = blockIdx.y;
+    const int w = threadIdx.x >> 5, lane = threadIdx.x & 31, nw = blockDim.x >> 5;
+    for (int i = threadIdx.x; i < embd; i += (int)blockDim.x)
+        s_q[i] = q[(size_t)qc * embd + i];
+    __syncthreads();
+    for (int j = w; j < nrows; j += nw) {
+        const float* col = rows.p[j];
+        float c[DF_MIX_NPL];
+#pragma unroll
+        for (int t = 0; t < DF_MIX_NPL; ++t) c[t] = col[lane + 32 * t];
+        float ss = 0.f;
+#pragma unroll
+        for (int t = 0; t < DF_MIX_NPL; ++t) ss += c[t] * c[t];
+        for (int m = 16; m; m >>= 1) ss += __shfl_xor_sync(~0u, ss, m);
+        const float rms = sqrtf(ss / (float)embd + 1e-6f);
+        float dp = 0.f;
+#pragma unroll
+        for (int t = 0; t < DF_MIX_NPL; ++t) dp += c[t] / rms * s_q[lane + 32 * t];
+        for (int m = 16; m; m >>= 1) dp += __shfl_xor_sync(~0u, dp, m);
+        if (lane == 0) { s_rms[j] = rms; s_p[j] = dp; }
+    }
+    __syncthreads();
+    if (threadIdx.x == 0) {
+        float mx = -INFINITY;
+        for (int j = 0; j < nrows; ++j) { s_p[j] *= scale; mx = fmaxf(mx, s_p[j]); }
+        float d = 0.f;
+        for (int j = 0; j < nrows; ++j) { s_p[j] = __expf(s_p[j] - mx); d += s_p[j]; }
+        for (int j = 0; j < nrows; ++j) s_p[j] /= d;
+    }
+    __syncthreads();
+    for (int e = blockIdx.x * blockDim.x + threadIdx.x; e < embd; e += (int)gridDim.x * (int)blockDim.x) {
+        float a = 0.f;
+        for (int j0 = 0; j0 < nrows; j0 += 8) {
+            float v[8];
+#pragma unroll
+            for (int u = 0; u < 8; ++u) v[u] = (j0 + u < nrows) ? rows.p[j0 + u][e] : 0.f;
+#pragma unroll
+            for (int u = 0; u < 8; ++u) if (j0 + u < nrows) a += v[u] / s_rms[j0 + u] * s_p[j0 + u];
+        }
+        out[(size_t)qc * embd + e] = a;
+    }
+}
+
+
+struct InkRms3Ptrs {
+    const float* x[3];
+    const float* w[3];
+};
+
+// Three independent ggml RMS-norm+multiply rows in one launch. This mirrors
+// the float4/1024-thread rms_norm_f32 reduction exactly for n=2304.
+__global__ void __launch_bounds__(1024) inkwell_rmsnorm_mul3_h2304(InkRms3Ptrs p,
+        float* __restrict__ out, int n, float eps) {
+    __shared__ float s_sum[32];
+    const int row = blockIdx.x;
+    const int tid = threadIdx.x;
+    const int lane = tid & 31, wid = tid >> 5;
+    const int n4 = n >> 2;
+    const float4* x4 = (const float4*)p.x[row];
+    const float4* w4 = (const float4*)p.w[row];
+    float4 xs = make_float4(0.f, 0.f, 0.f, 0.f);
+    float tmp = 0.f;
+    if (tid < n4) {
+        xs = x4[tid];
+        tmp += xs.x*xs.x + xs.y*xs.y + xs.z*xs.z + xs.w*xs.w;
+    }
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1) tmp += __shfl_xor_sync(~0u, tmp, off);
+    if (lane == 0) s_sum[wid] = tmp;
+    __syncthreads();
+    tmp = 0.f;
+    if (lane < 32) tmp = s_sum[lane];
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1) tmp += __shfl_xor_sync(~0u, tmp, off);
+    const float scale = rsqrtf(tmp / (float)n + eps);
+    if (tid < n4) {
+        float4 r = make_float4(scale*xs.x, scale*xs.y, scale*xs.z, scale*xs.w);
+        const float4 m = w4[tid];
+        r.x *= m.x;
+        r.y *= m.y;
+        r.z *= m.z;
+        r.w *= m.w;
+        ((float4*)(out + (size_t)row * n))[tid] = r;
+    }
+}
+
+extern "C" void ink_launch_rmsnorm_mul3(const float* const* xs, const float* const* ws,
+        float* out, int n, float eps, void* stream) {
+    InkRms3Ptrs p;
+    for (int i = 0; i < 3; ++i) { p.x[i] = xs[i]; p.w[i] = ws[i]; }
+    inkwell_rmsnorm_mul3_h2304<<<3, 1024, 0, (cudaStream_t)stream>>>(p, out, n, eps);
+}
+
 extern "C" void ink_launch_mix_ptrs(const float* const* rowptr, const float* q, float* out,
         int embd, int rows, int qcols, float scale, void* stream) {
     InkMixPtrs p;
     for (int i = 0; i < DF_MIX_MAX_ROWS + 1; ++i) p.p[i] = nullptr;
     for (int i = 0; i < rows && i < DF_MIX_MAX_ROWS; ++i) p.p[i] = rowptr[i];
-    inkwell_mix_fused_ptrs<<<dim3((embd + 255) / 256, qcols), 256, 0, (cudaStream_t)stream>>>(
-        p, q, out, embd, rows, scale);
+    if (embd == 2304) {
+        static int xb_env = -2;
+        if (xb_env == -2) {
+            const char* e = getenv("INKWELL_MIX_XB");
+            xb_env = e ? atoi(e) : -1;
+        }
+        int xb = xb_env > 0 ? xb_env : (qcols == 1 ? 9 : 3);
+        if (xb < 1) xb = 1;
+        if (xb > 9) xb = 9;
+        inkwell_mix_fused_ptrs_h2304<<<dim3((unsigned)xb, qcols), 256, 0, (cudaStream_t)stream>>>(
+            p, q, out, embd, rows, scale);
+    } else {
+        inkwell_mix_fused_ptrs<<<dim3((embd + 255) / 256, qcols), 256, 0, (cudaStream_t)stream>>>(
+            p, q, out, embd, rows, scale);
+    }
 }
 
 __global__ void inkwell_conv_step_add(
@@ -142,7 +259,8 @@ __global__ void __launch_bounds__(256) inkwell_attn_qkvr_prep(
         const float* __restrict__ tau,
         float* __restrict__ state, int k_region_off, int v_region_off,
         float* __restrict__ out,
-        int hd, int nh, int hkv, int nrel,
+        const int* __restrict__ kvpos, __half* __restrict__ kdst, __half* __restrict__ vdst,
+        int kvcap, int hd, int nh, int hkv, int nrel,
         float conv_scale, float qk_thr, float rel_thr) {
     __shared__ __align__(16) float s_conv[128];
     const int b = blockIdx.x;
@@ -173,7 +291,14 @@ __global__ void __launch_bounds__(256) inkwell_attn_qkvr_prep(
         __syncthreads();
         const float c = i < hd ? s_conv[i] : 0.f;
         const float f = df_clip_factor(c, qk_thr);
-        if (i < hd) out[(size_t)nh * hd + (size_t)h * hd + i] = c * f;
+        if (i < hd) {
+            const float y = c * f;
+            out[(size_t)nh * hd + (size_t)h * hd + i] = y;
+            if (kdst) {
+                const int pos = kvpos[0];
+                kdst[((size_t)h * kvcap + pos) * hd + i] = __float2half(y);
+            }
+        }
         return;
     }
     if (b < nh + 2 * hkv) {
@@ -192,6 +317,12 @@ __global__ void __launch_bounds__(256) inkwell_attn_qkvr_prep(
             const float scale = rsqrtf(tmp / (float)hd + 1e-6f);
             const float4 r = make_float4(scale*xs.x, scale*xs.y, scale*xs.z, scale*xs.w);
             *(float4*)(out + (size_t)(nh + hkv) * hd + (size_t)h * hd + 4 * i) = r;
+            if (vdst) {
+                const int pos = kvpos[0];
+                __half* d = vdst + ((size_t)h * kvcap + pos) * hd + 4 * i;
+                d[0] = __float2half(r.x); d[1] = __float2half(r.y);
+                d[2] = __float2half(r.z); d[3] = __float2half(r.w);
+            }
         }
         return;
     }
@@ -216,11 +347,13 @@ extern "C" void ink_launch_attn_qkvr_prep(
         const float* proj, int nmax, const float* dynkv,
         const float* kw, const float* vw, const float* qw, const float* rw,
         const float* tau, float* state, int k_region_off, int v_region_off,
-        float* out, int hd, int nh, int hkv, int nrel,
+        float* out, const int* kvpos, void* kdst, void* vdst, int kvcap,
+        int hd, int nh, int hkv, int nrel,
         float conv_scale, float qk_thr, float rel_thr, void* stream) {
     inkwell_attn_qkvr_prep<<<2 * nh + 2 * hkv, 256, 0, (cudaStream_t)stream>>>(
         proj, nmax, dynkv, kw, vw, qw, rw, tau, state, k_region_off, v_region_off,
-        out, hd, nh, hkv, nrel, conv_scale, qk_thr, rel_thr);
+        out, kvpos, (__half*)kdst, (__half*)vdst, kvcap, hd, nh, hkv, nrel,
+        conv_scale, qk_thr, rel_thr);
 }
 
 #endif

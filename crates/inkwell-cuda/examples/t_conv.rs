@@ -11,7 +11,7 @@ fn main() {
     unsafe {
         cu::conv_step_async(x.dev_ptr().cast_const().cast(), state.dev_ptr().cast(), 0,
             w.dev_ptr().cast_const().cast(), std::ptr::null(), ch as i32, 0, 0.4f32,
-            out.dev_ptr().cast());
+            out.dev_ptr().cast(), std::ptr::null_mut());
         cu::DevBuf::sync();
     }
     let r = out.read();

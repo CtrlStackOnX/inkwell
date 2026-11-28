@@ -13,6 +13,8 @@ extern "C" {
         embd: i32, rows: i32, qcols: i32, scale: f32, stream: *mut std::ffi::c_void);
     fn ink_launch_mix_ptrs(rows: *const *const f32, q: *const f32, out: *mut f32,
         embd: i32, nrows: i32, qcols: i32, scale: f32, stream: *mut std::ffi::c_void);
+    fn ink_launch_rmsnorm_mul3(xs: *const *const f32, ws: *const *const f32, out: *mut f32,
+        n: i32, eps: f32, stream: *mut std::ffi::c_void);
     pub fn ink_launch_router(logits: *const std::ffi::c_void, bias: *const std::ffi::c_void,
         out: *mut std::ffi::c_void, k: i32, n_exp: i32, wscale: f32, wfloor: f32, stream: *mut std::ffi::c_void);
     fn ink_launch_gate_router(w: *const std::ffi::c_void, x: *const f32, bias: *const std::ffi::c_void,
@@ -101,8 +103,8 @@ extern "C" {
     fn ink_launch_situ_pair(gu: *const f32, sgu: *const f32, hid: *mut f32, beta: f32, lin_beta: f32, ncols: i64, nslots: i64, stream: *mut c_void);
     fn ink_launch_exl3_gemv(trel: *const c_void, suh: *const c_void, svh: *const c_void, x: *const f32, y: *mut f32, k: i64, n: i64, ka: i64, halfk: i64, scratch: *mut f32, stream: *mut c_void);
     fn ink_launch_exl3_gemv_ntok(trel: *const c_void, suh: *const c_void, svh: *const c_void, x: *const f32, y: *mut f32, k: i64, n: i64, ka: i64, halfk: i64, scratch: *mut f32, stream: *mut c_void);
-    fn ink_launch_exl3_moe(dg: *const c_void, du: *const c_void, dd: *const c_void, ids: *const i32, x: *const f32, xh: *mut f32, gu: *mut f32, hid: *mut f32, dn: *mut f32, w: *const f32, out: *mut f32, nslots: i32, stream: *mut c_void, staging: *mut c_void, sdescs_g: *mut c_void, sdescs_u: *mut c_void, sdescs_d: *mut c_void, on_dev: i32, v2_descs_ok: i32);
-    fn ink_launch_exl3_moe_cached(dg: *const c_void, du: *const c_void, dd: *const c_void, ids: *const i32, x: *const f32, xh: *mut f32, gu: *mut f32, hid: *mut f32, dn: *mut f32, w: *const f32, out: *mut f32, nslots: i32, stream: *mut c_void, cache: *mut c_void, tag: *mut i32, map: *mut i32, miss: *mut i32, cnt: *mut i32, k: i32, slot_proj: i64, sdescs_g: *mut c_void, sdescs_u: *mut c_void, sdescs_d: *mut c_void, v2_descs_ok: i32, ptag: *const i32, pready: *const i32, bank: *mut c_void, pf_hit: *mut i32, hm: *mut i32, gexp: *const i32, soff: *mut u64, fl: *mut i32);
+    fn ink_launch_exl3_moe(dg: *const c_void, du: *const c_void, dd: *const c_void, ids: *const i32, x: *const f32, xh: *mut f32, gu: *mut f32, hid: *mut f32, dn: *mut f32, w: *const f32, out: *mut f32, nslots: i32, stream: *mut c_void, staging: *mut c_void, sdescs_g: *mut c_void, sdescs_u: *mut c_void, sdescs_d: *mut c_void, on_dev: i32, v2_descs_ok: i32, conv_w: *const f32, conv_res: *const f32, conv_state: *mut f32, conv_region_off: i32, conv_scale: f32);
+    fn ink_launch_exl3_moe_cached(dg: *const c_void, du: *const c_void, dd: *const c_void, ids: *const i32, x: *const f32, xh: *mut f32, gu: *mut f32, hid: *mut f32, dn: *mut f32, w: *const f32, out: *mut f32, nslots: i32, stream: *mut c_void, cache: *mut c_void, tag: *mut i32, map: *mut i32, miss: *mut i32, cnt: *mut i32, k: i32, slot_proj: i64, sdescs_g: *mut c_void, sdescs_u: *mut c_void, sdescs_d: *mut c_void, v2_descs_ok: i32, ptag: *const i32, pready: *const i32, bank: *mut c_void, pf_hit: *mut i32, hm: *mut i32, gexp: *const i32, soff: *mut u64, fl: *mut i32, conv_w: *const f32, conv_res: *const f32, conv_state: *mut f32, conv_region_off: i32, conv_scale: f32);
     fn ink_launch_exl3_moe_ntok(dg: *const c_void, du: *const c_void, dd: *const c_void, x8: *const f32, ids8: *const i32, w8: *const f32, out8: *mut f32, xh_e: *mut f32, gu_e: *mut f32, hid_e: *mut f32, dn_e: *mut f32, uids: *mut i32, eids: *mut i32, euni: *mut i32, etok: *mut i32, estart: *mut i32, epos: *mut i32, unexp: *mut i32, cache: *mut c_void, tag: *mut i32, map: *mut i32, miss: *mut i32, cnt: *mut i32, k: i32, slot_proj: i64, sdescs_g: *mut c_void, sdescs_u: *mut c_void, sdescs_d: *mut c_void, on_dev: i32, v2_descs_ok: i32, stream: *mut c_void, key_base: i32, nslots: i32, hm: *mut i32, gexp: *const i32, soff: *mut u64, fl: *mut i32);
     fn ink_launch_exl3_pf_clear(pready: *mut i32, side: *mut c_void);
     fn ink_launch_exl3_prefetch2(dg: *const c_void, du: *const c_void, dd: *const c_void,
@@ -142,7 +144,8 @@ extern "C" {
     fn ink_launch_attn_qkvr_prep(proj: *const f32, nmax: i32, dynkv: *const f32,
         kw: *const f32, vw: *const f32, qw: *const f32, rw: *const f32,
         tau: *const f32, state: *mut f32, k_region_off: i32, v_region_off: i32,
-        out: *mut f32, hd: i32, nh: i32, hkv: i32, nrel: i32,
+        out: *mut f32, kvpos: *const i32, kdst: *mut c_void, vdst: *mut c_void, kvcap: i32,
+        hd: i32, nh: i32, hkv: i32, nrel: i32,
         conv_scale: f32, qk_thr: f32, rel_thr: f32, stream: *mut c_void);
     fn ink_launch_exl3_gemv_mz(trel: *const *const c_void, suh: *const *const c_void, svh: *const *const c_void, x: *const *const f32, y: *mut f32, ystride: i64, scr: *const *mut f32, k: *const i64, n: *const i64, ka: *const i64, halfk: *const i64, nz: i32, stream: *mut c_void);
     fn ink_launch_expert_wsum(dn: *const f32, w: *const f32, sd: *const f32, out: *mut f32, ncols: i64, nslots: i64, stream: *mut c_void);
@@ -958,10 +961,10 @@ pub unsafe fn exl3_gemv_ntok_async(trel: *const c_void, suh: *const c_void, svh:
     x: *const f32, y: *mut f32, k: usize, n: usize, ka: usize, halfk: bool, scratch: *mut f32) {
     unsafe { ink_launch_exl3_gemv_ntok(trel, suh, svh, x, y, k as i64, n as i64, ka as i64, halfk as i64, scratch, stream()) };
 }
-/// EXL3 MoE per-slot expert chain (gate+up -> situ -> down -> wsum).
+/// Depthwise four-tap convolution state update.
 ///
 /// # Safety
-/// desc tables are pinned host-mapped u64[128][4] arrays.
+/// Raw device pointers; launched on the ggml cuda stream.
 pub unsafe fn conv_step_async(x_in: *const f32, state: *mut f32, region_off: i32,
     w: *const f32, dyn_p: *const f32, ch: i32, n_heads: i32, scale: f32, out: *mut f32, snap: *mut f32) {
     unsafe { ink_launch_conv_step(x_in, state, region_off, w, dyn_p, ch, n_heads, scale, out, snap, stream()) };
@@ -982,10 +985,12 @@ pub unsafe fn conv_step_add_async(x_in: *const f32, state: *mut f32, region_off:
 pub unsafe fn attn_qkvr_prep_async(proj: *const f32, nmax: i32, dynkv: *const f32,
     kw: *const f32, vw: *const f32, qw: *const f32, rw: *const f32,
     tau: *const f32, state: *mut f32, k_region_off: i32, v_region_off: i32,
-    out: *mut f32, hd: i32, nh: i32, hkv: i32, nrel: i32,
+    out: *mut f32, kvpos: *const i32, kdst: *mut c_void, vdst: *mut c_void, kvcap: i32,
+    hd: i32, nh: i32, hkv: i32, nrel: i32,
     conv_scale: f32, qk_thr: f32, rel_thr: f32) {
     unsafe { ink_launch_attn_qkvr_prep(proj, nmax, dynkv, kw, vw, qw, rw, tau, state,
-        k_region_off, v_region_off, out, hd, nh, hkv, nrel, conv_scale, qk_thr, rel_thr, stream()) };
+        k_region_off, v_region_off, out, kvpos, kdst, vdst, kvcap, hd, nh, hkv, nrel,
+        conv_scale, qk_thr, rel_thr, stream()) };
 }
 /// Fused L2 clip: y = (x*w) * min(1, thr/(||(x*w)|| + eps)) per column of x `[d, h]`.
 ///
@@ -1150,12 +1155,16 @@ pub fn ch2dense_startup() -> i32 {
     unsafe { ink_ch2dense_startup() }
 }
 
+/// EXL3 MoE per-slot expert chain (gate+up -> situ -> down -> wsum), with optional post-convolution fusion.
+///
+/// # Safety
+/// desc tables are pinned host-mapped u64[128][4] arrays.
 pub unsafe fn exl3_moe_async(dg: *const c_void, du: *const c_void, dd: *const c_void,
     ids: *const i32, x: *const f32, xh: *mut f32, gu: *mut f32, hid: *mut f32, dn: *mut f32,
     w: *const f32, out: *mut f32, nslots: i32,
     staging: *mut c_void, sdescs_g: *mut c_void, sdescs_u: *mut c_void, sdescs_d: *mut c_void,
-    on_dev: bool, v2_descs_ok: bool) {
-    unsafe { ink_launch_exl3_moe(dg, du, dd, ids, x, xh, gu, hid, dn, w, out, nslots, stream(), staging, sdescs_g, sdescs_u, sdescs_d, i32::from(on_dev), i32::from(v2_descs_ok)) };
+    on_dev: bool, v2_descs_ok: bool, conv_w: *const f32, conv_res: *const f32, conv_state: *mut f32, conv_region_off: i32, conv_scale: f32) {
+    unsafe { ink_launch_exl3_moe(dg, du, dd, ids, x, xh, gu, hid, dn, w, out, nslots, stream(), staging, sdescs_g, sdescs_u, sdescs_d, i32::from(on_dev), i32::from(v2_descs_ok), conv_w, conv_res, conv_state, conv_region_off, conv_scale) };
 }
 
 /// Cached variant: per-layer VRAM cache of expert blobs; copies only misses.
@@ -1169,8 +1178,8 @@ pub unsafe fn exl3_moe_cached_async(dg: *const c_void, du: *const c_void, dd: *c
     cache: *mut c_void, tag: *mut i32, map: *mut i32, miss: *mut i32, cnt: *mut i32, k: i32,
     slot_proj: i64, sdescs_g: *mut c_void, sdescs_u: *mut c_void, sdescs_d: *mut c_void,
     v2_descs_ok: bool, ptag: *const i32, pready: *const i32, bank: *mut c_void, pf_hit: *mut i32, hm: *mut i32,
-    gexp: *const i32, soff: *mut u64, fl: *mut i32) {
-    unsafe { ink_launch_exl3_moe_cached(dg, du, dd, ids, x, xh, gu, hid, dn, w, out, nslots, stream(), cache, tag, map, miss, cnt, k, slot_proj, sdescs_g, sdescs_u, sdescs_d, i32::from(v2_descs_ok), ptag, pready, bank, pf_hit, hm, gexp, soff, fl) };
+    gexp: *const i32, soff: *mut u64, fl: *mut i32, conv_w: *const f32, conv_res: *const f32, conv_state: *mut f32, conv_region_off: i32, conv_scale: f32) {
+    unsafe { ink_launch_exl3_moe_cached(dg, du, dd, ids, x, xh, gu, hid, dn, w, out, nslots, stream(), cache, tag, map, miss, cnt, k, slot_proj, sdescs_g, sdescs_u, sdescs_d, i32::from(v2_descs_ok), ptag, pready, bank, pf_hit, hm, gexp, soff, fl, conv_w, conv_res, conv_state, conv_region_off, conv_scale) };
 }
 /// Union-batched MoE for the 8-token verify path: expands (expert,consumer)
 /// pairs, reads each unique expert once, groups outputs back per token.
@@ -1424,6 +1433,15 @@ pub unsafe fn mix_async(st: *const std::ffi::c_void, q: *const std::ffi::c_void,
 pub unsafe fn mix_ptrs_async(rows: *const *const f32, q: *const f32,
     out: *mut f32, embd: i32, nrows: i32, qcols: i32, scale: f32) {
     unsafe { ink_launch_mix_ptrs(rows, q, out, embd, nrows, qcols, scale, stream()) };
+}
+
+/// Three independent RMS-norm+multiply rows in one launch (n=2304 Inkling path).
+///
+/// # Safety
+/// `xs` and `ws` are host arrays of three aligned, contiguous device pointers.
+pub unsafe fn rmsnorm_mul3_async(xs: *const *const f32, ws: *const *const f32,
+    out: *mut f32, n: i32, eps: f32) {
+    unsafe { ink_launch_rmsnorm_mul3(xs, ws, out, n, eps, stream()) };
 }
 
 extern "C" {

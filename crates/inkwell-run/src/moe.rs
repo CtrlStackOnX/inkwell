@@ -329,6 +329,13 @@ pub fn exl3_descs_v2_ok(descs: &[u64]) -> bool {
     }))
 }
 
+pub struct MoeExl3Call {
+    /// Shared per-layer EXL3 bindings.
+    pub args: *const MoeArgsExl3,
+    /// Whether this graph node fuses the post-MoE convolution and residual add.
+    pub fuse_conv: bool,
+}
+
 /// Per-expert EXL3 descriptor tables for one layer visit:
 /// `{trellis_ptr, suh_ptr, svh_ptr, ka | halfk<<8}`. The descriptor memory is
 /// device-resident by default; the expert blobs it points to may still be
@@ -487,7 +494,8 @@ pub const EXL3_STAGE_PROJ: usize = 1334016;
 /// Called by ggml with `dst->src[]` = `[x, ids, w]` and `userdata = &MoeArgsExl3`.
 #[expect(clippy::cast_ptr_alignment, reason = "ggml tensors are f32/i32 aligned")]
 unsafe extern "C" fn moe_cb_exl3(dst: *mut c_void, _ith: i32, _nth: i32, ud: *mut c_void) {
-    let a = unsafe { &*ud.cast::<MoeArgsExl3>() };
+    let call = unsafe { &*ud.cast::<MoeExl3Call>() };
+    let a = unsafe { &*call.args };
     let st = staging();
     unsafe { cu::set_stream(inkwell_ggml::cuda_stream()) };
     let src = |i: i32| unsafe {
@@ -497,6 +505,12 @@ unsafe extern "C" fn moe_cb_exl3(dst: *mut c_void, _ith: i32, _nth: i32, ud: *mu
     let x_dev = src(0) as *const f32;
     let ids_dev = src(1) as *const i32;
     let w_dev = src(2) as *const f32;
+    let fuse_conv = call.fuse_conv;
+    let conv_w = if fuse_conv { src(3) as *const f32 } else { std::ptr::null() };
+    let conv_res = if fuse_conv { src(4) as *const f32 } else { std::ptr::null() };
+    let conv_state = if fuse_conv { src(5) as *mut f32 } else { std::ptr::null_mut() };
+    let conv_region_off = 2 * 1024 + N_EMBD as i32;
+    let conv_scale = 1.0 / 5.0f32.sqrt();
     static MOE_SKIP: OnceLock<bool> = OnceLock::new();
     static MOE_IDSEQ: OnceLock<bool> = OnceLock::new();
     static MOE_IDLOG: OnceLock<bool> = OnceLock::new();
@@ -535,7 +549,8 @@ unsafe extern "C" fn moe_cb_exl3(dst: *mut c_void, _ith: i32, _nth: i32, ud: *mu
                 c.hm.dev_ptr().cast(),
                 c.gexp.as_ref().map_or(std::ptr::null(), |b| b.dev_ptr().cast()),
                 c.soff.as_ref().map_or(std::ptr::null_mut(), |b| b.dev_ptr().cast()),
-                c.fl.as_ref().map_or(std::ptr::null_mut(), |b| b.dev_ptr().cast()));
+                c.fl.as_ref().map_or(std::ptr::null_mut(), |b| b.dev_ptr().cast()),
+                conv_w, conv_res, conv_state, conv_region_off, conv_scale);
         } else {
             if idlog { moe_idlog(ids_dev, a.layer); }
             cu::exl3_moe_async(a.descs_g.dev(), a.descs_u.dev(), a.descs_d.dev(), ids_dev,
@@ -546,7 +561,7 @@ unsafe extern "C" fn moe_cb_exl3(dst: *mut c_void, _ith: i32, _nth: i32, ud: *mu
                 st.sdescs_g.lock().expect("sg").dev_ptr(),
                 st.sdescs_u.lock().expect("su").dev_ptr(),
                 st.sdescs_d.lock().expect("sd").dev_ptr(),
-                a.on_dev, a.v2_descs_ok);
+                a.on_dev, a.v2_descs_ok, conv_w, conv_res, conv_state, conv_region_off, conv_scale);
         }
     }
 }

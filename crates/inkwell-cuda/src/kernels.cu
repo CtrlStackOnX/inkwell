@@ -6761,6 +6761,8 @@ __global__ void inkwell_had_out_wsum_moe(const uint64_t* __restrict__ descs_d,
     }
 }
 
+#include "decode_mega.cuh"
+
 static inline bool ink_no_hadvec() {
     static int v = -1;
     if (v < 0) v = getenv("INKWELL_NO_HADVEC") ? 1 : 0;
@@ -7544,7 +7546,7 @@ extern "C" void ink_launch_exl3_moe(const void* descs_g, const void* descs_u, co
                                     float* xh, float* gu, float* hid, float* dn,
                                     const float* w, float* out, int nslots, void* stream,
                                     void* staging, void* sdescs_g, void* sdescs_u, void* sdescs_d,
-                                    int on_dev, int v2_descs_ok) {
+                                    int on_dev, int v2_descs_ok, const float* conv_w, const float* conv_res, float* conv_state, int conv_region_off, float conv_scale) {
     const cudaStream_t st = (cudaStream_t)stream;
     static cudaStream_t st2 = nullptr;
     static cudaEvent_t ev_ids = nullptr, ev_dstg = nullptr;
@@ -7614,9 +7616,8 @@ extern "C" void ink_launch_exl3_moe(const void* descs_g, const void* descs_u, co
     }
     dim3 gout(hadvec ? (NG + 383) / 384 : (NG + 511) / 512, nslots, 2);
     if (hadvec) {
-        inkwell_exl3_had_out_moe_vec<<<gout, 96, 0, st>>>(G, U, ids, dn, gu, NG, 2 * NG, 0, ND, NG);
         if (!on_dev) cudaStreamWaitEvent(st, ev_dstg, 0);
-        inkwell_situ_had_in_moe<<<dim3(3, nslots), 96, 0, st>>>(gu, D, ids, xh, 4.f, 25.f, NG);
+        inkwell_moe_out_situ_had_vec<<<dim3(3, nslots), 96, 0, st>>>(G, U, D, ids, dn, xh, NG, ND, 4.f, 25.f);
     } else {
         inkwell_exl3_had_out_moe<<<gout, 128, 0, st>>>(G, U, ids, dn, gu, NG, 2 * NG, 0, ND, NG);
         inkwell_situ_pair<<<(unsigned)((nslots * NG + 255) / 256), 256, 0, st>>>(gu, nullptr, hid, 4.f, 25.f, NG, nslots);
@@ -7639,7 +7640,9 @@ extern "C" void ink_launch_exl3_moe(const void* descs_g, const void* descs_u, co
                                                  dn, ND, 0, KD / 16, ND / 16, KD, ND, nky, nullptr, 0);
     }
     if (hadvec) {
-        inkwell_had_out_wsum_moe<<<dim3(ND / 128), 256, 0, st>>>(D, ids, dn, w, out, ND);
+        if (conv_w) inkwell_had_out_wsum_conv_moe<<<dim3(ND / 128), 256, 0, st>>>(D, ids, dn, w,
+            conv_w, conv_res, conv_state, conv_region_off, conv_scale, out, ND);
+        else inkwell_had_out_wsum_moe<<<dim3(ND / 128), 256, 0, st>>>(D, ids, dn, w, out, ND);
     } else {
         dim3 dout((ND + 511) / 512, nslots, 1);
         inkwell_exl3_had_out_moe<<<dout, 128, 0, st>>>(D, nullptr, ids, dn, xh /*reuse xh as y*/, ND, ND, 0, ND, 0);
@@ -7656,7 +7659,9 @@ extern "C" void ink_launch_exl3_moe_cached(const void* descs_g, const void* desc
                                     int64_t slot_proj,
                                     void* sdescs_g, void* sdescs_u, void* sdescs_d,
                                     int v2_descs_ok, const void* ptag, const void* pready, void* bank, int* pf_hit,
-                                    int* hm, const int* gexp, uint64_t* soff, int* fl) {
+                                    int* hm, const int* gexp, uint64_t* soff, int* fl,
+                                    const float* conv_w, const float* conv_res, float* conv_state,
+                                    int conv_region_off, float conv_scale) {
     const cudaStream_t st = (cudaStream_t)stream;
     // INKWELL_SKIP_CCOPY=1 (timing debug): ccopy writes slot metadata but
     // moves no data — bounds how much staging sits on the critical path.
@@ -7791,8 +7796,7 @@ extern "C" void ink_launch_exl3_moe_cached(const void* descs_g, const void* desc
     }
     dim3 gout(hadvec ? (NG + 383) / 384 : (NG + 511) / 512, nslots, 2);
     if (hadvec) {
-        inkwell_exl3_had_out_moe_vec<<<gout, 96, 0, st>>>(G, U, ids, dn, gu, NG, 2 * NG, 0, ND, NG);
-        inkwell_situ_had_in_moe<<<dim3(3, nslots), 96, 0, st>>>(gu, D, ids, xh, 4.f, 25.f, NG);
+        inkwell_moe_out_situ_had_vec<<<dim3(3, nslots), 96, 0, st>>>(G, U, D, ids, dn, xh, NG, ND, 4.f, 25.f);
     } else {
         inkwell_exl3_had_out_moe<<<gout, 128, 0, st>>>(G, U, ids, dn, gu, NG, 2 * NG, 0, ND, NG);
         inkwell_situ_pair<<<(unsigned)((nslots * NG + 255) / 256), 256, 0, st>>>(gu, nullptr, hid, 4.f, 25.f, NG, nslots);
@@ -7815,7 +7819,9 @@ extern "C" void ink_launch_exl3_moe_cached(const void* descs_g, const void* desc
                                                  dn, ND, 0, KD / 16, ND / 16, KD, ND, nky, nullptr, 0);
     }
     if (hadvec) {
-        inkwell_had_out_wsum_moe<<<dim3(ND / 128), 256, 0, st>>>(D, ids, dn, w, out, ND);
+        if (conv_w) inkwell_had_out_wsum_conv_moe<<<dim3(ND / 128), 256, 0, st>>>(D, ids, dn, w,
+            conv_w, conv_res, conv_state, conv_region_off, conv_scale, out, ND);
+        else inkwell_had_out_wsum_moe<<<dim3(ND / 128), 256, 0, st>>>(D, ids, dn, w, out, ND);
     } else {
         dim3 dout((ND + 511) / 512, nslots, 1);
         inkwell_exl3_had_out_moe<<<dout, 128, 0, st>>>(D, nullptr, ids, dn, xh /*reuse xh as y*/, ND, ND, 0, ND, 0);
