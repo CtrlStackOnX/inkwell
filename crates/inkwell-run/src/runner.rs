@@ -6154,7 +6154,11 @@ impl Runner {
             let last = unsafe { a.ptr("head").add((c-1)*2304) };
             if let Some(oi) = self.output_exl3 {
                 let e = &*self.exl3_w[oi];
-                pf_exl3(e, last.cast_const(), a.ptr("logits"), 1, a.ptr("scratch"));
+                unsafe {
+                    inkwell_cuda::exl3_gemv_async(e.trel.dev_ptr().cast_const(), e.suh.dev_ptr().cast_const(),
+                        e.svh.dev_ptr().cast_const(), last.cast_const(), a.ptr("logits"), e.k, e.n, e.ka, e.halfk,
+                        e.scratch.dev_ptr().cast());
+                }
                 let mut logits = vec![0f32; self.cfg.vocab_unpadded as usize];
                 if self.cfg.softcap != 0.0 {
                     unsafe { inkwell_cuda::pf_softcap_async(a.ptr("logits"), logits.len() as i32, self.cfg.softcap) };

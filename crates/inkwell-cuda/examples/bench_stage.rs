@@ -49,7 +49,7 @@ fn main() {
                 ids_dev.dev_ptr() as *const i32, x.dev_ptr().cast::<f32>(),
                 xh.dev_ptr().cast::<f32>(), gu.dev_ptr().cast::<f32>(), hid.dev_ptr().cast::<f32>(), dn.dev_ptr().cast::<f32>(),
                 wv.dev_ptr().cast::<f32>(), out.dev_ptr().cast::<f32>(), 8,
-                stage.dev_ptr(), sd.dev_ptr(), sd.dev_ptr(), sd.dev_ptr());
+                stage.dev_ptr(), sd.dev_ptr(), sd.dev_ptr(), sd.dev_ptr(), false, false);
         }
         cudaEventRecord(e1, std::ptr::null_mut());
         cudaEventSynchronize(e1);
