@@ -1569,6 +1569,10 @@ extern "C" {
     fn ink_launch_pf_embed_bf16(embd: *const c_void, ids: *const i32, out: *mut f32,
         c: i32, n: i32, stride_bytes: i64, stream: *mut c_void);
     fn ink_launch_pf_rmsnorm(x: *mut f32, w: *const f32, rows: i32, n: i32, eps: f32, stream: *mut c_void);
+    fn ink_launch_pf_rmsnorm_oob(src: *const f32, dst: *mut f32, w: *const f32, rows: i32, n: i32, eps: f32, stream: *mut c_void);
+    fn ink_launch_pf_zero_f32(dst: *mut f32, n: i64, stream: *mut c_void);
+    fn ink_launch_pf_zero_i32(dst: *mut i32, n: i64, stream: *mut c_void);
+    fn ink_launch_pf_copy_f32(dst: *mut f32, src: *const f32, n: i64, stream: *mut c_void);
     fn ink_launch_pf_clip_heads(x: *mut f32, scale: *const f32, c: i32, heads: i32, d: i32, thr: f32, stream: *mut c_void);
     fn ink_launch_pf_add(x: *mut f32, y: *const f32, n: i64, stream: *mut c_void);
     fn ink_launch_pf_mul_sigmoid(x: *mut f32, gate: *const f32, n: i64, stream: *mut c_void);
@@ -1671,6 +1675,10 @@ macro_rules! pfwrap {
 }
 pfwrap!(pf_embed_async, ink_launch_pf_embed_bf16, embd: *const c_void, ids: *const i32, out: *mut f32, c: i32, n: i32, stride_bytes: i64);
 pfwrap!(pf_rmsnorm_async, ink_launch_pf_rmsnorm, x: *mut f32, w: *const f32, rows: i32, n: i32, eps: f32);
+pfwrap!(pf_rmsnorm_oob_async, ink_launch_pf_rmsnorm_oob, src: *const f32, dst: *mut f32, w: *const f32, rows: i32, n: i32, eps: f32);
+pfwrap!(pf_zero_f32_async, ink_launch_pf_zero_f32, dst: *mut f32, n: i64);
+pfwrap!(pf_zero_i32_async, ink_launch_pf_zero_i32, dst: *mut i32, n: i64);
+pfwrap!(pf_copy_f32_async, ink_launch_pf_copy_f32, dst: *mut f32, src: *const f32, n: i64);
 pfwrap!(pf_clip_async, ink_launch_pf_clip_heads, x: *mut f32, scale: *const f32, c: i32, heads: i32, d: i32, thr: f32);
 pfwrap!(pf_add_async, ink_launch_pf_add, x: *mut f32, y: *const f32, n: i64);
 pfwrap!(pf_mul_sigmoid_async, ink_launch_pf_mul_sigmoid, x: *mut f32, gate: *const f32, n: i64);

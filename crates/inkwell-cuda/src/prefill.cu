@@ -102,6 +102,46 @@ __device__ __forceinline__ void pf_had128_warp(float* __restrict__ v, int ebase)
     }
 }
 
+extern "C" __global__ void inkwell_pf_zero_f32(float* dst, long long n) {
+    const long long i = (long long)blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) dst[i] = 0.f;
+}
+
+extern "C" void ink_launch_pf_zero_f32(float* dst, long long n, void* stream) {
+    if (n <= 0) return;
+    inkwell_pf_zero_f32<<<(unsigned)((n + 255) / 256), 256, 0, (cudaStream_t)stream>>>(dst, n);
+}
+
+extern "C" __global__ void inkwell_pf_zero_i32(int* dst, long long n) {
+    const long long i = (long long)blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) dst[i] = 0;
+}
+
+extern "C" void ink_launch_pf_zero_i32(int* dst, long long n, void* stream) {
+    if (n <= 0) return;
+    inkwell_pf_zero_i32<<<(unsigned)((n + 255) / 256), 256, 0, (cudaStream_t)stream>>>(dst, n);
+}
+
+extern "C" __global__ void inkwell_pf_copy_f32(float* dst, const float* src, long long n) {
+    const long long tid = (long long)blockIdx.x * blockDim.x + threadIdx.x;
+    const long long stride = (long long)gridDim.x * blockDim.x;
+    if ((((uintptr_t)dst | (uintptr_t)src) & 0xfu) == 0) {
+        const long long n4 = n >> 2;
+        for (long long i = tid; i < n4; i += stride)
+            ((float4*)dst)[i] = ((const float4*)src)[i];
+        for (long long i = (n4 << 2) + tid; i < n; i += stride) dst[i] = src[i];
+    } else {
+        for (long long i = tid; i < n; i += stride) dst[i] = src[i];
+    }
+}
+
+extern "C" void ink_launch_pf_copy_f32(float* dst, const float* src, long long n, void* stream) {
+    if (n <= 0) return;
+    const long long items = (n + 3) / 4;
+    const unsigned blocks = (unsigned)std::min<long long>(2048, (items + 255) / 256);
+    inkwell_pf_copy_f32<<<blocks, 256, 0, (cudaStream_t)stream>>>(dst, src, n);
+}
+
 extern "C" __global__ void inkwell_exl3_had_in_prefill(
         const float* __restrict__ x, const uint16_t* __restrict__ suh,
         float* __restrict__ xh, int m, int k) {
@@ -1063,7 +1103,7 @@ extern "C" void ink_launch_exl3_gemm_smem(const void* trel, const void* suh, con
         int32_t* xq = (int32_t*)scratch;
         float* xscale = scratch + (size_t)M * k / 4;
         float* rowsum = xscale + (size_t)M * (k / 128);
-        cudaMemsetAsync(rowsum, 0, (size_t)M * 4, st);
+        ink_launch_pf_zero_f32(rowsum, M, st);
         inkwell_exl3_had_in_q8<<<gi, 128, 0, st>>>(x, (const uint16_t*)suh, xq, xscale, rowsum, M, (int)k);
         if (tn <= 72) {
             dim3 g((tn + 3) / 4, (M + 31) / 32);
@@ -2173,7 +2213,7 @@ extern "C" void ink_launch_exl3_moe_group_sort(const int* ids, const float* weig
         tile_expert, tile_start, tile_count, tile_n);
 }
 
-__global__ void inkwell_moe_fill_row_expert(const int*, const int*, const int*, const int*, int*);
+__global__ void inkwell_moe_fill_row_expert(const int*, const int*, const int*, const int*, int*, int, int);
 __global__ void inkwell_moe_had_out_pair_rows(const uint64_t*, const uint64_t*, const int*, const float*, const float*, float*, int, int, int);
 
 static void pf_launch_grouped_gemm_dp4a(bool bm64, dim3 g, const void* descs,
@@ -2240,8 +2280,13 @@ extern "C" void ink_launch_exl3_moe_grouped_gemm_batch(
     float* dn_sep = (float*)(((uintptr_t)(row_expert + P) + 15) & ~(uintptr_t)15);
     float* dn = separate_dn ? dn_sep : tg;
     // row_expert is derived on-device: one row per expanded selection.
-    // tile_start/count are inclusive contiguous ranges; expand them with a tiny kernel below.
-    inkwell_moe_fill_row_expert<<<256, 64, 0, st>>>(tile_expert, tile_start, tile_count, tile_n, row_expert);
+    // tile_start/count are inclusive contiguous ranges; expand only the tiles
+    // consumed by this micro-batch instead of rewriting every tile each time.
+    if (batch_rows > 0 && tile_batches > 0) {
+        const unsigned fill_blocks = (unsigned)std::min(256, tile_batches);
+        inkwell_moe_fill_row_expert<<<fill_blocks, 64, 0, st>>>(tile_expert, tile_start, tile_count, tile_n, row_expert,
+            tile_base, tile_batches);
+    }
     if (batch_rows > 0 && tile_batches > 0) {
     dim3 hig((KG / 128 + 3) / 4, batch_rows), hug((KG / 128 + 3) / 4, batch_rows);
     const char* bm64e = getenv("INKWELL_PF_MOE_BM64");
@@ -2256,18 +2301,18 @@ extern "C" void ink_launch_exl3_moe_grouped_gemm_batch(
         float* xsg = xhg + (size_t)P * KG / 4;
         float* xsu = xhu + (size_t)P * KG / 4;
         float* xsd = xhu + (size_t)P * NG / 4;
-        cudaMemsetAsync(rowsum + row_base, 0, (size_t)batch_rows * 4, st);
+        ink_launch_pf_zero_f32(rowsum + row_base, batch_rows, st);
         inkwell_moe_had_in_rows_q8<<<hig, 128, 0, st>>>((const uint64_t*)descs_g, row_expert, sorted_token, x,
             xqg, xsg, rowsum, row_base, batch_rows, KG);
         pf_launch_grouped_gemm_dp4a(bm64, gg, descs_g, tile_expert, tile_start, tile_count, tile_n,
             xqg, xsg, rowsum, tg, KG / 16, NG / 16, tile_base, st);
-        cudaMemsetAsync(rowsum + row_base, 0, (size_t)batch_rows * 4, st);
+        ink_launch_pf_zero_f32(rowsum + row_base, batch_rows, st);
         inkwell_moe_had_in_rows_q8<<<hug, 128, 0, st>>>((const uint64_t*)descs_u, row_expert, sorted_token, x,
             xqu, xsu, rowsum, row_base, batch_rows, KG);
         pf_launch_grouped_gemm_dp4a(bm64, gg, descs_u, tile_expert, tile_start, tile_count, tile_n,
             xqu, xsu, rowsum, tu, KG / 16, NG / 16, tile_base, st);
         dim3 hd((NG / 128 + 3) / 4, batch_rows);
-        cudaMemsetAsync(rowsum + row_base, 0, (size_t)batch_rows * 4, st);
+        ink_launch_pf_zero_f32(rowsum + row_base, batch_rows, st);
         inkwell_moe_pair_situ_had_q8<<<hd, 128, 0, st>>>((const uint64_t*)descs_g, (const uint64_t*)descs_u,
             (const uint64_t*)descs_d, row_expert, tg, tu,
             xqd, xsd, rowsum, 4.f, 25.f, row_base, batch_rows, NG);
@@ -2319,9 +2364,9 @@ extern "C" void ink_launch_exl3_moe_grouped_gemm(
 }
 
 __global__ void inkwell_moe_fill_row_expert(const int* tile_expert, const int* tile_start,
-        const int* tile_count, const int* tile_n, int* row_expert) {
-    const int tn = *tile_n;
-    for (int t = blockIdx.x; t < tn; t += gridDim.x) {
+        const int* tile_count, const int* tile_n, int* row_expert, int tile_base, int tile_batches) {
+    const int end = min(*tile_n, tile_base + tile_batches);
+    for (int t = tile_base + blockIdx.x; t < end; t += gridDim.x) {
         const int ex = tile_expert[t];
         const int st = tile_start[t];
         const int cnt = tile_count[t];
@@ -3262,6 +3307,84 @@ extern "C" void ink_launch_pf_rmsnorm(float* x, const float* w, int rows, int n,
         return;
     }
     inkwell_pf_rmsnorm<<<rows, 256, 0, (cudaStream_t)stream>>>(x, w, rows, n, eps);
+}
+
+extern "C" __global__ void inkwell_pf_rmsnorm_oob(const float* __restrict__ src,
+        float* __restrict__ dst, const float* __restrict__ w, int rows, int n, float eps) {
+    __shared__ float sm[256];
+    const int row = blockIdx.x;
+    const int tid = threadIdx.x;
+    float ss = 0.f;
+    for (int i = tid; i < n; i += blockDim.x) {
+        const float v = src[(size_t)row * n + i];
+        ss = fmaf(v, v, ss);
+    }
+    sm[tid] = ss;
+    __syncthreads();
+    for (int s = blockDim.x / 2; s; s >>= 1) {
+        if (tid < s) sm[tid] += sm[tid + s];
+        __syncthreads();
+    }
+    const float inv = 1.f / sqrtf(sm[0] / (float)n + eps);
+    for (int i = tid; i < n; i += blockDim.x) {
+        float v = src[(size_t)row * n + i] * inv;
+        if (w) v *= w[i];
+        dst[(size_t)row * n + i] = v;
+    }
+    (void)rows;
+}
+
+template <int BS>
+__global__ void inkwell_pf_rmsnorm_oob_exact(const float* __restrict__ src,
+        float* __restrict__ dst, const float* __restrict__ w, int n, float eps) {
+    __shared__ float s_sum[32];
+    const int tid = threadIdx.x;
+    const int lane = tid & 31;
+    const int wid = tid >> 5;
+    const float* sr = src + (size_t)blockIdx.x * n;
+    float* dr = dst + (size_t)blockIdx.x * n;
+    const int n4 = n >> 2;
+    float4 xs = make_float4(0.f, 0.f, 0.f, 0.f);
+    float tmp = 0.f;
+    if (tid < n4) {
+        xs = ((const float4*)sr)[tid];
+        tmp += xs.x * xs.x + xs.y * xs.y + xs.z * xs.z + xs.w * xs.w;
+    }
+#pragma unroll
+    for (int m = 16; m; m >>= 1) tmp += __shfl_xor_sync(0xffffffffu, tmp, m);
+    if (lane == 0) s_sum[wid] = tmp;
+    __syncthreads();
+    tmp = 0.f;
+    if (lane < BS / 32) tmp = s_sum[lane];
+#pragma unroll
+    for (int m = 16; m; m >>= 1) tmp += __shfl_xor_sync(0xffffffffu, tmp, m);
+    const float scale = rsqrtf(__fdiv_rn(tmp, (float)n) + eps);
+    if (tid < n4) {
+        float4 r = make_float4(scale * xs.x, scale * xs.y, scale * xs.z, scale * xs.w);
+        if (w) {
+            const int i = tid * 4;
+            r.x *= w[i];
+            r.y *= w[i + 1];
+            r.z *= w[i + 2];
+            r.w *= w[i + 3];
+        }
+        ((float4*)dr)[tid] = r;
+    }
+}
+
+extern "C" void ink_launch_pf_rmsnorm_oob(const float* src, float* dst, const float* w,
+        int rows, int n, float eps, void* stream) {
+    const int n4 = n >> 2;
+    if ((n & 3) == 0 && n4 <= 1024) {
+        const cudaStream_t st = (cudaStream_t)stream;
+        if (n4 <= 32) inkwell_pf_rmsnorm_oob_exact<32><<<rows, 32, 0, st>>>(src, dst, w, n, eps);
+        else if (n4 <= 128) inkwell_pf_rmsnorm_oob_exact<128><<<rows, 128, 0, st>>>(src, dst, w, n, eps);
+        else if (n4 <= 256) inkwell_pf_rmsnorm_oob_exact<256><<<rows, 256, 0, st>>>(src, dst, w, n, eps);
+        else if (n4 <= 512) inkwell_pf_rmsnorm_oob_exact<512><<<rows, 512, 0, st>>>(src, dst, w, n, eps);
+        else inkwell_pf_rmsnorm_oob_exact<1024><<<rows, 1024, 0, st>>>(src, dst, w, n, eps);
+        return;
+    }
+    inkwell_pf_rmsnorm_oob<<<rows, 256, 0, (cudaStream_t)stream>>>(src, dst, w, rows, n, eps);
 }
 
 extern "C" __global__ void inkwell_pf_clip_heads(float* __restrict__ x,

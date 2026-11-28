@@ -2141,6 +2141,7 @@ impl Runner {
         {
             let _g = crate::prof::guard("warm_staging");
             crate::moe::warm_staging(); // staging buffers must exist before CUDA-graph capture
+            let _ = pf_pinned_pool();
         }
         // Pinned layers stage expert blobs over PCIe every visit (~25-40 ms/tok
         // total). Cache k experts/layer in VRAM; k must be ≥ N_SLOTS(8) so a
@@ -5878,7 +5879,9 @@ fn pf_dense_exact_layout(w: Ptr, n: usize, k: usize) -> bool {
 }
 
 fn pf_copy(dst: *mut f32, src: *const f32, bytes: usize) {
-    unsafe { inkwell_cuda::memcpy_d2d_async(dst.cast(), src.cast(), bytes) };
+    if bytes == 0 || dst as *const f32 == src { return; }
+    assert_eq!(bytes % 4, 0, "pf_copy float bytes");
+    unsafe { inkwell_cuda::pf_copy_f32_async(dst, src, (bytes / 4) as i64) };
 }
 fn pf_exl3(e: &Exl3W, x: *const f32, y: *mut f32, c: usize, scratch: *mut f32) {
     unsafe {
@@ -5907,6 +5910,13 @@ impl Runner {
     fn pf_norm(&self, x: *mut f32, w: Ptr, rows: usize, n: usize) {
         unsafe { inkwell_cuda::pf_rmsnorm_async(x, tdata(w).cast_const(), rows as i32, n as i32, 1e-6) };
     }
+    fn pf_norm_oob(&self, src: *const f32, dst: *mut f32, w: Ptr, rows: usize, n: usize) {
+        if src == dst.cast_const() {
+            self.pf_norm(dst, w, rows, n);
+        } else {
+            unsafe { inkwell_cuda::pf_rmsnorm_oob_async(src, dst, tdata(w).cast_const(), rows as i32, n as i32, 1e-6) };
+        }
+    }
     fn pf_dense(&self, x: *const f32, w: Ptr, y: *mut f32, c: usize, n: usize, k: usize) {
         let bf = i32::from(ttype(w) == BF16);
         unsafe {
@@ -5926,7 +5936,7 @@ impl Runner {
         }
     }
     #[expect(clippy::too_many_arguments)]
-    fn pf_control(&self, a: &PfArena, cur: *mut f32, msg: *const f32, l: &L, ctrl: usize) {
+    fn pf_control(&self, a: &PfArena, cur_in: *const f32, cur_out: *mut f32, msg: *const f32, l: &L, ctrl: usize) {
         let c = a.c;
         let (n, h) = (2304usize, c * 2304);
         let (x0, x1, cat, gate, gain) =
@@ -5945,30 +5955,31 @@ impl Runner {
             };
             if exact {
                 unsafe {
-                    inkwell_cuda::pf_ctrl_exact_async(cur.cast_const(), msg, tdata(dn).cast(),
-                        tdata(gfcat).cast(), gate, cur, c as i32, n as i32, 64, 1e-6, fo as i32);
+                    inkwell_cuda::pf_ctrl_exact_async(cur_in, msg, tdata(dn).cast(),
+                        tdata(gfcat).cast(), gate, cur_out, c as i32, n as i32, 64, 1e-6, fo as i32);
                 }
                 return;
             }
         }
-        pf_copy(x0, cur, h * 4);
+        pf_copy(cur_out, cur_in, h * 4);
+        pf_copy(x0, cur_out, h * 4);
         pf_copy(x1, msg, h * 4);
         unsafe {
             inkwell_cuda::pf_rmsnorm_async(x0, std::ptr::null(), c as i32, n as i32, 1e-6);
             inkwell_cuda::pf_rmsnorm_async(x1, std::ptr::null(), c as i32, n as i32, 1e-6);
             for j in 0..c {
-                inkwell_cuda::memcpy_d2d_async(cat.add(j * 2 * n).cast(), x0.add(j * n).cast_const().cast(), n * 4);
-                inkwell_cuda::memcpy_d2d_async(cat.add(j * 2 * n + n).cast(), x1.add(j * n).cast_const().cast(), n * 4);
+                pf_copy(cat.add(j * 2 * n), x0.add(j * n).cast_const(), n * 4);
+                pf_copy(cat.add(j * 2 * n + n), x1.add(j * n).cast_const(), n * 4);
             }
         }
         self.pf_dense(cat.cast_const(), dn, gate, c, 64, 2 * n);
         if let Some(gfcat) = l.ctrl_gf_cat[ctrl] {
             self.pf_dense(gate.cast_const(), gfcat, gain, c, 2 * n, 64);
-            unsafe { inkwell_cuda::pf_ctrl_apply_cat_async(gain.cast_const(), cur, msg, c as i32, n as i32) };
+            unsafe { inkwell_cuda::pf_ctrl_apply_cat_async(gain.cast_const(), cur_out, msg, c as i32, n as i32) };
         } else {
             self.pf_dense(gate.cast_const(), l.ctrl_gain[ctrl].expect("ctrl_gain"), gain, c, n, 64);
             self.pf_dense(gate.cast_const(), l.ctrl_forget[ctrl].expect("ctrl_forget"), unsafe{gain.add(c*n)}, c, n, 64);
-            unsafe { inkwell_cuda::pf_ctrl_apply_async(gain.cast_const(), gain.add(c*n).cast_const(), cur, msg, (h) as i64) };
+            unsafe { inkwell_cuda::pf_ctrl_apply_async(gain.cast_const(), gain.add(c*n).cast_const(), cur_out, msg, (h) as i64) };
         }
     }
 
@@ -5982,7 +5993,6 @@ impl Runner {
         let n = 2304usize;
         let hbytes = c * n * 4;
         let cur = a.ptr(cur_name);
-        let inp_sa = a.ptr("tmp2");
         // Start the first two expert-stage batches before the dense attention
         // half of this layer.  This uses the long dense window on the copy
         // stream instead of leaving it idle until the router has run.  These
@@ -6005,7 +6015,6 @@ impl Runner {
                 }
             }
         }
-        pf_copy(inp_sa, cur, hbytes);
 
         // Residual-stack attention queries (q/k/v input selectors).
         let mut inputs = [cur, cur, cur];
@@ -6027,8 +6036,7 @@ impl Runner {
             self.pf_mix_run(&states, l.msg_query.expect("msg_query"), a.ptr("msgbuf"), c, 4);
             for j in 0..3 {
                 let dst = a.ptr(match j {0=>"x0",1=>"x1",_=>"x2"});
-                pf_copy(dst, inputs[j], hbytes);
-                self.pf_control(a, dst, unsafe{a.ptr("msgbuf").add(j*c*n)}.cast_const(), l, j);
+                self.pf_control(a, inputs[j].cast_const(), dst, unsafe{a.ptr("msgbuf").add(j*c*n)}.cast_const(), l, j);
                 inputs[j] = dst;
             }
         }
@@ -6037,13 +6045,11 @@ impl Runner {
         if is_swa && messages {
             for (z,x) in [x0,x1,x2].into_iter().enumerate() { let _=z; self.pf_norm(x, l.attn_norm.expect("attn_norm"), c, n); inputs = match z {0=>[x,x1,x2],1=>[x0,x,x2],_=>[x0,x1,x]}; }
         } else if is_swa {
-            pf_copy(x0, inputs[0], hbytes);
-            self.pf_norm(x0, l.attn_norm.expect("attn_norm"), c, n);
+            self.pf_norm_oob(inputs[0].cast_const(), x0, l.attn_norm.expect("attn_norm"), c, n);
             inputs = [x0,x0,x0];
         } else {
             for (j,x) in [x0,x1,x2].into_iter().enumerate() {
-                pf_copy(x, inputs[j], hbytes);
-                self.pf_norm(x, [l.attn_q_inp_norm,l.attn_k_inp_norm,l.attn_v_inp_norm][j].expect("full norm"), c, n);
+                self.pf_norm_oob(inputs[j].cast_const(), x, [l.attn_q_inp_norm,l.attn_k_inp_norm,l.attn_v_inp_norm][j].expect("full norm"), c, n);
                 inputs[j] = x;
             }
         }
@@ -6130,22 +6136,23 @@ impl Runner {
         }
         let ewo = &*self.exl3_w[l.exl3["wo"]];
         pf_exl3(ewo, a.ptr("attn").cast_const(), a.ptr("wo"), c, scratch);
+        let res_block = ip % (self.cfg.attn_res_block_size as usize) == 0;
+        let attn_out = if res_block { cur } else { a.ptr("woout") };
+        if res_block {
+            let bi = blocks.len().min(3);
+            pf_copy(a.ptr(match bi {0=>"blk0",1=>"blk1",2=>"blk2",_=>"blk3"}), cur, hbytes);
+            blocks.push(bi);
+        }
         unsafe {
             inkwell_cuda::conv_prefill_async(a.ptr("wo").cast_const(), conv_state, 2048, tdata(l.attn_post_conv.expect("postconv")).cast_const(),
-                std::ptr::null(), c as i32, 2304, 0, scale_static, a.ptr("woout"));
-            if il == 0 { pf_dbg("attn_post-0", a.ptr("woout"), 8); }
-        }
-        if ip % (self.cfg.attn_res_block_size as usize) == 0 {
-            let bi = blocks.len().min(3);
-            pf_copy(a.ptr(match bi {0=>"blk0",1=>"blk1",2=>"blk2",_=>"blk3"}), inp_sa, hbytes);
-            blocks.push(bi);
-            pf_copy(cur, a.ptr("woout"), hbytes);
-        } else {
-            unsafe { inkwell_cuda::pf_add_async(a.ptr("woout"), inp_sa, (c*n) as i64) };
-            pf_copy(cur, a.ptr("woout"), hbytes);
+                std::ptr::null(), c as i32, 2304, 0, scale_static, attn_out);
+            if il == 0 { pf_dbg("attn_post-0", attn_out, 8); }
+            if !res_block { inkwell_cuda::pf_add_async(cur, a.ptr("woout"), (c*n) as i64) };
         }
         // FFN input mix/control/norm.
         let fcur = a.ptr("fcur");
+        let mut ffn_in = cur.cast_const();
+        let mut fcur_ready = false;
         if let Some(fq) = l.ffn_res_query {
             let mut states = [std::ptr::null::<f32>(); 8];
             let mut ns = 0usize;
@@ -6156,11 +6163,18 @@ impl Runner {
             states[ns] = cur.cast_const();
             ns += 1;
             self.pf_mix_run(&states[..ns], fq, fcur, c, 1);
-        } else { pf_copy(fcur, cur, hbytes); }
-        if messages {
-            self.pf_control(a, fcur, unsafe{a.ptr("msgbuf").add(3*c*n)}.cast_const(), l, 3);
+            ffn_in = fcur.cast_const();
+            fcur_ready = true;
         }
-        self.pf_norm(fcur, l.ffn_norm.expect("ffn_norm"), c, n);
+        if messages {
+            self.pf_control(a, ffn_in, fcur, unsafe{a.ptr("msgbuf").add(3*c*n)}.cast_const(), l, 3);
+            fcur_ready = true;
+        }
+        if fcur_ready {
+            self.pf_norm(fcur, l.ffn_norm.expect("ffn_norm"), c, n);
+        } else {
+            self.pf_norm_oob(cur.cast_const(), fcur, l.ffn_norm.expect("ffn_norm"), c, n);
+        }
         if il == 0 { pf_dbg("ffn_inp-0", cur, 8); pf_dbg("moe_in-0", fcur, 8); }
         self.pf_dense(fcur.cast_const(), l.ffn_gate_inp.expect("gate"), a.ptr("router"), c, 128, n);
         unsafe {
@@ -6187,12 +6201,13 @@ impl Runner {
                     let max_tiles = p / 64 + 128;
                     let pool = pf_pinned_pool();
                     let meta_ptr = pool.meta_pin.host.cast::<i32>();
+                    let meta_dev = pool.meta_pin.dev.cast::<f32>();
                     let eo_p = meta_ptr;
                     let te_p = meta_ptr.add(129);
                     let tn_p = meta_ptr.add(129 + max_tiles);
-                    inkwell_cuda::memcpy_d2h_async(eo_p.cast(), eo.cast_const().cast(), 129 * 4);
-                    inkwell_cuda::memcpy_d2h_async(te_p.cast(), te.cast_const().cast(), max_tiles * 4);
-                    inkwell_cuda::memcpy_d2h_async(tn_p.cast(), tn.cast_const().cast(), 4);
+                    inkwell_cuda::pf_copy_f32_async(meta_dev, eo.cast_const().cast(), 129);
+                    inkwell_cuda::pf_copy_f32_async(meta_dev.add(129), te.cast_const().cast(), max_tiles as i64);
+                    inkwell_cuda::pf_copy_f32_async(meta_dev.add(129 + max_tiles), tn.cast_const().cast(), 1);
                     inkwell_cuda::event_record_current(st.meta_event);
                     inkwell_cuda::event_sync(st.meta_event);
                     let eo_h = std::slice::from_raw_parts(eo_p, 129);
@@ -6272,9 +6287,8 @@ impl Runner {
             inkwell_cuda::conv_prefill_async(a.ptr("moe_out").cast_const(), conv_state, 2048 + 2304,
                 tdata(l.ffn_post_conv.expect("fpc")).cast_const(), std::ptr::null(), c as i32, 2304, 0, scale_static, a.ptr("ffnout"));
             if il == 0 { pf_dbg("ffn_out-0", a.ptr("ffnout"), 8); }
-            inkwell_cuda::pf_add_async(a.ptr("ffnout"), cur, (c*n) as i64);
+            inkwell_cuda::pf_add_async(cur, a.ptr("ffnout"), (c*n) as i64);
         }
-        pf_copy(cur, a.ptr("ffnout"), hbytes);
         if matches!(il, 0|1|2|5|6|11|12|17|18|23) {
             let name = format!("l_out-{il}");
             pf_dbg(&name, cur, 8);
