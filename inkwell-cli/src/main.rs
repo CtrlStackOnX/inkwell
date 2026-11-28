@@ -768,7 +768,8 @@ fn run_e2e(gg: &inkwell_gguf::GgufFile, cfg: &inkwell_core::InklingConfig, path:
         eprintln!("state loaded; skipped encode of {} tok", ids.len() - 1);
     } else {
         let prompt = &ids[..ids.len() - 1];
-        let use_prefill = prompt.len() >= 16 && std::env::var_os("INKWELL_NO_PREFILL").is_none();
+        let prefill_min = std::env::var("INKWELL_PREFILL_MIN").ok().and_then(|v| v.parse().ok()).unwrap_or(16);
+        let use_prefill = prompt.len() >= prefill_min && std::env::var_os("INKWELL_NO_PREFILL").is_none();
         if use_prefill {
             let _ = r.prefill_chunked(prompt, 0);
             pos = prompt.len() as i64;

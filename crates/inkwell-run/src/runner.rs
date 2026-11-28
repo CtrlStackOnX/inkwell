@@ -5350,10 +5350,13 @@ impl PfArena {
     }
 
     fn new(c: usize) -> Self {
+        Self::try_new(c).expect("cudaMalloc prefill arena")
+    }
+    fn try_new(c: usize) -> Option<Self> {
         let (off, bytes) = Self::layout(c);
-        let buf = inkwell_cuda::DevBuf::new_bytes(bytes);
+        let buf = inkwell_cuda::DevBuf::try_new_bytes(bytes)?;
         let base = buf.dev_ptr().cast();
-        Self { buf: Some(buf), exact_attn_ws: None, base, c, off, bytes }
+        Some(Self { buf: Some(buf), exact_attn_ws: None, base, c, off, bytes })
     }
     /// Borrow an already allocated device buffer. The caller guarantees that
     /// it remains alive for the whole encode and is not otherwise in use.
@@ -5405,6 +5408,8 @@ impl PfExpertStage {
 #[derive(Debug)]
 struct PfMicroSlot {
     buf: inkwell_cuda::DevBuf,
+    base: u64,
+    bytes: usize,
     dg: inkwell_cuda::DevBuf,
     du: inkwell_cuda::DevBuf,
     dd: inkwell_cuda::DevBuf,
@@ -5415,19 +5420,47 @@ struct PfMicroSlot {
 }
 
 #[derive(Debug)]
+struct PfCacheUse {
+    base: u64,
+    bytes: usize,
+    next: usize,
+    offsets: [u32; 128],
+    stride: usize,
+    used: bool,
+}
+
+#[derive(Debug)]
 struct PfMicroStage {
     bufs: Vec<PfMicroSlot>,
     batch_experts: usize,
     meta_event: *mut std::ffi::c_void,
     table_keepalive: Vec<Vec<u64>>,
+    cache_use: Vec<Option<PfCacheUse>>,
+    borrowed_layers: Vec<i32>,
+    copy_bytes: usize,
+    cache_hit_bytes: usize,
+    skipped_bytes: usize,
 }
 
 impl PfMicroStage {
-    fn new(bytes: usize, batch_experts: usize) -> Option<Self> {
+    fn new(bytes: usize, batch_experts: usize, borrows: &[(i32, u64, usize)], depth: usize) -> Option<Self> {
         let mut bufs = Vec::new();
-        for _ in 0..2 {
+        for i in 0..depth {
+            let (buf, base, actual_bytes) = if let Some(&(_, bbase, bbytes)) = borrows.get(i) {
+                // The cache allocation remains owned by its MoE layer.  Keep
+                // only a tiny owner here so the slot type can use one code
+                // path for borrowed and allocated storage.
+                (inkwell_cuda::DevBuf::new_bytes(8), bbase, bbytes)
+            } else {
+                let buf = inkwell_cuda::DevBuf::try_new_bytes(bytes)?;
+                let base = buf.dev_ptr() as u64;
+                let actual = buf.len * 4;
+                (buf, base, actual)
+            };
             bufs.push(PfMicroSlot {
-                buf: inkwell_cuda::DevBuf::try_new_bytes(bytes)?,
+                buf,
+                base,
+                bytes: actual_bytes,
                 dg: inkwell_cuda::DevBuf::new_bytes(4096),
                 du: inkwell_cuda::DevBuf::new_bytes(4096),
                 dd: inkwell_cuda::DevBuf::new_bytes(4096),
@@ -5437,12 +5470,19 @@ impl PfMicroStage {
                 batch: -1,
             });
         }
-        Some(Self { bufs, batch_experts, meta_event: inkwell_cuda::new_event(), table_keepalive: Vec::new() })
+        Some(Self { bufs, batch_experts, meta_event: inkwell_cuda::new_event(), table_keepalive: Vec::new(), cache_use: Vec::new(),
+            borrowed_layers: borrows.iter().take(depth).map(|&(layer, _, _)| layer).collect(),
+            copy_bytes: 0, cache_hit_bytes: 0, skipped_bytes: 0 })
     }
 }
 
 fn pf_micro_enabled() -> bool {
     std::env::var("INKWELL_PF_MICRO_STAGING").ok().as_deref() != Some("0")
+}
+
+fn pf_spec_batches(nb: usize) -> usize {
+    std::env::var("INKWELL_PF_SPEC_BATCHES").ok().and_then(|v| v.parse::<usize>().ok())
+        .unwrap_or(2).clamp(1, 8).min(nb)
 }
 
 fn pf_expert_byte_range(m: &crate::moe::MoeArgsExl3, e0: usize, e1: usize) -> (usize, usize) {
@@ -5474,31 +5514,231 @@ fn pf_micro_slot_bytes(r: &Runner, batch_experts: usize) -> usize {
     out
 }
 
-fn pf_prepare_micro(r: &Runner, stage: &mut PfMicroStage, il: usize, batch: usize) -> Option<usize> {
+fn pf_cache_is_empty(c: &crate::moe::Exl3Cache) -> bool {
+    let mut tags = vec![0u8; c.k as usize * 4];
+    c.tag.read_bytes(&mut tags);
+    tags.iter().all(|&b| b == 0xff)
+}
+
+/// Pick empty decode-cache arenas to use as the two micro-staging slots.
+/// Prefer non-loop layers: their cache contents have less reuse value than
+/// L9/L13/L15, and borrowing already-allocated VRAM avoids pushing prefill
+/// above the 5,080 MiB process cap.  The arenas stay owned by the caches.
+fn pf_stage_borrows(r: &Runner, stage_max: usize, depth: usize) -> Vec<(i32, u64, usize)> {
+    let mut candidates: Vec<(i32, u64, usize)> = r.moe_args_exl3.iter()
+        .filter_map(|m| {
+            let c = m.cache.as_ref()?;
+            let bytes = c.buf.len * 4;
+            (bytes >= stage_max && pf_cache_is_empty(c)).then_some((m.layer, c.buf.dev_ptr() as u64, bytes))
+        })
+        .collect();
+    candidates.sort_by_key(|&(layer, _, bytes)| (matches!(layer, 9 | 13 | 15), bytes));
+    candidates.truncate(depth);
+    candidates
+}
+
+fn pf_init_cache_use(r: &Runner, stage: &mut PfMicroStage) {
+    if !stage.cache_use.is_empty() { return; }
+    if std::env::var("INKWELL_PF_CACHE_SCRATCH").ok().as_deref() == Some("0") {
+        stage.cache_use = (0..24).map(|_| None).collect();
+        return;
+    }
+    stage.cache_use = (0..24).map(|_| None).collect();
+    for mm in &r.moe_args_exl3 {
+        if mm.on_dev || mm.expert_host_base == 0 { continue; }
+        let Some(cache) = &mm.cache else { continue };
+        let bytes = cache.buf.len * 4;
+        let li = mm.layer as usize;
+        // Never overwrite a warm decode cache.  The common benchmark path
+        // reaches prefill before any decode, when every tag is still -1;
+        // those empty arenas are ideal scratch.  Warm caches fall back to
+        // ordinary micro staging and keep their contents intact.
+        let empty_cache = pf_cache_is_empty(cache);
+        if li < stage.cache_use.len() && bytes > 4096 && empty_cache && !stage.borrowed_layers.contains(&mm.layer) {
+            let avg_expert = (mm.expert_total / 128).max(1);
+            let cap_experts = (bytes / avg_expert).clamp(1, 128);
+            stage.cache_use[li] = Some(PfCacheUse {
+                base: cache.buf.dev_ptr() as u64,
+                bytes,
+                next: 0,
+                offsets: [u32::MAX; 128],
+                stride: if std::env::var("INKWELL_PF_CACHE_STRIDE").ok().as_deref() != Some("0") {
+                    128usize.div_ceil(cap_experts).max(1)
+                } else { 1 },
+                used: false,
+            });
+        }
+    }
+}
+
+fn pf_prime_cache(r: &Runner, stage: &mut PfMicroStage, il: usize, rows128: Option<&[i32; 128]>) {
+    pf_init_cache_use(r, stage);
+    let Some(m) = pf_host_experts(r, il) else { return };
+    let mut segments: Vec<(usize, u64, usize)> = Vec::new();
+    if let Some(cu) = stage.cache_use.get_mut(il).and_then(|x| x.as_mut()) {
+        let mut order: Vec<usize> = (0..128).collect();
+        if let Some(rows) = rows128 {
+            order.sort_by_key(|&e| std::cmp::Reverse(rows[e]));
+        }
+        for e in order {
+            if rows128.is_none() && e % cu.stride != 0 { continue; }
+            if rows128.is_some_and(|rows| rows[e] <= 0) { continue; }
+            if cu.offsets[e] != u32::MAX { continue; }
+            let (xs0, xs1) = pf_expert_byte_range(m, e, e + 1);
+            let len = xs1 - xs0;
+            if cu.next + len > cu.bytes { continue; }
+            let off = cu.next;
+            cu.offsets[e] = off as u32;
+            cu.next += len;
+            cu.used = true;
+            segments.push((xs0, cu.base + off as u64, len));
+            stage.copy_bytes += len;
+        }
+    }
+    let mut merged: Vec<(usize, u64, usize)> = Vec::new();
+    for (src, dst, len) in segments {
+        if let Some(last) = merged.last_mut() {
+            let (ls, ld, ll): &mut (usize, u64, usize) = last;
+            if *ls + *ll == src && *ld + *ll as u64 == dst {
+                *ll += len;
+                continue;
+            }
+        }
+        merged.push((src, dst, len));
+    }
+    unsafe {
+        for (src, dst, bytes) in &merged {
+            inkwell_cuda::memcpy_h2d_async_side((*dst) as *mut std::ffi::c_void,
+                (m.expert_host_base + *src) as *const std::ffi::c_void, *bytes);
+        }
+    }
+}
+
+fn pf_prepare_micro(r: &Runner, stage: &mut PfMicroStage, il: usize, batch: usize,
+    rows128: Option<&[i32; 128]>) -> Option<usize> {
     let m = pf_host_experts(r, il)?;
     let nb = 128usize.div_ceil(stage.batch_experts);
     if batch >= nb { return None; }
-    let bi = batch & 1;
+    let bi = batch % stage.bufs.len();
     if stage.bufs[bi].layer == il as i32 && stage.bufs[bi].batch == batch as i32 { return Some(bi); }
     let e0 = batch * stage.batch_experts;
     let e1 = (e0 + stage.batch_experts).min(128);
-    let (start, end) = pf_expert_byte_range(m, e0, e1);
-    let bytes = end - start;
-    let b = &mut stage.bufs[bi];
-    if bytes > b.buf.len * 4 { return None; }
-    unsafe {
-        if b.layer >= 0 { inkwell_cuda::side_wait_event(b.reuse_event); }
-        inkwell_cuda::memcpy_h2d_async_side(b.buf.dev_ptr(),
-            (m.expert_host_base + start) as *const std::ffi::c_void, bytes);
+
+    // Copy only experts that have at least one routed row when routing is
+    // known.  The old contiguous batch copy moved every expert in the
+    // 32-expert range, including completely unrouted experts; that dominated
+    // short-prompt prefill PCIe traffic.  Speculative calls pass `None` and
+    // deliberately copy the whole batch before routing is known.
+    pf_init_cache_use(r, stage);
+
+    let mut expert_src = [usize::MAX; 128];
+    let mut expert_dst = [usize::MAX; 128];
+    let mut expert_cache = [0u64; 128];
+    let mut segments: Vec<(usize, usize, usize)> = Vec::new(); // host offset, staged offset, bytes
+    let mut cache_segments: Vec<(usize, u64, usize)> = Vec::new(); // host offset, cache ptr, bytes
+    let mut dst_off = 0usize;
+    for e in e0..e1 {
+        let active = rows128.is_none_or(|rows| rows[e] > 0);
+        let (xs0, xs1) = pf_expert_byte_range(m, e, e + 1);
+        let len = xs1 - xs0;
+        if !active { stage.skipped_bytes += len; continue; }
+        expert_src[e] = xs0;
+        // The decode cache arena is otherwise idle during prefill.  Use it as
+        // an append-only prefill-resident expert store; repeated loop passes
+        // then point their descriptors at VRAM and avoid another PCIe copy.
+        // Metadata is invalidated before decode because this host-side scratch
+        // layout is not the kslot free-list layout.
+        let mut cached = 0u64;
+        if let Some(cu) = stage.cache_use.get_mut(il).and_then(|x| x.as_mut()) {
+            cached = if cu.offsets[e] != u32::MAX {
+                cu.base + cu.offsets[e] as u64
+            } else if e % cu.stride == 0 && cu.next + len <= cu.bytes {
+                let off = cu.next;
+                cu.offsets[e] = off as u32;
+                cu.next += len;
+                cu.used = true;
+                cache_segments.push((xs0, cu.base + off as u64, len));
+                cu.base + off as u64
+            } else { 0 };
+        }
+        if cached != 0 {
+            expert_cache[e] = cached;
+            if !cache_segments.iter().any(|&(src, _, _)| src == xs0) {
+                stage.cache_hit_bytes += len;
+            } else {
+                stage.copy_bytes += len;
+            }
+        } else {
+            expert_dst[e] = dst_off;
+            segments.push((xs0, dst_off, len));
+            dst_off += len;
+            stage.copy_bytes += len;
+        }
     }
-    let stage_base = b.buf.dev_ptr() as u64;
-    let copy_base = m.expert_dev_base as u64 + start as u64;
+
+    // Adjacent active experts are contiguous in the pinned blob and in both
+    // destination layouts.  Merge those runs back into large PCIe copies; this
+    // keeps the dense-prompt copy count close to the old one-copy-per-batch
+    // behaviour while sparse prompts still skip every unrouted expert.
+    let mut merged_cache: Vec<(usize, u64, usize)> = Vec::new();
+    for (src, dst, len) in cache_segments {
+        if let Some(last) = merged_cache.last_mut() {
+            let (ls, ld, ll): &mut (usize, u64, usize) = last;
+            if *ls + *ll == src && *ld + *ll as u64 == dst {
+                *ll += len;
+                continue;
+            }
+        }
+        merged_cache.push((src, dst, len));
+    }
+    let cache_segments = merged_cache;
+    let mut merged_stage: Vec<(usize, usize, usize)> = Vec::new();
+    for (src, dst, len) in segments {
+        if let Some(last) = merged_stage.last_mut() {
+            let (ls, ld, ll): &mut (usize, usize, usize) = last;
+            if *ls + *ll == src && *ld + *ll == dst {
+                *ll += len;
+                continue;
+            }
+        }
+        merged_stage.push((src, dst, len));
+    }
+    let segments = merged_stage;
+
+    let stage_cap = stage.bufs[bi].bytes;
+    let stage_base = stage.bufs[bi].base;
+    let old_layer = stage.bufs[bi].layer;
+    let reuse_wait = stage.bufs[bi].reuse_event;
+    if dst_off > stage_cap { return None; }
+    unsafe {
+        // Cache-resident payload bytes do not write the reusable slot, so they
+        // can run before waiting for the slot's previous consumer.  Only the
+        // overflow payload and descriptor tables in the slot need that wait.
+        for (src, dst, bytes) in &cache_segments {
+            inkwell_cuda::memcpy_h2d_async_side((*dst) as *mut std::ffi::c_void,
+                (m.expert_host_base + *src) as *const std::ffi::c_void, *bytes);
+        }
+        if old_layer >= 0 { inkwell_cuda::side_wait_event(reuse_wait); }
+        for (src, dst, bytes) in &segments {
+            inkwell_cuda::memcpy_h2d_async_side((stage_base as *mut u8).add(*dst).cast(),
+                (m.expert_host_base + *src) as *const std::ffi::c_void, *bytes);
+        }
+    }
+    let b = &mut stage.bufs[bi];
+    let dev_base = m.expert_dev_base as u64;
     let mut table = Vec::with_capacity(3 * 512);
     for pi in 0..3 {
         for e in 0..128 {
             for j in 0..4 {
                 let v = m.descs_host[pi * 512 + e * 4 + j];
-                table.push(if j < 3 && e >= e0 && e < e1 { v - copy_base + stage_base } else { v });
+                let remap = j < 3 && (expert_cache[e] != 0 || expert_dst[e] != usize::MAX);
+                table.push(if remap {
+                    if expert_cache[e] != 0 {
+                        v - (dev_base + expert_src[e] as u64) + expert_cache[e]
+                    } else {
+                        v - (dev_base + expert_src[e] as u64) + stage_base + expert_dst[e] as u64
+                    }
+                } else { v });
             }
         }
     }
@@ -5524,6 +5764,21 @@ fn pf_stream_experts_enabled() -> bool {
 /// and expert stage do not need (killswitch: INKWELL_PF_KEEP_CACHE=0).
 fn pf_keep_cache_enabled() -> bool {
     std::env::var("INKWELL_PF_KEEP_CACHE").ok().as_deref() != Some("0")
+}
+
+fn pf_reset_cache_metadata(c: &mut crate::moe::Exl3Cache, arena_bytes: usize) {
+    c.tag.write_bytes(&vec![0xFFu8; c.k as usize * 4]);
+    c.cnt.write_bytes(&vec![0u8; 128 * 4]);
+    c.hm.write_bytes(&[0u8; 8]);
+    if let Some(soff) = &mut c.soff {
+        soff.write_bytes(&vec![0u8; 3 * c.k as usize * 8]);
+    }
+    if let Some(fl) = &mut c.fl {
+        let mut fl_h = vec![0i32; 513];
+        fl_h[0] = 1;
+        fl_h[257] = (arena_bytes / 6912) as i32;
+        fl.write_bytes(unsafe { std::slice::from_raw_parts(fl_h.as_ptr().cast::<u8>(), 513 * 4) });
+    }
 }
 
 fn pf_host_experts(r: &Runner, il: usize) -> Option<&crate::moe::MoeArgsExl3> {
@@ -5713,6 +5968,28 @@ impl Runner {
         let hbytes = c * n * 4;
         let cur = a.ptr(cur_name);
         let inp_sa = a.ptr("tmp2");
+        // Start the first two expert-stage batches before the dense attention
+        // half of this layer.  This uses the long dense window on the copy
+        // stream instead of leaving it idle until the router has run.  These
+        // speculative copies are a superset; when the router metadata arrives,
+        // later batches are compacted to routed experts only.  Short prompts
+        // default to non-speculative copies because their routing is sparse.
+        let spec_copy = match std::env::var("INKWELL_PF_SPEC_COPY").ok().as_deref() {
+            Some("0") => false,
+            Some("1") => true,
+            _ => c >= 128,
+        };
+        if spec_copy && pf_host_experts(self, il).is_some() {
+            if let Some(st) = micro_stage.as_deref_mut() {
+                let nb = 128usize.div_ceil(st.batch_experts);
+                for batch in 0..pf_spec_batches(nb) {
+                    let _ = pf_prepare_micro(self, st, il, batch, None);
+                }
+                if std::env::var("INKWELL_PF_SPEC_PRIME").ok().as_deref() == Some("1") {
+                    pf_prime_cache(self, st, il, None);
+                }
+            }
+        }
         pf_copy(inp_sa, cur, hbytes);
 
         // Residual-stack attention queries (q/k/v input selectors).
@@ -5907,22 +6184,49 @@ impl Runner {
                     inkwell_cuda::event_sync(st.meta_event);
                     let nt = tn_h[0] as usize;
                     let nb = 128usize.div_ceil(st.batch_experts);
+                    let spec_batches = pf_spec_batches(nb);
+                    let mut rows128 = [0i32; 128];
+                    for e in 0..128 { rows128[e] = eo_h[e + 1] - eo_h[e]; }
+                    if std::env::var("INKWELL_PF_PRIME").ok().as_deref() == Some("1") {
+                        pf_prime_cache(self, st, il, Some(&rows128));
+                    }
+                    let batch_rows: Vec<i32> = (0..nb).map(|batch| {
+                        let e0 = batch * st.batch_experts;
+                        let e1 = (e0 + st.batch_experts).min(128);
+                        eo_h[e1] - eo_h[e0]
+                    }).collect();
+                    let last_rows_batch = batch_rows.iter().rposition(|&rows| rows > 0);
                     // Seed both double-buffer slots before the loop.  Preparing
                     // batch 2 before batch 1 would otherwise put copy 2 ahead of
                     // copy 1 on the side stream and break the overlap pipeline.
-                    for batch in 0..nb.min(2) {
-                        let _ = pf_prepare_micro(self, st, il, batch);
+                    let depth = st.bufs.len();
+                    for batch in 0..nb.min(depth) {
+                        let _ = pf_prepare_micro(self, st, il, batch, Some(&rows128));
                     }
                     for batch in 0..nb {
                         let e0 = batch * st.batch_experts;
                         let e1 = (e0 + st.batch_experts).min(128);
                         let row0 = eo_h[e0];
                         let rows = eo_h[e1] - row0;
+                        if rows == 0 {
+                            // Keep the two-slot copy pipeline primed even when
+                            // this batch has no routed rows.  The overwrite is
+                            // safe because there is no compute consumer for the
+                            // skipped batch, and same-key preparation is
+                            // idempotent if another iteration already did it.
+                            if batch + depth < nb {
+                                let _ = pf_prepare_micro(self, st, il, batch + depth, Some(&rows128));
+                            } else if let Some(nl) = next_host {
+                                let next_batch = batch + depth - nb;
+                                let _ = (spec_copy && next_batch < spec_batches).then(|| pf_prepare_micro(self, st, nl, next_batch, None));
+                            }
+                            continue;
+                        }
                         let tile_base = (0..nt).position(|i| te_h[i] >= e0 as i32).unwrap_or(nt);
                         let mut tile_end = tile_base;
                         while tile_end < nt && te_h[tile_end] < e1 as i32 { tile_end += 1; }
                         let tile_batches = tile_end - tile_base;
-                        let bi = pf_prepare_micro(self, st, il, batch).expect("micro expert batch stage");
+                        let bi = pf_prepare_micro(self, st, il, batch, Some(&rows128)).expect("micro expert batch stage");
                         let (bdg, bdu, bdd, done, reuse) = {
                             let sl = &st.bufs[bi];
                             (sl.dg.dev_ptr(), sl.du.dev_ptr(), sl.dd.dev_ptr(), sl.done_event, sl.reuse_event)
@@ -5930,13 +6234,14 @@ impl Runner {
                         inkwell_cuda::stream_wait_current(done);
                         inkwell_cuda::exl3_moe_grouped_gemm_batch_async(bdg.cast(), bdu.cast(), bdd.cast(),
                             fcur.cast_const(), c as i32, row0, rows, tile_base as i32, tile_batches as i32,
-                            i32::from(batch + 1 == nb), 1, stok, te, ts, tc, tn, sw.cast(), inv,
+                            i32::from(Some(batch) == last_rows_batch), 1, stok, te, ts, tc, tn, sw.cast(), inv,
                             a.ptr("moews"), a.ptr("moe_out"));
                         inkwell_cuda::event_record_current(reuse);
-                        if batch + 2 < nb {
-                            let _ = pf_prepare_micro(self, st, il, batch + 2);
+                        if batch + depth < nb {
+                            let _ = pf_prepare_micro(self, st, il, batch + depth, Some(&rows128));
                         } else if let Some(nl) = next_host {
-                            let _ = pf_prepare_micro(self, st, nl, batch + 2 - nb);
+                            let next_batch = batch + depth - nb;
+                            let _ = (spec_copy && next_batch < spec_batches).then(|| pf_prepare_micro(self, st, nl, next_batch, None));
                         }
                     }
                 }
@@ -5967,7 +6272,14 @@ impl Runner {
     /// final row's unpadded logits. State writes match serial teacher forcing.
     pub fn prefill_chunked(&mut self, ids: &[u32], pos0: i64) -> Vec<f32> {
         self.check_ctx_span(pos0, ids.len() as i64, "prefill");
-        let cmax = std::env::var("INKWELL_PREFILL_CHUNK").ok().and_then(|v| v.parse().ok()).unwrap_or(64).clamp(1, 1024);
+        let configured_cmax = std::env::var("INKWELL_PREFILL_CHUNK").ok().and_then(|v| v.parse().ok()).unwrap_or(64).clamp(1, 1024);
+        // Size the arena to the prompt actually being encoded.  Long configured
+        // chunks are useful for p512+, but they made a 63-token prompt allocate
+        // the same 512-row arena and then evict decode expert caches for no
+        // benefit.  The final short chunk already runs correctly in a larger
+        // arena, and a one-chunk short prompt runs correctly in an exact-size
+        // arena; every row count is handled by the CUDA kernels.
+        let cmax = configured_cmax.min(ids.len()).max(1);
         let need = PfArena::layout(cmax).1;
         let stream_experts = pf_stream_experts_enabled();
         let micro = pf_micro_enabled();
@@ -5981,6 +6293,9 @@ impl Runner {
                     .map(|m| m.expert_total).max().unwrap_or(0)
             }
         } else { 0 };
+        let stage_depth = std::env::var("INKWELL_PF_DEPTH").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(2).clamp(1, 8);
+        let stage_borrows = if micro && stage_max > 0 { pf_stage_borrows(self, stage_max, stage_depth) } else { Vec::new() };
+        let allocated_stage_bytes = stage_max.saturating_mul(stage_depth.saturating_sub(stage_borrows.len().min(stage_depth)));
         // Reuse the largest decode expert-cache arena while encoding. The
         // direct driver reads expert weights from their resident/pinned source
         // instead of those caches; cache metadata is invalidated before decode.
@@ -5995,17 +6310,22 @@ impl Runner {
             (PfArena::borrowed(cmax, base), Some(layer))
         } else {
             let mut candidates: Vec<(i32, usize)> = self.moe_args_exl3.iter()
+                .filter(|m| !stage_borrows.iter().any(|&(layer, _, _)| layer == m.layer))
                 .filter_map(|m| m.cache.as_ref().map(|c| (m.layer, c.buf.len * 4)))
                 .collect();
             candidates.sort_by_key(|&(_, bytes)| std::cmp::Reverse(bytes));
             let n_cand = candidates.len();
             let total: usize = candidates.iter().map(|&(_, bytes)| bytes).sum();
-            if stage_max > 0 || total >= need {
+            let required = need.saturating_add(allocated_stage_bytes).saturating_add(8 << 20);
+            let (free_vram, _) = inkwell_cuda::mem_info();
+            let fits_free = (free_vram as usize) >= required;
+            if !fits_free && (stage_max > 0 || total >= need) {
                 // Old behaviour released every cache whenever the expert stage
                 // was in play; that wiped the whole decode cache for a few
-                // hundred MiB. Free only what the arena and stage need.
+                // hundred MiB. Free only what the arena and stage need — and
+                // only when free VRAM cannot already hold them.
                 let target = if pf_keep_cache_enabled() {
-                    need.saturating_add(2 * stage_max)
+                    need.saturating_add(allocated_stage_bytes)
                 } else if stage_max == 0 {
                     need
                 } else {
@@ -6023,13 +6343,16 @@ impl Runner {
                         }
                     }
                 }
-                vlog!("prefill arena: released {} of {} caches, {} MiB (need {} MiB)",
-                    released_caches.len(), n_cand, have >> 20, target >> 20);
+                vlog!("prefill arena: released {} of {} caches, {} MiB (need {} MiB, free {} MiB)",
+                    released_caches.len(), n_cand, have >> 20, target >> 20, free_vram >> 20);
             }
             (PfArena::new(cmax), None)
         };
         let mut expert_stage = if !micro && stage_max > 0 { PfExpertStage::new(stage_max) } else { None };
-        let mut micro_stage = if micro && stage_max > 0 { PfMicroStage::new(stage_max, micro_batch) } else { None };
+        let mut micro_stage = if micro && stage_max > 0 { PfMicroStage::new(stage_max, micro_batch, &stage_borrows, stage_depth) } else { None };
+        if !stage_borrows.is_empty() && micro_stage.is_some() {
+            vlog!("prefill experts: borrowed staging cache {}", stage_borrows.iter().take(stage_depth).map(|&(l, _, _)| format!("L{l}")).collect::<Vec<_>>().join(","));
+        }
         if stage_max > 0 && expert_stage.is_none() && micro_stage.is_none() {
             vlog!("prefill experts: stage allocation {} MiB failed; using direct expert memory", stage_max >> 20);
         }
@@ -6170,6 +6493,31 @@ impl Runner {
             pos += c as i64;
         }
         inkwell_cuda::DevBuf::sync();
+        let mut pf_cache_layers: Vec<i32> = micro_stage.as_ref().map_or_else(Vec::new, |st| {
+            st.cache_use.iter().enumerate().filter_map(|(il, cu)| {
+                cu.as_ref().filter(|cu| cu.used).map(|_| il as i32)
+            }).collect()
+        });
+        if let Some(st) = micro_stage.as_ref() {
+            for &layer in &st.borrowed_layers {
+                if !pf_cache_layers.contains(&layer) { pf_cache_layers.push(layer); }
+            }
+        }
+        for layer in &pf_cache_layers {
+            if let Some(m) = self.moe_args_exl3.iter_mut().find(|m| m.layer == *layer) {
+                if let Some(c) = &mut m.cache {
+                    let bytes = c.buf.len * 4;
+                    pf_reset_cache_metadata(c, bytes);
+                }
+            }
+        }
+        if !pf_cache_layers.is_empty() {
+            vlog!("prefill experts: cache-resident scratch used on {} layers; metadata invalidated, allocations kept", pf_cache_layers.len());
+        }
+        if let Some(st) = micro_stage.as_ref() {
+            vlog!("prefill experts: H2D {} MiB, cache hits {} MiB, unrouted skipped {} MiB",
+                st.copy_bytes >> 20, st.cache_hit_bytes >> 20, st.skipped_bytes >> 20);
+        }
         if let Some(layer) = borrowed_layer {
             if let Some(m) = self.moe_args_exl3.iter_mut().find(|m| m.layer == layer) {
                 if let Some(c) = &mut m.cache {
