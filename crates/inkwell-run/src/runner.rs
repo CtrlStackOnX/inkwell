@@ -6289,7 +6289,7 @@ impl Runner {
     /// final row's unpadded logits. State writes match serial teacher forcing.
     pub fn prefill_chunked(&mut self, ids: &[u32], pos0: i64) -> Vec<f32> {
         self.check_ctx_span(pos0, ids.len() as i64, "prefill");
-        let configured_cmax = std::env::var("INKWELL_PREFILL_CHUNK").ok().and_then(|v| v.parse().ok()).unwrap_or(512).clamp(1, 1024);
+        let configured_cmax = std::env::var("INKWELL_PREFILL_CHUNK").ok().and_then(|v| v.parse().ok()).unwrap_or(1024).clamp(1, 1024);
         // Size the arena to the prompt actually being encoded.  Long configured
         // chunks are useful for p512+, but they made a 63-token prompt allocate
         // the same 512-row arena and then evict decode expert caches for no
