@@ -113,7 +113,15 @@ struct Staging {
 static STAGING: OnceLock<Staging> = OnceLock::new();
 
 /// Eagerly allocate staging buffers (must run before CUDA-graph capture).
-pub fn warm_staging() { cu::warn_if_non_pascal(); staging(); cu::ch2nopless_startup(); cu::ch2dense_startup(); }
+pub fn warm_staging() {
+    cu::warn_if_non_pascal();
+    let st = staging();
+    // Eagerly trigger CUDA lazy module loading for prefill.cu before the first
+    // encode() so the initial prompt does not pay a ~100 ms cubin load stall.
+    unsafe { cu::pf_zero_f32_async(st.stats.dev_ptr().cast(), 1); }
+    cu::ch2nopless_startup();
+    cu::ch2dense_startup();
+}
 
 fn staging() -> &'static Staging {
     STAGING.get_or_init(|| Staging {

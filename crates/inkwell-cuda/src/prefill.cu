@@ -1284,6 +1284,84 @@ extern "C" __global__ void inkwell_moe_had_in_rows_q8(
     xq[(size_t)row * (k >> 2) + seg * 32 + lane] = (int32_t)pack;
 }
 
+__device__ __forceinline__ void pf_moe_had_in_q8_seg(
+        const uint16_t* __restrict__ suh, float4 xv, float* __restrict__ qsw,
+        int32_t* __restrict__ xq, float* __restrict__ xscale, float* __restrict__ rowsum,
+        int row, int seg, int lane, int k) {
+    const int e0 = seg * 128 + lane * 4;
+    const uint2 sv = *(const uint2*)(suh + e0);
+    float v[4];
+    v[0] = __fmul_rn(xv.x, __half2float(__ushort_as_half((uint16_t)(sv.x & 0xffffu))));
+    v[1] = __fmul_rn(xv.y, __half2float(__ushort_as_half((uint16_t)(sv.x >> 16))));
+    v[2] = __fmul_rn(xv.z, __half2float(__ushort_as_half((uint16_t)(sv.y & 0xffffu))));
+    v[3] = __fmul_rn(xv.w, __half2float(__ushort_as_half((uint16_t)(sv.y >> 16))));
+    pf_had128_warp(v, lane * 4);
+#pragma unroll
+    for (int i = 0; i < 4; ++i) v[i] = __fmul_rn(v[i], PF_INV_SQRT128);
+    float amax = 0.f, sum = 0.f;
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        amax = fmaxf(amax, fabsf(v[i]));
+        sum = __fadd_rn(sum, v[i]);
+    }
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, off));
+        sum += __shfl_xor_sync(0xffffffffu, sum, off);
+    }
+    const float scale = amax * (1.0f / 127.0f);
+    const float inv = amax > 0.f ? 127.0f / amax : 0.f;
+    if (lane == 0) {
+        xscale[(size_t)row * (k / 128) + seg] = scale;
+        atomicAdd(rowsum + row, sum);
+    }
+#pragma unroll
+    for (int i = 0; i < 4; ++i) qsw[lane * 4 + i] = v[i];
+    __syncwarp();
+    const int sub = lane >> 2;
+    const int dmz = lane & 3;
+    const int p0 = 16 * sub + 2 * dmz;
+    const int p1 = p0 + 1;
+    const int p2 = p0 + 8;
+    const int p3 = p0 + 9;
+    const uint32_t pack = pf_pack_q8(
+        pf_quant_i8(qsw[p0], inv), pf_quant_i8(qsw[p1], inv),
+        pf_quant_i8(qsw[p2], inv), pf_quant_i8(qsw[p3], inv));
+    xq[(size_t)row * (k >> 2) + seg * 32 + lane] = (int32_t)pack;
+}
+
+__global__ void inkwell_moe_had_in_rows_q8_pair(
+        const uint64_t* __restrict__ descs_g, const uint64_t* __restrict__ descs_u,
+        const int* __restrict__ row_expert, const int* __restrict__ sorted_token,
+        const float* __restrict__ x, int32_t* __restrict__ xqg, float* __restrict__ xsg,
+        int32_t* __restrict__ xqu, float* __restrict__ xsu,
+        float* __restrict__ rowsum_g, float* __restrict__ rowsum_u,
+        int row_base, int P, int k) {
+    const int row = row_base + blockIdx.y;
+    const int lane = threadIdx.x & 31;
+    const int wid = threadIdx.x >> 5;
+    const int seg = blockIdx.x * (blockDim.x >> 5) + wid;
+    const int base = seg * 128;
+    if (blockIdx.y >= P || base >= k) return;
+    const int ex = row_expert[row];
+    const uint16_t* suhg = (const uint16_t*)(uintptr_t)descs_g[ex * 4 + 1];
+    const uint16_t* suhu = (const uint16_t*)(uintptr_t)descs_u[ex * 4 + 1];
+    const int e0 = base + lane * 4;
+    const float4 xv = *(const float4*)(x + (size_t)sorted_token[row] * k + e0);
+    __shared__ float qs[2][4][128];
+    pf_moe_had_in_q8_seg(suhg, xv, qs[0][wid], xqg, xsg, rowsum_g, row, seg, lane, k);
+    pf_moe_had_in_q8_seg(suhu, xv, qs[1][wid], xqu, xsu, rowsum_u, row, seg, lane, k);
+}
+
+__global__ void inkwell_moe_zero_rowsum_pair(float* __restrict__ a, float* __restrict__ b,
+        int row_base, int rows) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < rows) {
+        a[row_base + i] = 0.f;
+        b[row_base + i] = 0.f;
+    }
+}
+
 // SiTU plus down-projection Hadamard, fused with the same per-block INT8
 // quantization/layout as inkwell_moe_had_in_rows_q8.
 extern "C" __global__ void inkwell_moe_situ_had_rows_q8(
@@ -2288,7 +2366,7 @@ extern "C" void ink_launch_exl3_moe_grouped_gemm_batch(
             tile_base, tile_batches);
     }
     if (batch_rows > 0 && tile_batches > 0) {
-    dim3 hig((KG / 128 + 3) / 4, batch_rows), hug((KG / 128 + 3) / 4, batch_rows);
+    dim3 hig((KG / 128 + 3) / 4, batch_rows);
     const char* bm64e = getenv("INKWELL_PF_MOE_BM64");
     const bool bm64 = bm64e == nullptr || bm64e[0] != '0';
     const bool q8 = ink_pf_int8_enabled();
@@ -2301,16 +2379,15 @@ extern "C" void ink_launch_exl3_moe_grouped_gemm_batch(
         float* xsg = xhg + (size_t)P * KG / 4;
         float* xsu = xhu + (size_t)P * KG / 4;
         float* xsd = xhu + (size_t)P * NG / 4;
-        ink_launch_pf_zero_f32(rowsum + row_base, batch_rows, st);
-        inkwell_moe_had_in_rows_q8<<<hig, 128, 0, st>>>((const uint64_t*)descs_g, row_expert, sorted_token, x,
-            xqg, xsg, rowsum, row_base, batch_rows, KG);
+        float* rowsum_g = rowsum;
+        float* rowsum_u = rowsum + P;
+        inkwell_moe_zero_rowsum_pair<<<(batch_rows + 255) / 256, 256, 0, st>>>(rowsum_g, rowsum_u, row_base, batch_rows);
+        inkwell_moe_had_in_rows_q8_pair<<<hig, 128, 0, st>>>((const uint64_t*)descs_g, (const uint64_t*)descs_u,
+            row_expert, sorted_token, x, xqg, xsg, xqu, xsu, rowsum_g, rowsum_u, row_base, batch_rows, KG);
         pf_launch_grouped_gemm_dp4a(bm64, gg, descs_g, tile_expert, tile_start, tile_count, tile_n,
-            xqg, xsg, rowsum, tg, KG / 16, NG / 16, tile_base, st);
-        ink_launch_pf_zero_f32(rowsum + row_base, batch_rows, st);
-        inkwell_moe_had_in_rows_q8<<<hug, 128, 0, st>>>((const uint64_t*)descs_u, row_expert, sorted_token, x,
-            xqu, xsu, rowsum, row_base, batch_rows, KG);
+            xqg, xsg, rowsum_g, tg, KG / 16, NG / 16, tile_base, st);
         pf_launch_grouped_gemm_dp4a(bm64, gg, descs_u, tile_expert, tile_start, tile_count, tile_n,
-            xqu, xsu, rowsum, tu, KG / 16, NG / 16, tile_base, st);
+            xqu, xsu, rowsum_u, tu, KG / 16, NG / 16, tile_base, st);
         dim3 hd((NG / 128 + 3) / 4, batch_rows);
         ink_launch_pf_zero_f32(rowsum + row_base, batch_rows, st);
         inkwell_moe_pair_situ_had_q8<<<hd, 128, 0, st>>>((const uint64_t*)descs_g, (const uint64_t*)descs_u,
@@ -2325,7 +2402,7 @@ extern "C" void ink_launch_exl3_moe_grouped_gemm_batch(
     pf_launch_moe_rowsum(xhg, rowsum, row_base, batch_rows, KG, st);
     pf_launch_grouped_gemm_kernel(bm64, gg, descs_g,
         tile_expert, tile_start, tile_count, tile_n, xhg, rowsum, tg, KG / 16, NG / 16, tile_base, st);
-    inkwell_moe_had_in_rows<<<hug, 128, 0, st>>>((const uint64_t*)descs_u, row_expert, sorted_token, x, xhu, row_base, batch_rows, KG);
+    inkwell_moe_had_in_rows<<<hig, 128, 0, st>>>((const uint64_t*)descs_u, row_expert, sorted_token, x, xhu, row_base, batch_rows, KG);
     pf_launch_moe_rowsum(xhu, rowsum, row_base, batch_rows, KG, st);
     pf_launch_grouped_gemm_kernel(bm64, gg, descs_u,
         tile_expert, tile_start, tile_count, tile_n, xhu, rowsum, tu, KG / 16, NG / 16, tile_base, st);
@@ -2645,8 +2722,8 @@ __global__ void __launch_bounds__(128) inkwell_flash_prefill_gqa3(
     // conflict-free strided columns.  Kf/Vf share one smem allocation.
     constexpr int BQ = 32, BK = 32;
     const int posref = pos0 + C - 1;
-    const int q0 = blockIdx.x * BQ;
-    const int hk = blockIdx.y;
+    const int q0 = (gridDim.y - 1 - blockIdx.y) * BQ;
+    const int hk = blockIdx.x;
     const int tid = threadIdx.x;
     __shared__ float Qs[128][36];   // transposed: [dim][query], vector aligned
     __shared__ __half KVh[128][36];  // transposed: [dim][key], vector aligned
@@ -2907,7 +2984,7 @@ __global__ void __launch_bounds__(128) inkwell_flash_prefill_gqa3(
 extern "C" void ink_launch_flash_prefill_gqa3(const void* K, const void* V, const float* Q,
         const float* r, const float* rel_w, const float* sinks, float* out,
         int C, int pos0, int kv_cap, int swa_win, float scale, void* stream) {
-    dim3 g((C + 31) / 32, 8);
+    dim3 g(8, (C + 31) / 32);
     inkwell_flash_prefill_gqa3<0><<<g, 128, 0, (cudaStream_t)stream>>>((const __half*)K,
         (const __half*)V, Q, r, rel_w, sinks, out, C, pos0, kv_cap, swa_win, scale,
         nullptr, nullptr, 0, 0, PfKvQSlot{});
@@ -2917,7 +2994,7 @@ extern "C" void ink_launch_flash_prefill_gqa3_snap(const void* K, const void* V,
         const float* r, const float* rel_w, const float* sinks, float* out,
         int C, int pos0, int kv_cap, int swa_win, float scale,
         const void* KS, const void* VS, int snap_start, int snap_len, void* stream) {
-    dim3 g((C + 31) / 32, 8);
+    dim3 g(8, (C + 31) / 32);
     inkwell_flash_prefill_gqa3<0><<<g, 128, 0, (cudaStream_t)stream>>>((const __half*)K,
         (const __half*)V, Q, r, rel_w, sinks, out, C, pos0, kv_cap, swa_win, scale,
         (const __half*)KS, (const __half*)VS, snap_start, snap_len, PfKvQSlot{});
@@ -2927,7 +3004,7 @@ extern "C" void ink_launch_flash_prefill_gqa3_snap_kvq(const PfKvQSlot* qslot, c
         const float* r, const float* rel_w, const float* sinks, float* out,
         int C, int pos0, int kv_cap, int swa_win, float scale,
         const void* KS, const void* VS, int snap_start, int snap_len, void* stream) {
-    dim3 g((C + 31) / 32, 8);
+    dim3 g(8, (C + 31) / 32);
     inkwell_flash_prefill_gqa3<1><<<g, 128, 0, (cudaStream_t)stream>>>(nullptr,
         nullptr, Q, r, rel_w, sinks, out, C, pos0, kv_cap, swa_win, scale,
         (const __half*)KS, (const __half*)VS, snap_start, snap_len, *qslot);
