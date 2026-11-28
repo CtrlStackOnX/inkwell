@@ -306,7 +306,12 @@ impl Engine {
         let mut pos: i64 = start_pos as i64;
         if start_pos < prompt_len - 1 {
             let delta = &prompt_ids[start_pos..prompt_len - 1];
-            let use_chunked = std::env::var_os("INKWELL_NO_PREFILL").is_none() && delta.len() >= 64;
+            let prefill_min: usize = std::env::var("INKWELL_PREFILL_MIN")
+                .ok()
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(24);
+            let use_chunked =
+                std::env::var_os("INKWELL_NO_PREFILL").is_none() && delta.len() >= prefill_min;
             if use_chunked {
                 let _ = self.runner.prefill_chunked(delta, pos);
                 pos += delta.len() as i64;
