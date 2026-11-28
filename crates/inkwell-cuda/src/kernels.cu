@@ -5598,7 +5598,7 @@ __device__ __forceinline__ int ch2_generic_donor(int t, int step) {
     }
     return (t + d) & 31;
 }
-template <int KA, int H, int TN>
+template <int KA, int H, int TN, bool DIRECT = false>
 __device__ __forceinline__ void ch2_run_impl(const uint32_t* __restrict__ tb, int tn, int tn_i,
                                              int tk_lo, int tk_hi, const float* __restrict__ xs,
                                              float& a0, float& a1) {
@@ -5608,6 +5608,8 @@ __device__ __forceinline__ void ch2_run_impl(const uint32_t* __restrict__ tb, in
     int B = (H ? (8 * t + 1) * KA + ((8 * t + 1) >> 1) : (8 * t + 1) * KA) - 16;
     if (B < 0) B += R;
     const int w0 = B >> 5, o = B & 31;
+    const int w1 = (w0 + 1 == NW) ? 0 : w0 + 1;
+    const int w2 = (w1 + 1 == NW) ? 0 : w1 + 1;
     const size_t stride = (size_t)(TN ? TN : tn) * NW;
     const uint32_t* p = tb + (size_t)tn_i * NW;
 #define SG_D(j) ((j) * KA + H * (((j) + 1) >> 1))
@@ -5623,30 +5625,35 @@ __device__ __forceinline__ void ch2_run_impl(const uint32_t* __restrict__ tb, in
     if constexpr (TOP32) {
         if constexpr (KA == 2 && H == 0) {
             const int shfl_w1 = (t + 2) & 31;
-            const uint32_t sel3 = (o == 2) ? 0x2100u : 0x0700u;
-            const uint32_t sel7 = ((t & 1) == 0) ? 0x7600u : 0x1000u;
+            // One lane-varying byte permute carries both byte-aligned windows:
+            // j=3 in the high half and j=7 in the low half (o=2: W0 bytes 2,1|1,0;
+            // o=18: W1/W0 bytes 7,0|7,6).  This is the Challenge-3b K2 pairing.
+            const uint32_t sel37 = (o == 2) ? 0x2110u : 0x0776u;
+            const uint32_t* rp0 = p + (size_t)tk_lo * stride + w0;
+            const uint32_t* rp1 = p + (size_t)tk_lo * stride + w1;
 #pragma unroll 4
-            for (int a = tk_lo; a < tk_hi; ++a) {
-                const uint32_t* q = p + (size_t)a * stride;
+            for (int a = tk_lo; a < tk_hi; ++a, rp0 += stride, rp1 += stride) {
                 const int kb = a * 16 + (t & 3) * 4;
-                const uint32_t W0 = __ldg(q + w0);
-                const uint32_t W1 = __shfl_sync(0xffffffffu, W0, shfl_w1);
+                const uint32_t W0 = TN ? __ldg(rp0) : __ldg(p + (size_t)a * stride + w0);
+                const uint32_t W1 = DIRECT ? __ldg(rp1) : __shfl_sync(0xffffffffu, W0, shfl_w1);
                 const uint32_t hi = __funnelshift_l(W1, W0, o);
                 uint32_t pp[8];
+                const uint32_t p37 = __byte_perm(W0, W1, sel37);
                 pp[0] = ch2_mul16_hi(hi); pp[1] = ch2_mul16_hi(__funnelshift_l(hi, hi, SG_D(1)));
-                pp[2] = ch2_mul16_hi(__funnelshift_l(hi, hi, SG_D(2))); pp[3] = ch2_mul16_hi(__byte_perm(W0, W1, sel3));
+                pp[2] = ch2_mul16_hi(__funnelshift_l(hi, hi, SG_D(2))); pp[3] = ch2_mul16_hi(p37);
                 pp[4] = ch2_mul16_hi(__funnelshift_l(hi, hi, SG_D(4))); pp[5] = ch2_mul16_hi(__funnelshift_l(hi, hi, SG_D(5)));
-                pp[6] = ch2_mul16_hi(__funnelshift_l(hi, hi, SG_D(6))); pp[7] = ch2_mul16_hi(__byte_perm(W0, W1, sel7));
+                pp[6] = ch2_mul16_hi(__funnelshift_l(hi, hi, SG_D(6))); pp[7] = ch2_mul16_lo(p37);
                 CH2_ACCUM8();
             }
         } else {
             const int shfl_w1 = ((t & 7) == 1 ? t + 1 : t + 3) & 31;
+            const uint32_t* rp0 = p + (size_t)tk_lo * stride + w0;
+            const uint32_t* rp1 = p + (size_t)tk_lo * stride + w1;
 #pragma unroll 4
-            for (int a = tk_lo; a < tk_hi; ++a) {
-                const uint32_t* q = p + (size_t)a * stride;
+            for (int a = tk_lo; a < tk_hi; ++a, rp0 += stride, rp1 += stride) {
                 const int kb = a * 16 + (t & 3) * 4;
-                const uint32_t W0 = __ldg(q + w0);
-                const uint32_t W1 = __shfl_sync(0xffffffffu, W0, shfl_w1);
+                const uint32_t W0 = TN ? __ldg(rp0) : __ldg(p + (size_t)a * stride + w0);
+                const uint32_t W1 = DIRECT ? __ldg(rp1) : __shfl_sync(0xffffffffu, W0, shfl_w1);
                 const uint32_t hi = __funnelshift_l(W1, W0, o);
                 uint32_t pp[8];
                 pp[0] = ch2_mul16_hi(hi); pp[1] = ch2_mul16_hi(__funnelshift_l(hi, hi, SG_D(1)));
@@ -5657,13 +5664,13 @@ __device__ __forceinline__ void ch2_run_impl(const uint32_t* __restrict__ tb, in
             }
         }
     } else if constexpr (KA == 4 && H == 0) {
-        const int shfl_w1 = (t + 1) & 31;
+        const uint32_t* rp0 = p + (size_t)tk_lo * stride + w0;
+        const uint32_t* rp1 = p + (size_t)tk_lo * stride + w1;
 #pragma unroll 4
-        for (int a = tk_lo; a < tk_hi; ++a) {
-            const uint32_t* q = p + (size_t)a * stride;
+        for (int a = tk_lo; a < tk_hi; ++a, rp0 += stride, rp1 += stride) {
             const int kb = a * 16 + (t & 3) * 4;
-            const uint32_t W0 = __ldg(q + w0);
-            const uint32_t W1 = __shfl_sync(0xffffffffu, W0, shfl_w1);
+            const uint32_t W0 = TN ? __ldg(rp0) : __ldg(p + (size_t)a * stride + w0);
+            const uint32_t W1 = DIRECT ? __ldg(rp1) : __shfl_sync(0xffffffffu, W0, (t + 1) & 31);
             const uint32_t u04 = __funnelshift_l(W1, W0, 20);
             const uint32_t u26 = __funnelshift_l(W1, W0, 28);
             const uint32_t p15 = __byte_perm(W0, W1, 0x0765u);
@@ -5679,16 +5686,16 @@ __device__ __forceinline__ void ch2_run_impl(const uint32_t* __restrict__ tb, in
             CH2_ACCUM8();
         }
     } else {
-        const int shfl_w1 = ch2_generic_donor<KA, H>(t, 1);
         constexpr bool NEEDS_W2 = (KA == 3 && H == 1);
-        const int shfl_w2 = NEEDS_W2 ? ch2_generic_donor<KA, H>(t, 2) : 0;
+        const uint32_t* rp0 = p + (size_t)tk_lo * stride + w0;
+        const uint32_t* rp1 = p + (size_t)tk_lo * stride + w1;
+        const uint32_t* rp2 = p + (size_t)tk_lo * stride + w2;
 #pragma unroll 4
-        for (int a = tk_lo; a < tk_hi; ++a) {
-            const uint32_t* q = p + (size_t)a * stride;
+        for (int a = tk_lo; a < tk_hi; ++a, rp0 += stride, rp1 += stride, rp2 += stride) {
             const int kb = a * 16 + (t & 3) * 4;
-            const uint32_t W0 = __ldg(q + w0);
-            const uint32_t W1 = __shfl_sync(0xffffffffu, W0, shfl_w1);
-            const uint32_t W2 = NEEDS_W2 ? __shfl_sync(0xffffffffu, W0, shfl_w2) : W1;
+            const uint32_t W0 = TN ? __ldg(rp0) : __ldg(p + (size_t)a * stride + w0);
+            const uint32_t W1 = DIRECT ? __ldg(rp1) : __shfl_sync(0xffffffffu, W0, ch2_generic_donor<KA, H>(t, 1));
+            const uint32_t W2 = NEEDS_W2 ? (DIRECT ? __ldg(rp2) : __shfl_sync(0xffffffffu, W0, ch2_generic_donor<KA, H>(t, 2))) : W1;
             const uint32_t hi = __funnelshift_l(W1, W0, o), lo = __funnelshift_l(W2, W1, o);
             uint32_t pp[8];
             pp[0] = ch2_mul16_hi(ch2_view<SG_D(0)>(hi, lo)); pp[1] = ch2_mul16_hi(ch2_view<SG_D(1)>(hi, lo));
@@ -5780,9 +5787,9 @@ __global__ void __launch_bounds__(256) inkwell_exl3_gemv_sf_ch2(
             case 3:  sgemv_run<1, 1>(trel, tn, tn_i, tk_lo, tk_hi, xs, a0, a1); break;
             case 4:  sgemv_run<2, 0>(trel, tn, tn_i, tk_lo, tk_hi, xs, a0, a1); break;
             case 5:  sgemv_run<2, 1>(trel, tn, tn_i, tk_lo, tk_hi, xs, a0, a1); break;
-            case 6:  ch2_run_impl<3, 0, 0>(trel, tn, tn_i, tk_lo, tk_hi, xs, a0, a1); break;
-            case 7:  ch2_run_impl<3, 1, 0>(trel, tn, tn_i, tk_lo, tk_hi, xs, a0, a1); break;
-            case 8:  ch2_run_impl<4, 0, 0>(trel, tn, tn_i, tk_lo, tk_hi, xs, a0, a1); break;
+            case 6:  ch2_run_impl<3, 0, 0, false>(trel, tn, tn_i, tk_lo, tk_hi, xs, a0, a1); break;
+            case 7:  ch2_run_impl<3, 1, 0, false>(trel, tn, tn_i, tk_lo, tk_hi, xs, a0, a1); break;
+            case 8:  ch2_run_impl<4, 0, 0, false>(trel, tn, tn_i, tk_lo, tk_hi, xs, a0, a1); break;
             case 10: sgemv_run<5, 0>(trel, tn, tn_i, tk_lo, tk_hi, xs, a0, a1); break;
             default: __trap();
         }
@@ -5911,9 +5918,9 @@ __global__ void __launch_bounds__(256) inkwell_exl3_gemv_batchf(const GemvSfBatc
             case 3:  sgemv_run<1, 1>(trel, tn, tn_i, tk_lo, tk_hi, xs, a0, a1); break;
             case 4:  sgemv_run<2, 0>(trel, tn, tn_i, tk_lo, tk_hi, xs, a0, a1); break;
             case 5:  sgemv_run<2, 1>(trel, tn, tn_i, tk_lo, tk_hi, xs, a0, a1); break;
-            case 6:  ch2_run_impl<3, 0, 0>(trel, tn, tn_i, tk_lo, tk_hi, xs, a0, a1); break;
-            case 7:  ch2_run_impl<3, 1, 0>(trel, tn, tn_i, tk_lo, tk_hi, xs, a0, a1); break;
-            case 8:  ch2_run_impl<4, 0, 0>(trel, tn, tn_i, tk_lo, tk_hi, xs, a0, a1); break;
+            case 6:  ch2_run_impl<3, 0, 0, false>(trel, tn, tn_i, tk_lo, tk_hi, xs, a0, a1); break;
+            case 7:  ch2_run_impl<3, 1, 0, false>(trel, tn, tn_i, tk_lo, tk_hi, xs, a0, a1); break;
+            case 8:  ch2_run_impl<4, 0, 0, false>(trel, tn, tn_i, tk_lo, tk_hi, xs, a0, a1); break;
             case 10: sgemv_run<5, 0>(trel, tn, tn_i, tk_lo, tk_hi, xs, a0, a1); break;
             default: __trap();
         }

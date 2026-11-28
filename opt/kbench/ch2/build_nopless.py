@@ -67,7 +67,7 @@ def loop_rows(sass, kernel='gemv_moe_s'):
                            for im in [re.findall(r",\s*0x([0-9a-f]+),", full)] if im)
         k = SHIFT_SETS.get(shifts, 'unknown')
         if k == 'unknown':
-            if cnt['SHF'] == 24 and cnt['PRMT'] == 8:
+            if cnt['SHF'] == 24 and cnt['PRMT'] in (4, 8):
                 k = 'K2'
             elif cnt['SHF'] == 8 and cnt['PRMT'] in (4, 20):
                 k = 'K4'
@@ -91,19 +91,17 @@ SHIFT_SETS = {
     frozenset((4, 8, 12, 16, 20, 24, 28)): 'K4',
 }
 # Per-K fixed-stride loop shape without NOPs:
-# (instructions, SHF, LDG, SHFL).  The expert kernel carries one copy for
-# tn=72 and one for tn=144; both must have exactly the same shape.
+# (instruction-count choices, SHF, LDG, SHFL).  The expert kernel carries one
+# copy for tn=72 and one for tn=144; their direct-LDG address strength reduction
+# differs slightly, so both observed counts are accepted exactly.
 LOOP_SHAPE = {
-    'K1.5': (215, 32, 4, 4), 'K2': (215, 24, 4, 4),
-    'K2.5': (219, 36, 4, 4), 'K3': (219, 36, 4, 4),
-    'K3.5': (223, 36, 4, 8), 'K4': (195, 8, 4, 4),
+    'K1.5': (213, 32, 4, 4), 'K2': (209, 24, 4, 4),
+    'K2.5': (217, 36, 4, 4), 'K3': (217, 36, 4, 4),
+    'K3.5': (221, 36, 4, 8), 'K4': ((193, 194), 8, 4, 4),
 }
-# Dense uses the generic runtime-stride implementation.  K3.5 is the only
-# dense/generic case that still needs the W2 donor shuffle.
 DENSE_LOOP_SHAPE = {
     'K3': (223, 36, 4, 4), 'K3.5': (228, 36, 4, 8), 'K4': (200, 8, 4, 4),
 }
-# The projection-batch wrapper has one extra instruction in its K4 loop.
 BATCH_LOOP_SHAPE = {
     'K3': (223, 36, 4, 4), 'K3.5': (228, 36, 4, 8), 'K4': (201, 8, 4, 4),
 }
@@ -116,18 +114,19 @@ def require_loop_shape(rows, nops, shape=LOOP_SHAPE, label='CH2', copies=1):
     if set(by_k) != set(shape) or any(len(v) != copies for v in by_k.values()):
         raise Ch2Fail(f'expected {len(shape) * copies} {label} loops ({copies} copies each), found '
                       f'{sorted((k, len(v)) for k, v in by_k.items())}')
-    for name, (n, shf, ldg, shfl) in shape.items():
-        want_n = n + (32 if nops else 0)
+    for name, (nsel, shf, ldg, shfl) in shape.items():
+        ns = nsel if isinstance(nsel, tuple) else (nsel,)
+        want_ns = tuple(n + (32 if nops else 0) for n in ns)
         for r in by_k[name]:
             c = r['cnt']
-            if r['n'] != want_n or c['NOP'] != (32 if nops else 0):
-                raise Ch2Fail(f'{name} loop count mismatch: ins={r["n"]} NOP={c["NOP"]} (want {want_n})')
+            if r['n'] not in want_ns or c['NOP'] != (32 if nops else 0):
+                raise Ch2Fail(f'{name} loop count mismatch: ins={r["n"]} NOP={c["NOP"]} (want {want_ns})')
             for op, want in [('PSL', 32), ('XMAD', 64), ('SHF', shf), ('IDP', 32), ('FFMA', 32),
                              ('LDS', 4), ('LDG', ldg), ('SHFL', shfl)]:
                 got = r['psl'] if op == 'PSL' else c[op]
                 if got != want:
                     raise Ch2Fail(f'{name} loop {op} count mismatch: {got} != {want}')
-            want_prmt = {'K2': 8, 'K4': 4}.get(name, 0)
+            want_prmt = {'K2': 4, 'K4': 4}.get(name, 0)
             if c['PRMT'] != want_prmt:
                 raise Ch2Fail(f'{name} loop PRMT count mismatch: {c["PRMT"]} != {want_prmt}')
 
@@ -361,7 +360,7 @@ def generate(obj, outcubin, workdir, cuda_home):
     shutil.copyfile(unpatched, patched)
     pout = run([str(venvpy), str(ch2 / 'patch_sass.py'), str(patched), str(cuobj)], workdir, workdir / 'patch.log', env, capture=True)
     pm = re.search(r'fake=(\d+) lp=(\d+) words=(\d+) hi_d12d=(\d+)', pout)
-    if not pm or tuple(map(int, pm.groups())) != (1102, 1112, 5906, 1110):
+    if not pm or tuple(map(int, pm.groups())) != (1084, 1092, 7628, 1094):
         raise Ch2Fail('patched-with-NOPs baseline pattern mismatch: ' + (pout.strip() or 'no patch output'))
     sassp = run([str(cuobj), '-sass', str(patched)], workdir, workdir / 'patched.sass.stdout', env, capture=True)
     (workdir / 'kernels_patched_nops.sass').write_text(sassp)

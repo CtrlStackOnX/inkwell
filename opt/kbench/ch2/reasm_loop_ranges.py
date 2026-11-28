@@ -37,7 +37,7 @@ for addr, op, full in ins:
     body = [x for x in ins if target <= x[0] <= addr]
     cnt = Counter(o for _, o, _ in body)
     psl = sum(1 for _, _, f in body if f.startswith("XMAD.PSL") and "0x83dc" in f)
-    if cnt["NOP"] != 32 or psl != 32 or cnt["SHFL"] == 0:
+    if cnt["NOP"] != 32 or psl != 32:
         continue
     shifts = []
     for _, o, f in body:
@@ -48,10 +48,12 @@ for addr, op, full in ins:
             shifts.append(int(im[0], 16))
     k = SHIFT_SETS.get(frozenset(shifts), "unknown")
     if k == "unknown":
-        if cnt["SHF"] == 24 and cnt["PRMT"] == 8:
+        if cnt["SHF"] == 24 and cnt["PRMT"] in (4, 8):
             k = "K2"
         elif cnt["SHF"] == 8 and cnt["PRMT"] in (4, 20):
             k = "K4"
+    if k == "unknown":
+        continue
     rows.append({
         "start": target,
         "end": addr,

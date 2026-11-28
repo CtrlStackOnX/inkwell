@@ -68,6 +68,11 @@ fn main() {
     println!("cargo:rerun-if-changed={}", prefill_src.display());
     println!("cargo:rerun-if-changed=src/gpu_caps.cuh");
     println!("cargo:rerun-if-changed=src/attn_kvq_gqa3.cuh");
+    println!("cargo:rerun-if-changed=../../opt/kbench/ch2/build_nopless.py");
+    println!("cargo:rerun-if-changed=../../opt/kbench/ch2/reasm_loop_ranges.py");
+    println!("cargo:rerun-if-changed=../../opt/kbench/ch2/reasm_remove_loop_nops.py");
+    println!("cargo:rerun-if-changed=../../opt/kbench/ch2/reasm_assemble_with_repos.py");
+    println!("cargo:rerun-if-changed=../../opt/kbench/ch2/patch_sass.py");
     println!("cargo:rerun-if-changed=src/decode_fuse.cuh");
     println!("cargo:rerun-if-changed=src/exl3_gemv_v2.cuh");
     println!("cargo:rerun-if-changed={}", ch2dir.join("build_nopless.py").display());
