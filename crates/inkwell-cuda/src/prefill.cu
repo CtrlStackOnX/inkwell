@@ -3595,6 +3595,10 @@ __global__ void inkwell_pf_dense_mmvf_exact(const float* __restrict__ x,
 }
 
 static int pf_mmvf_block_size(int k) {
+    // sm_61 measured optimum for the K=2304 narrow dense projections: larger
+    // blocks reduce outer iterations but pay more shuffle/shared reduction
+    // latency than they save in the main loop.
+    if (k >= 2048) return 128;
     int best = 32;
     int best_iter = (k + 2 * 32 - 1) / (2 * 32);
     for (int bs = 64; bs <= 256; bs += 32) {
@@ -3655,48 +3659,30 @@ extern "C" void ink_launch_pf_dense_gemm(const float* x, const void* w, float* y
 __global__ void inkwell_pf_ctrl_scales(const float* __restrict__ cur,
         const float* __restrict__ msg, float* __restrict__ scalesg,
         int C, int n, float eps) {
-    constexpr int TM = 4;
-    __shared__ float s_sum[32];
-    const int tok0 = blockIdx.x * TM;
-    const int nt = (C - tok0) < TM ? (C - tok0) : TM;
-    if (nt <= 0) return;
-    const int tid = threadIdx.x, lane = tid & 31, wid = tid >> 5;
+    // One warp per (token, cur/msg) pair.  The old implementation cycled all
+    // eight warps through the eight independent reductions serially; keeping
+    // them independent removes seven block-wide barrier rounds per token tile.
+    const int tok0 = blockIdx.x * 4;
+    const int lane = threadIdx.x & 31;
+    const int wid = threadIdx.x >> 5;
+    const int dt = wid >> 1;
+    const int bx = wid & 1;
+    const int tok = tok0 + dt;
+    if (dt >= 4 || tok >= C) return;
+    const float* __restrict__ x = (bx ? msg : cur) + (size_t)tok * n;
     const int n4 = n >> 2;
-    if (tid >= 24 && tid < 32) s_sum[tid] = 0.0f;
-
-    for (int dt = 0; dt < nt; ++dt) {
-        const int tok = tok0 + dt;
-        const float* __restrict__ x0 = cur + (size_t)tok * n;
-        const float* __restrict__ x1 = msg + (size_t)tok * n;
-#pragma unroll
-        for (int bx = 0; bx < 2; ++bx) {
-            const float* x = bx ? x1 : x0;
-            float p[3];
-#pragma unroll
-            for (int k = 0; k < 3; ++k) {
-                const int vt = tid + k * 256;
-                if (vt < n4) {
-                    const float4 q = __ldg(&((const float4*)x)[vt]);
-                    p[k] = q.x * q.x + q.y * q.y + q.z * q.z + q.w * q.w;
-                } else {
-                    p[k] = 0.0f;
-                }
-            }
-            __syncthreads();
-#pragma unroll
-            for (int k = 0; k < 3; ++k) {
-                float v = p[k];
-#pragma unroll
-                for (int m = 16; m > 0; m >>= 1) v += __shfl_xor_sync(0xffffffffu, v, m);
-                if (lane == 0) s_sum[wid + 8 * k] = v;
-            }
-            __syncthreads();
-            float t = s_sum[lane];
-#pragma unroll
-            for (int m = 16; m > 0; m >>= 1) t += __shfl_xor_sync(0xffffffffu, t, m);
-            if (tid == 0) scalesg[tok * 2 + bx] = rsqrtf(__fdiv_rn(t, (float)n) + eps);
-        }
+    float v = 0.0f;
+    for (int i = lane; i < n4; i += 32) {
+        const float4 q = __ldg(&((const float4*)x)[i]);
+        v += q.x * q.x + q.y * q.y + q.z * q.z + q.w * q.w;
     }
+    for (int i = (n4 << 2) + lane; i < n; i += 32) {
+        const float q = __ldg(x + i);
+        v += q * q;
+    }
+#pragma unroll
+    for (int m = 16; m > 0; m >>= 1) v += __shfl_xor_sync(0xffffffffu, v, m);
+    if (lane == 0) scalesg[tok * 2 + bx] = rsqrtf(__fdiv_rn(v, (float)n) + eps);
 }
 
 // Batched loop-controller chain in the reduction order of the serial fused
@@ -3794,61 +3780,77 @@ __global__ void inkwell_pf_ctrl_gf_apply(const __nv_bfloat16* __restrict__ w,
         const float* __restrict__ gate, const float* __restrict__ cur,
         const float* __restrict__ msg, float* __restrict__ dst, int C, int n, int fo) {
     constexpr int K = 64;
+    constexpr int BK = 32;
     constexpr int TOKENS = 32;
-    constexpr int TPC = 4;
-    __shared__ float wg[32][K + 1];
-    __shared__ float wf[32][K + 1];
-    __shared__ float gt[TOKENS][K + 1];
+    constexpr int OUTPUTS = 64;
+    constexpr int WS = 68;
+    constexpr int GS = 36;
+    __shared__ float wg[BK * WS];
+    __shared__ float wf[BK * WS];
+    __shared__ float gt[BK * GS];
     const int tid = threadIdx.x;
     const int lane = tid & 31;
     const int wid = tid >> 5;
-    const int o0 = blockIdx.x * 32;
     const int tok0 = blockIdx.y * TOKENS;
-
-    for (int idx = tid; idx < 32 * K; idx += 256) {
-        const int o = idx >> 6;
-        const int k = idx & 63;
-        const int go = o0 + o;
-        wg[o][k] = (go < n) ? __bfloat162float(w[(size_t)go * K + k]) : 0.0f;
-        wf[o][k] = (go < n) ? __bfloat162float(w[(size_t)(fo + go) * K + k]) : 0.0f;
-    }
-    for (int idx = tid; idx < TOKENS * K; idx += 256) {
-        const int dt = idx >> 6;
-        const int k = idx & 63;
-        const int tok = tok0 + dt;
-        gt[dt][k] = (tok < C) ? __ldg(gate + (size_t)tok * K + k) : 0.0f;
-    }
-    __syncthreads();
-
-    const int out = o0 + lane;
-    const int t0 = wid * TPC;
-    float accg[TPC], accf[TPC];
+    const int out0blk = blockIdx.x * OUTPUTS;
+    const int out0 = lane * 2;
+    const int t0 = wid * 4;
+    float accg[4][2], accf[4][2];
 #pragma unroll
-    for (int z = 0; z < TPC; ++z) {
-        accg[z] = 0.0f;
-        accf[z] = 0.0f;
+    for (int z = 0; z < 4; ++z) {
+        accg[z][0] = 0.0f; accg[z][1] = 0.0f;
+        accf[z][0] = 0.0f; accf[z][1] = 0.0f;
     }
-#pragma unroll 8
-    for (int k = 0; k < K; ++k) {
-        const float ag = wg[lane][k];
-        const float af = wf[lane][k];
-#pragma unroll
-        for (int z = 0; z < TPC; ++z) {
-            const float x = gt[t0 + z][k];
-            accg[z] = fmaf(x, ag, accg[z]);
-            accf[z] = fmaf(x, af, accf[z]);
+
+    for (int k0 = 0; k0 < K; k0 += BK) {
+        for (int idx = tid; idx < OUTPUTS * BK; idx += 256) {
+            const int r = idx / BK;
+            const int kk = idx % BK;
+            const int k = k0 + kk;
+            const int go = out0blk + r;
+            wg[kk * WS + r] = (go < n) ? __bfloat162float(w[(size_t)go * K + k]) : 0.0f;
+            wf[kk * WS + r] = (go < n) ? __bfloat162float(w[(size_t)(fo + go) * K + k]) : 0.0f;
         }
-    }
-    if (out >= n) return;
+        for (int idx = tid; idx < TOKENS * BK; idx += 256) {
+            const int dt = idx / BK;
+            const int kk = idx % BK;
+            const int k = k0 + kk;
+            const int tok = tok0 + dt;
+            gt[kk * GS + dt] = (tok < C) ? __ldg(gate + (size_t)tok * K + k) : 0.0f;
+        }
+        __syncthreads();
+#pragma unroll 8
+        for (int kk = 0; kk < BK; ++kk) {
+            const float2 wgv = *(const float2*)&wg[kk * WS + out0];
+            const float2 wfv = *(const float2*)&wf[kk * WS + out0];
+            const float4 xv = *(const float4*)&gt[kk * GS + t0];
+            const float xa[4] = {xv.x, xv.y, xv.z, xv.w};
 #pragma unroll
-    for (int z = 0; z < TPC; ++z) {
+            for (int z = 0; z < 4; ++z) {
+                accg[z][0] = fmaf(xa[z], wgv.x, accg[z][0]);
+                accg[z][1] = fmaf(xa[z], wgv.y, accg[z][1]);
+                accf[z][0] = fmaf(xa[z], wfv.x, accf[z][0]);
+                accf[z][1] = fmaf(xa[z], wfv.y, accf[z][1]);
+            }
+        }
+        __syncthreads();
+    }
+
+#pragma unroll
+    for (int z = 0; z < 4; ++z) {
         const int tok = tok0 + t0 + z;
         if (tok < C) {
-            const float gn = tanhf(accg[z]), fg = tanhf(accf[z]);
-            const float cv = cur[(size_t)tok * n + out];
-            const float mv = msg[(size_t)tok * n + out];
-            const float r = __fsub_rn(cv, __fmul_rn(fg, cv));
-            dst[(size_t)tok * n + out] = __fadd_rn(r, __fmul_rn(gn, mv));
+#pragma unroll
+            for (int b = 0; b < 2; ++b) {
+                const int out = out0blk + out0 + b;
+                if (out < n) {
+                    const float gn = tanhf(accg[z][b]), fg = tanhf(accf[z][b]);
+                    const float cv = cur[(size_t)tok * n + out];
+                    const float mv = msg[(size_t)tok * n + out];
+                    const float r = __fsub_rn(cv, __fmul_rn(fg, cv));
+                    dst[(size_t)tok * n + out] = __fadd_rn(r, __fmul_rn(gn, mv));
+                }
+            }
         }
     }
 }
@@ -3862,7 +3864,7 @@ extern "C" void ink_launch_pf_ctrl_exact(const float* cur, const float* msg,
         cur, msg, scalesg, C, n, eps);
     inkwell_pf_ctrl_rms2down<<<dim3(1, (unsigned)((C + 15) / 16)), 256, 0, st>>>(
         cur, msg, scalesg, (const __nv_bfloat16*)down, gate, C, n, rows, eps);
-    inkwell_pf_ctrl_gf_apply<<<dim3((unsigned)((n + 31) / 32), (unsigned)((C + 31) / 32)), 256, 0, st>>>(
+    inkwell_pf_ctrl_gf_apply<<<dim3((unsigned)((n + 63) / 64), (unsigned)((C + 31) / 32)), 256, 0, st>>>(
         (const __nv_bfloat16*)gf, gate, cur, msg, dst, C, n, fo);
 }
 
@@ -4122,11 +4124,171 @@ __global__ void __launch_bounds__(256) inkwell_pf_mix_exact(PfMixStates states,
     }
 }
 
+// qcol-fused exact-shape mix: one CTA per token reads every state row once
+// for the RMS/dot pass and once for the weighted-output pass, instead of
+// repeating both passes independently for each query column.
+template <int QCOLS>
+__global__ void __launch_bounds__(256) inkwell_pf_mix_exact_qf(PfMixStates states,
+        int rows, const float* __restrict__ q, float* __restrict__ out,
+        int C, float scale) {
+    constexpr int EMBD = 32 * PF_MIX_NPL;
+    constexpr int EMBD4 = EMBD / 4;
+    __shared__ float s_q[QCOLS * EMBD];
+    __shared__ float s_rms[8];
+    __shared__ float s_p[QCOLS * 8];
+    const int token = blockIdx.x;
+    const int w = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    for (int i = threadIdx.x; i < QCOLS * EMBD4; i += 256) {
+        ((float4*)s_q)[i] = ((const float4*)q)[i];
+    }
+    __syncthreads();
+    if (w < rows) {
+        const float* col = states.p[w] + (size_t)token * EMBD;
+        float ss = 0.f;
+        float dp[QCOLS];
+#pragma unroll
+        for (int qc = 0; qc < QCOLS; ++qc) dp[qc] = 0.f;
+        for (int t = 0; t < PF_MIX_NPL / 4; ++t) {
+            const int e4 = lane + 32 * t;
+            const float4 cv = ((const float4*)col)[e4];
+            ss += cv.x * cv.x;
+            ss += cv.y * cv.y;
+            ss += cv.z * cv.z;
+            ss += cv.w * cv.w;
+#pragma unroll
+            for (int qc = 0; qc < QCOLS; ++qc) {
+                const float4 qv = *(const float4*)&s_q[qc * EMBD + e4 * 4];
+                dp[qc] += cv.x * qv.x;
+                dp[qc] += cv.y * qv.y;
+                dp[qc] += cv.z * qv.z;
+                dp[qc] += cv.w * qv.w;
+            }
+        }
+        for (int m = 16; m; m >>= 1) ss += __shfl_xor_sync(~0u, ss, m);
+        const float rms = sqrtf(ss / (float)EMBD + 1e-6f);
+#pragma unroll
+        for (int qc = 0; qc < QCOLS; ++qc) {
+            float v = dp[qc];
+            for (int m = 16; m; m >>= 1) v += __shfl_xor_sync(~0u, v, m);
+            if (lane == 0) s_p[qc * 8 + w] = v / rms;
+        }
+        if (lane == 0) s_rms[w] = rms;
+    }
+    __syncthreads();
+    if (threadIdx.x == 0) {
+#pragma unroll
+        for (int qc = 0; qc < QCOLS; ++qc) {
+            float mx = -INFINITY;
+            for (int j = 0; j < rows; ++j) { s_p[qc * 8 + j] *= scale; mx = fmaxf(mx, s_p[qc * 8 + j]); }
+            float d = 0.f;
+            for (int j = 0; j < rows; ++j) { s_p[qc * 8 + j] = __expf(s_p[qc * 8 + j] - mx); d += s_p[qc * 8 + j]; }
+            for (int j = 0; j < rows; ++j) s_p[qc * 8 + j] /= d;
+            for (int j = 0; j < rows; ++j) s_p[qc * 8 + j] /= s_rms[j];
+        }
+    }
+    __syncthreads();
+    for (int e4 = threadIdx.x; e4 < EMBD4; e4 += 256) {
+        float acc[QCOLS][4];
+#pragma unroll
+        for (int qc = 0; qc < QCOLS; ++qc) {
+            acc[qc][0] = 0.f; acc[qc][1] = 0.f; acc[qc][2] = 0.f; acc[qc][3] = 0.f;
+        }
+        for (int j = 0; j < rows; ++j) {
+            const float4 v = ((const float4*)(states.p[j] + (size_t)token * EMBD))[e4];
+#pragma unroll
+            for (int qc = 0; qc < QCOLS; ++qc) {
+                const float p = s_p[qc * 8 + j];
+                acc[qc][0] += v.x * p;
+                acc[qc][1] += v.y * p;
+                acc[qc][2] += v.z * p;
+                acc[qc][3] += v.w * p;
+            }
+        }
+#pragma unroll
+        for (int qc = 0; qc < QCOLS; ++qc) {
+            float4 o = make_float4(acc[qc][0], acc[qc][1], acc[qc][2], acc[qc][3]);
+            ((float4*)(out + ((size_t)qc * C + token) * EMBD))[e4] = o;
+        }
+    }
+}
+
+// qcol=1 rows 3..5: keep the state rows in shared memory while computing
+// their RMS/dot pass, then produce the weighted output from the same copy.
+// This removes the second global read of large state rows without changing
+// the arithmetic order of inkwell_pf_mix_exact_qf<1>.
+__global__ void __launch_bounds__(256) inkwell_pf_mix_exact_q1s(PfMixStates states,
+        int rows, const float* __restrict__ q, float* __restrict__ out,
+        int C, float scale) {
+    constexpr int EMBD = 32 * PF_MIX_NPL;
+    constexpr int EMBD4 = EMBD / 4;
+    __shared__ float s_st[5 * EMBD];
+    __shared__ float s_rms[8];
+    __shared__ float s_p[8];
+    const int token = blockIdx.x;
+    const int w = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    if (w < rows) {
+        const float* col = states.p[w] + (size_t)token * EMBD;
+        float ss = 0.f;
+        float dp = 0.f;
+        for (int t = 0; t < PF_MIX_NPL / 4; ++t) {
+            const int e4 = lane + 32 * t;
+            const float4 cv = ((const float4*)col)[e4];
+            *(float4*)&s_st[w * EMBD + e4 * 4] = cv;
+            const float4 qv = __ldg((const float4*)q + e4);
+            ss += cv.x * cv.x;
+            ss += cv.y * cv.y;
+            ss += cv.z * cv.z;
+            ss += cv.w * cv.w;
+            dp += cv.x * qv.x;
+            dp += cv.y * qv.y;
+            dp += cv.z * qv.z;
+            dp += cv.w * qv.w;
+        }
+        for (int m = 16; m; m >>= 1) ss += __shfl_xor_sync(~0u, ss, m);
+        const float rms = sqrtf(ss / (float)EMBD + 1e-6f);
+        for (int m = 16; m; m >>= 1) dp += __shfl_xor_sync(~0u, dp, m);
+        if (lane == 0) {
+            s_p[w] = dp / rms;
+            s_rms[w] = rms;
+        }
+    }
+    __syncthreads();
+    if (threadIdx.x == 0) {
+        float mx = -INFINITY;
+        for (int j = 0; j < rows; ++j) { s_p[j] *= scale; mx = fmaxf(mx, s_p[j]); }
+        float d = 0.f;
+        for (int j = 0; j < rows; ++j) { s_p[j] = __expf(s_p[j] - mx); d += s_p[j]; }
+        for (int j = 0; j < rows; ++j) s_p[j] /= d;
+        for (int j = 0; j < rows; ++j) s_p[j] /= s_rms[j];
+    }
+    __syncthreads();
+    for (int e4 = threadIdx.x; e4 < EMBD4; e4 += 256) {
+        float a0 = 0.f, a1 = 0.f, a2 = 0.f, a3 = 0.f;
+        for (int j = 0; j < rows; ++j) {
+            const float4 v = *(const float4*)&s_st[j * EMBD + e4 * 4];
+            const float p = s_p[j];
+            a0 += v.x * p;
+            a1 += v.y * p;
+            a2 += v.z * p;
+            a3 += v.w * p;
+        }
+        ((float4*)(out + (size_t)token * EMBD))[e4] = make_float4(a0, a1, a2, a3);
+    }
+}
+
 extern "C" void ink_launch_pf_mix(const void* const* states, int rows, const float* query,
         float* out, int C, int n, int qcols, float scale, float eps, void* stream) {
     PfMixStates tmp{};
     for (int i = 0; i < rows && i < 8; ++i) tmp.p[i] = (const float*)states[i];
-    if (n == 32 * PF_MIX_NPL && rows <= 64) {
+    if (n == 32 * PF_MIX_NPL && rows >= 3 && rows <= 5 && qcols == 1) {
+        inkwell_pf_mix_exact_q1s<<<(unsigned)C, 256, 0, (cudaStream_t)stream>>>(tmp, rows, query, out, C, scale);
+    } else if (n == 32 * PF_MIX_NPL && rows <= 8 && qcols == 1) {
+        inkwell_pf_mix_exact_qf<1><<<(unsigned)C, 256, 0, (cudaStream_t)stream>>>(tmp, rows, query, out, C, scale);
+    } else if (n == 32 * PF_MIX_NPL && rows <= 8 && qcols == 3) {
+        inkwell_pf_mix_exact_qf<3><<<(unsigned)C, 256, 0, (cudaStream_t)stream>>>(tmp, rows, query, out, C, scale);
+    } else if (n == 32 * PF_MIX_NPL && rows <= 8 && qcols == 4) {
+        inkwell_pf_mix_exact_qf<4><<<(unsigned)C, 256, 0, (cudaStream_t)stream>>>(tmp, rows, query, out, C, scale);
+    } else if (n == 32 * PF_MIX_NPL && rows <= 64) {
         dim3 g((unsigned)qcols, (unsigned)C);
         inkwell_pf_mix_exact<<<g, 256, 0, (cudaStream_t)stream>>>(tmp, rows, query, out, C, n, scale);
     } else {
