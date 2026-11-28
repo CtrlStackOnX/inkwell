@@ -89,7 +89,7 @@ for d in "\${INKWELL_CUDA_HOME:-}/lib64" "\${CUDA_HOME:-}/lib64" "\$HOME/lfm-gtx
 done
 export LD_LIBRARY_PATH="\$ROOT/lib\${CUDA_LIB:+:\$CUDA_LIB}\${LD_LIBRARY_PATH:+:\$LD_LIBRARY_PATH}"
 export GGML_PASCAL_GRAPHS="\${GGML_PASCAL_GRAPHS:-1}"
-export INKWELL_PREFILL_CHUNK="\${INKWELL_PREFILL_CHUNK:-512}"
+export INKWELL_PREFILL_CHUNK="\${INKWELL_PREFILL_CHUNK:-1024}"
 exec "\$ROOT/inkwell" "\$@"
 EOF
 chmod 755 "$BIN_DIR/inkwell.tmp"

@@ -157,7 +157,7 @@ fn write_wrapper(root: &Path) -> Result<(), String> {
          done\n\
          export LD_LIBRARY_PATH=\"$ROOT/lib${{CUDA_LIB:+:$CUDA_LIB}}${{LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}}\"\n\
          export GGML_PASCAL_GRAPHS=\"${{GGML_PASCAL_GRAPHS:-1}}\"\n\
-         export INKWELL_PREFILL_CHUNK=\"${{INKWELL_PREFILL_CHUNK:-512}}\"\n\
+         export INKWELL_PREFILL_CHUNK=\"${{INKWELL_PREFILL_CHUNK:-1024}}\"\n\
          exec \"$ROOT/inkwell\" \"$@\"\n"
     );
     let tmp = wrapper.with_extension("tmp");
