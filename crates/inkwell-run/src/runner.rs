@@ -5405,14 +5405,27 @@ impl PfExpertStage {
     }
 }
 
+struct PfPinnedPool {
+    meta_pin: inkwell_cuda::PinnedBuf,
+    table_pins: Vec<inkwell_cuda::PinnedBuf>,
+}
+
+fn pf_pinned_pool() -> &'static PfPinnedPool {
+    static POOL: std::sync::OnceLock<PfPinnedPool> = std::sync::OnceLock::new();
+    POOL.get_or_init(|| PfPinnedPool {
+        // Holds eo[129] + te[max_tiles<=512] + tn[1] as i32 (<= 2.6 KiB).
+        meta_pin: inkwell_cuda::host_alloc_mapped(4096),
+        // 16-slot ring of 3*512*8 B descriptor tables for zero-alloc pinned side-stream H2D.
+        table_pins: (0..16).map(|_| inkwell_cuda::host_alloc_mapped(3 * 4096)).collect(),
+    })
+}
+
 #[derive(Debug)]
 struct PfMicroSlot {
     buf: inkwell_cuda::DevBuf,
     base: u64,
     bytes: usize,
-    dg: inkwell_cuda::DevBuf,
-    du: inkwell_cuda::DevBuf,
-    dd: inkwell_cuda::DevBuf,
+    dtab: inkwell_cuda::DevBuf,
     reuse_event: *mut std::ffi::c_void,
     done_event: *mut std::ffi::c_void,
     layer: i32,
@@ -5434,7 +5447,7 @@ struct PfMicroStage {
     bufs: Vec<PfMicroSlot>,
     batch_experts: usize,
     meta_event: *mut std::ffi::c_void,
-    table_keepalive: Vec<Vec<u64>>,
+    table_ring: usize,
     cache_use: Vec<Option<PfCacheUse>>,
     borrowed_layers: Vec<i32>,
     copy_bytes: usize,
@@ -5461,16 +5474,14 @@ impl PfMicroStage {
                 buf,
                 base,
                 bytes: actual_bytes,
-                dg: inkwell_cuda::DevBuf::new_bytes(4096),
-                du: inkwell_cuda::DevBuf::new_bytes(4096),
-                dd: inkwell_cuda::DevBuf::new_bytes(4096),
+                dtab: inkwell_cuda::DevBuf::new_bytes(3 * 4096),
                 reuse_event: inkwell_cuda::new_event(),
                 done_event: inkwell_cuda::new_event(),
                 layer: -1,
                 batch: -1,
             });
         }
-        Some(Self { bufs, batch_experts, meta_event: inkwell_cuda::new_event(), table_keepalive: Vec::new(), cache_use: Vec::new(),
+        Some(Self { bufs, batch_experts, meta_event: inkwell_cuda::new_event(), table_ring: 0, cache_use: Vec::new(),
             borrowed_layers: borrows.iter().take(depth).map(|&(layer, _, _)| layer).collect(),
             copy_bytes: 0, cache_hit_bytes: 0, skipped_bytes: 0 })
     }
@@ -5724,32 +5735,36 @@ fn pf_prepare_micro(r: &Runner, stage: &mut PfMicroStage, il: usize, batch: usiz
                 (m.expert_host_base + *src) as *const std::ffi::c_void, *bytes);
         }
     }
+    let pool = pf_pinned_pool();
+    let pin_idx = stage.table_ring & 15;
+    stage.table_ring = stage.table_ring.wrapping_add(1);
     let b = &mut stage.bufs[bi];
     let dev_base = m.expert_dev_base as u64;
-    let mut table = Vec::with_capacity(3 * 512);
+    let table_ptr = pool.table_pins[pin_idx].host.cast::<u64>();
+    let mut k = 0usize;
     for pi in 0..3 {
         for e in 0..128 {
+            let remap_e = expert_cache[e] != 0 || expert_dst[e] != usize::MAX;
+            let base_delta = if expert_cache[e] != 0 {
+                expert_cache[e].wrapping_sub(dev_base + expert_src[e] as u64)
+            } else if expert_dst[e] != usize::MAX {
+                (stage_base + expert_dst[e] as u64).wrapping_sub(dev_base + expert_src[e] as u64)
+            } else {
+                0
+            };
             for j in 0..4 {
                 let v = m.descs_host[pi * 512 + e * 4 + j];
-                let remap = j < 3 && (expert_cache[e] != 0 || expert_dst[e] != usize::MAX);
-                table.push(if remap {
-                    if expert_cache[e] != 0 {
-                        v - (dev_base + expert_src[e] as u64) + expert_cache[e]
-                    } else {
-                        v - (dev_base + expert_src[e] as u64) + stage_base + expert_dst[e] as u64
-                    }
-                } else { v });
+                unsafe {
+                    *table_ptr.add(k) = if j < 3 && remap_e { v.wrapping_add(base_delta) } else { v };
+                }
+                k += 1;
             }
         }
     }
     unsafe {
-        for (pi, dst) in [&b.dg, &b.du, &b.dd].into_iter().enumerate() {
-            let src = table.as_ptr().add(pi * 512).cast::<std::ffi::c_void>();
-            inkwell_cuda::memcpy_h2d_async_side(dst.dev_ptr(), src, 4096);
-        }
+        inkwell_cuda::memcpy_h2d_async_side(b.dtab.dev_ptr(), table_ptr.cast(), 3 * 4096);
         inkwell_cuda::event_record(b.done_event, inkwell_cuda::side_stream_raw());
     }
-    stage.table_keepalive.push(table);
     b.layer = il as i32;
     b.batch = batch as i32;
     Some(bi)
@@ -6170,19 +6185,19 @@ impl Runner {
                 if let Some(st) = micro_stage.as_deref_mut() {
                     micro_used = true;
                     let max_tiles = p / 64 + 128;
-                    let mut eo_h = [0i32; 129];
-                    let mut te_h = vec![0i32; max_tiles];
-                    let mut ts_h = vec![0i32; max_tiles];
-                    let mut tc_h = vec![0i32; max_tiles];
-                    let mut tn_h = [0i32; 1];
-                    inkwell_cuda::memcpy_d2h_async(eo_h.as_mut_ptr().cast(), eo.cast_const().cast(), 129 * 4);
-                    inkwell_cuda::memcpy_d2h_async(te_h.as_mut_ptr().cast(), te.cast_const().cast(), max_tiles * 4);
-                    inkwell_cuda::memcpy_d2h_async(ts_h.as_mut_ptr().cast(), ts.cast_const().cast(), max_tiles * 4);
-                    inkwell_cuda::memcpy_d2h_async(tc_h.as_mut_ptr().cast(), tc.cast_const().cast(), max_tiles * 4);
-                    inkwell_cuda::memcpy_d2h_async(tn_h.as_mut_ptr().cast(), tn.cast_const().cast(), 4);
+                    let pool = pf_pinned_pool();
+                    let meta_ptr = pool.meta_pin.host.cast::<i32>();
+                    let eo_p = meta_ptr;
+                    let te_p = meta_ptr.add(129);
+                    let tn_p = meta_ptr.add(129 + max_tiles);
+                    inkwell_cuda::memcpy_d2h_async(eo_p.cast(), eo.cast_const().cast(), 129 * 4);
+                    inkwell_cuda::memcpy_d2h_async(te_p.cast(), te.cast_const().cast(), max_tiles * 4);
+                    inkwell_cuda::memcpy_d2h_async(tn_p.cast(), tn.cast_const().cast(), 4);
                     inkwell_cuda::event_record_current(st.meta_event);
                     inkwell_cuda::event_sync(st.meta_event);
-                    let nt = tn_h[0] as usize;
+                    let eo_h = std::slice::from_raw_parts(eo_p, 129);
+                    let te_h = std::slice::from_raw_parts(te_p, max_tiles);
+                    let nt = (*tn_p) as usize;
                     let nb = 128usize.div_ceil(st.batch_experts);
                     let spec_batches = pf_spec_batches(nb);
                     let mut rows128 = [0i32; 128];
@@ -6229,7 +6244,9 @@ impl Runner {
                         let bi = pf_prepare_micro(self, st, il, batch, Some(&rows128)).expect("micro expert batch stage");
                         let (bdg, bdu, bdd, done, reuse) = {
                             let sl = &st.bufs[bi];
-                            (sl.dg.dev_ptr(), sl.du.dev_ptr(), sl.dd.dev_ptr(), sl.done_event, sl.reuse_event)
+                            let base = sl.dtab.dev_ptr().cast::<u8>();
+                            (base.cast::<std::ffi::c_void>(), base.add(4096).cast::<std::ffi::c_void>(),
+                             base.add(8192).cast::<std::ffi::c_void>(), sl.done_event, sl.reuse_event)
                         };
                         inkwell_cuda::stream_wait_current(done);
                         inkwell_cuda::exl3_moe_grouped_gemm_batch_async(bdg.cast(), bdu.cast(), bdd.cast(),
@@ -6272,7 +6289,7 @@ impl Runner {
     /// final row's unpadded logits. State writes match serial teacher forcing.
     pub fn prefill_chunked(&mut self, ids: &[u32], pos0: i64) -> Vec<f32> {
         self.check_ctx_span(pos0, ids.len() as i64, "prefill");
-        let configured_cmax = std::env::var("INKWELL_PREFILL_CHUNK").ok().and_then(|v| v.parse().ok()).unwrap_or(64).clamp(1, 1024);
+        let configured_cmax = std::env::var("INKWELL_PREFILL_CHUNK").ok().and_then(|v| v.parse().ok()).unwrap_or(512).clamp(1, 1024);
         // Size the arena to the prompt actually being encoded.  Long configured
         // chunks are useful for p512+, but they made a 63-token prompt allocate
         // the same 512-row arena and then evict decode expert caches for no
