@@ -4270,6 +4270,33 @@ __global__ void inkwell_exl3_had_in(const float* __restrict__ x,
 // Member z applies the identical 128-point butterfly to its own x with its
 // own suh into its own xh; only the launch count changes.
 struct HadNArgs { const float* x[8]; const uint16_t* suh[8]; float* xh[8]; int n; int k; };
+// Gated attention-output input Hadamard. The elementwise gate product is
+// rounding-bound before the suh multiply, matching unary_gated_op + had_in.
+__global__ void inkwell_exl3_had_in_gated(const float* __restrict__ a,
+                                          const float* __restrict__ gate,
+                                          const uint16_t* __restrict__ suh,
+                                          float* __restrict__ xh, int k) {
+    extern __shared__ float sm[];
+    const int blk = blockIdx.x;
+    const int t = threadIdx.x;
+    const int base = blk * 128;
+    float v = 0.f;
+    if (base + t < k) {
+        const int i = base + t;
+        const float sig = 1.f / (1.f + expf(-gate[i]));
+        const float xg = __fmul_rn(a[i], sig);
+        v = __fmul_rn(xg, __half2float(__ushort_as_half(suh[i])));
+    }
+    sm[t] = v;
+    __syncthreads();
+    for (int s = 1; s < 128; s <<= 1) {
+        const float u = (t & s) ? sm[t - s] - sm[t] : sm[t] + sm[t + s];
+        __syncthreads();
+        sm[t] = u;
+        __syncthreads();
+    }
+    if (base + t < k) xh[base + t] = sm[t] * 0.08838834764831845f;
+}
 __global__ void inkwell_exl3_had_in_n(const HadNArgs a) {
     extern __shared__ float sm[];
     const int blk = blockIdx.x;
@@ -5315,6 +5342,15 @@ extern "C" void ink_launch_exl3_gemv(const void* trel, const void* suh, const vo
                                      float* scratch, void* stream) {
     inkwell_exl3_had_in<<<(unsigned)(k / 128), 128, 512, (cudaStream_t)stream>>>(
         x, (const uint16_t*)suh, scratch /* xh */, (int)k);
+    exl3_gemv_tail(trel, svh, y, k, n, ka, halfk, scratch, stream);
+}
+
+extern "C" void ink_launch_exl3_gemv_gated(const void* trel, const void* suh, const void* svh,
+                                           const float* a, const float* gate, float* y,
+                                           long long k, long long n, long long ka, long long halfk,
+                                           float* scratch, void* stream) {
+    inkwell_exl3_had_in_gated<<<(unsigned)(k / 128), 128, 512, (cudaStream_t)stream>>>(
+        a, gate, (const uint16_t*)suh, scratch /* xh */, (int)k);
     exl3_gemv_tail(trel, svh, y, k, n, ka, halfk, scratch, stream);
 }
 

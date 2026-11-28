@@ -467,6 +467,29 @@ pub fn exl3_cb_addr() -> usize {
     exl3_cb as usize
 }
 
+/// `ggml_custom_op_t`: EXL3 GEMV fed by `src0 * sigmoid(src1)` without a
+/// materialized gated intermediate.
+///
+/// # Safety
+/// `userdata` = `&Exl3W`; `dst->src[0..2]` are f32 device vectors.
+unsafe extern "C" fn exl3_gated_cb(dst: *mut std::ffi::c_void, _ith: i32, _nth: i32, ud: *mut std::ffi::c_void) {
+    let w = unsafe { &*ud.cast::<Exl3W>() };
+    unsafe { inkwell_cuda::set_stream(inkwell_ggml::cuda_stream()) };
+    let a = unsafe { inkwell_ggml::ink_tensor_data(inkwell_ggml::ink_tensor_src(dst, 0)) } as *const f32;
+    let gate = unsafe { inkwell_ggml::ink_tensor_data(inkwell_ggml::ink_tensor_src(dst, 1)) } as *const f32;
+    let y = unsafe { inkwell_ggml::ink_tensor_data(dst) } as *mut f32;
+    unsafe {
+        inkwell_cuda::exl3_gemv_gated_async(w.trel.dev_ptr(), w.suh.dev_ptr(), w.svh.dev_ptr(),
+            a, gate, y, w.k, w.n, w.ka, w.halfk, w.scratch.dev_ptr().cast());
+    }
+}
+
+/// Callback address for the gated-input EXL3 GEMV custom op.
+#[must_use]
+pub fn exl3_gated_cb_addr() -> usize {
+    exl3_gated_cb as usize
+}
+
 /// 8-token EXL3 weight: shares `Exl3W` device buffers, owns a wider scratch.
 #[derive(Debug)]
 pub struct Exl3Blk {
@@ -3313,10 +3336,24 @@ impl Runner {
         }
         }; // [hd*nh, 1]
 
-        let mut cur = out;
-        cur = t::mul(c, cur, t::sigmoid(c, gate_lin));
         if il == 0 { self.dump("kqv_out-0", out); }
-        let wo_in = self.proj(c, l, "wo", l.wo, cur);
+        let fuse_wo_gate = std::env::var_os("INKWELL_NO_WO_GATE_FUSE").is_none()
+            && l.exl3.contains_key("wo")
+            && unsafe {
+                inkwell_ggml::ink_is_contiguous(out.0) != 0
+                    && inkwell_ggml::ink_is_contiguous(gate_lin.0) != 0
+                    && inkwell_ggml::ink_tensor_ne(out.0, 0) == self.exl3_w[l.exl3["wo"]].k as i64
+            };
+        let wo_in = if fuse_wo_gate {
+            let e = &*self.exl3_w[l.exl3["wo"]];
+            let mut args = [out.0, gate_lin.0];
+            Ptr(unsafe { inkwell_ggml::custom_4d(c.0, F32, [e.n as i64, 1, 1, 1], &mut args,
+                exl3_gated_cb_addr(), (e as *const Exl3W).cast_mut().cast()) })
+        } else {
+            let curg = t::mul(c, out, t::sigmoid(c, gate_lin));
+            self.proj(c, l, "wo", l.wo, curg)
+        };
+        let mut cur;
         if ip % (self.cfg.attn_res_block_size as usize) == 0 {
             cur = self.convolve(wo_in, l.attn_post_conv.expect("postconv"), None, slot, 2 * gqa, stores, std::ptr::null_mut());
             blocks.push(inp_sa);
