@@ -2269,17 +2269,54 @@ extern "C" __global__ void inkwell_moe_weighted_scatter(
         const float* __restrict__ dn, const float* __restrict__ sorted_weight,
         const int* __restrict__ inverse_row, float* __restrict__ out,
         int C, int n) {
+    __shared__ int s_row[8];
+    __shared__ float s_w[8];
     const int tok = blockIdx.y;
+    if (tok >= C) return;
+    if (threadIdx.x < 8) {
+        const int r = inverse_row[tok * 8 + threadIdx.x];
+        s_row[threadIdx.x] = r;
+        s_w[threadIdx.x] = sorted_weight[r];
+    }
+    __syncthreads();
     const int e = blockIdx.x * blockDim.x + threadIdx.x;
-    if (tok >= C || e >= n) return;
+    if (e >= n) return;
     float acc = 0.f;
 #pragma unroll
     for (int j = 0; j < 8; ++j) {
-        const int pair = tok * 8 + j;
-        const int row = inverse_row[pair];
-        acc += sorted_weight[row] * dn[(size_t)row * n + e];
+        acc += s_w[j] * dn[(size_t)s_row[j] * n + e];
     }
     out[(size_t)tok * n + e] = acc;
+}
+
+__global__ void inkwell_moe_weighted_scatter_v4(
+        const float* __restrict__ dn, const float* __restrict__ sorted_weight,
+        const int* __restrict__ inverse_row, float* __restrict__ out,
+        int C, int n) {
+    __shared__ int s_row[8];
+    __shared__ float s_w[8];
+    const int tok = blockIdx.y;
+    if (tok >= C) return;
+    if (threadIdx.x < 8) {
+        const int r = inverse_row[tok * 8 + threadIdx.x];
+        s_row[threadIdx.x] = r;
+        s_w[threadIdx.x] = sorted_weight[r];
+    }
+    __syncthreads();
+    const int n4 = n >> 2;
+    const int e4 = blockIdx.x * blockDim.x + threadIdx.x;
+    if (e4 >= n4) return;
+    float a0 = 0.f, a1 = 0.f, a2 = 0.f, a3 = 0.f;
+#pragma unroll
+    for (int j = 0; j < 8; ++j) {
+        const float w = s_w[j];
+        const float4 v = __ldg((const float4*)(dn + (size_t)s_row[j] * n) + e4);
+        a0 += w * v.x;
+        a1 += w * v.y;
+        a2 += w * v.z;
+        a3 += w * v.w;
+    }
+    ((float4*)(out + (size_t)tok * n))[e4] = make_float4(a0, a1, a2, a3);
 }
 
 extern "C" void ink_launch_exl3_moe_group_sort(const int* ids, const float* weights, int C,
@@ -2421,8 +2458,13 @@ extern "C" void ink_launch_exl3_moe_grouped_gemm_batch(
     }
     }
     if (do_scatter) {
-        dim3 gs((ND + 255) / 256, C);
-        inkwell_moe_weighted_scatter<<<gs, 256, 0, st>>>(dn, sorted_weight, inverse_row, out, C, ND);
+        if ((ND & 3) == 0 && ((((uintptr_t)dn | (uintptr_t)out) & 15) == 0)) {
+            dim3 gs(((ND >> 2) + 255) / 256, C);
+            inkwell_moe_weighted_scatter_v4<<<gs, 256, 0, st>>>(dn, sorted_weight, inverse_row, out, C, ND);
+        } else {
+            dim3 gs((ND + 255) / 256, C);
+            inkwell_moe_weighted_scatter<<<gs, 256, 0, st>>>(dn, sorted_weight, inverse_row, out, C, ND);
+        }
     }
 }
 
@@ -2482,23 +2524,32 @@ extern "C" __global__ void inkwell_conv_prefill(
         const float* __restrict__ x, float* __restrict__ state,
         int region_off, const float* __restrict__ w, const float* __restrict__ dyn,
         int C, int ch, int n_heads, float scale, float* __restrict__ out) {
-    const int t = blockIdx.y;
+    constexpr int BT = 8;
+    const int t0 = blockIdx.y * BT;
     const int c = blockIdx.x * blockDim.x + threadIdx.x;
-    if (t >= C || c >= ch) return;
+    if (t0 >= C || c >= ch) return;
     const float* st = state + 3 * (size_t)region_off;
-    float xs[4];
+    const float4 wv = __ldg((const float4*)w + c);
+    const int h = dyn ? (c / (ch / n_heads)) : 0;
     // x logical rows: oldest three precede the chunk, then x[0..C).
-    for (int r = 0; r < 4; ++r) {
-        const int q = t + r - 3;
-        xs[r] = (q >= 0) ? x[(size_t)q * ch + c] : st[3 * c + q + 3];
+    float x0 = (t0 >= 3) ? __ldg(x + (size_t)(t0 - 3) * ch + c) : st[3 * c + t0];
+    float x1 = (t0 >= 2) ? __ldg(x + (size_t)(t0 - 2) * ch + c) : st[3 * c + t0 + 1];
+    float x2 = (t0 >= 1) ? __ldg(x + (size_t)(t0 - 1) * ch + c) : st[3 * c + t0 + 2];
+#pragma unroll
+    for (int dt = 0; dt < BT; ++dt) {
+        const int t = t0 + dt;
+        if (t >= C) break;
+        const float x3 = __ldg(x + (size_t)t * ch + c);
+        float acc = wv.x * x0 + wv.y * x1 + wv.z * x2 + wv.w * x3;
+        if (dyn) {
+            const float4 dv = __ldg((const float4*)dyn + (size_t)t * n_heads + h);
+            acc += dv.x * x3 + dv.y * x2 + dv.z * x1 + dv.w * x0;
+        }
+        out[(size_t)t * ch + c] = (x3 + acc) * scale;
+        x0 = x1;
+        x1 = x2;
+        x2 = x3;
     }
-    float acc = w[4 * c] * xs[0] + w[4 * c + 1] * xs[1] + w[4 * c + 2] * xs[2] + w[4 * c + 3] * xs[3];
-    if (dyn) {
-        const int h = c / (ch / n_heads);
-        const float* dr = dyn + (size_t)t * 4 * n_heads + 4 * h;
-        acc += dr[0] * xs[3] + dr[1] * xs[2] + dr[2] * xs[1] + dr[3] * xs[0];
-    }
-    out[(size_t)t * ch + c] = (xs[3] + acc) * scale;
 }
 
 // State update is a separate kernel launch: rows 0..2 of the parallel FIR read
@@ -2520,7 +2571,7 @@ extern "C" __global__ void inkwell_conv_prefill_state_update(
 extern "C" void ink_launch_conv_prefill(const float* x, float* state, int region_off,
         const float* w, const float* dyn, int C, int ch, int n_heads, float scale,
         float* out, void* stream) {
-    dim3 g((ch + 255) / 256, C);
+    dim3 g((ch + 255) / 256, (C + 7) / 8);
     inkwell_conv_prefill<<<g, 256, 0, (cudaStream_t)stream>>>(x, state, region_off, w, dyn,
         C, ch, n_heads, scale, out);
     inkwell_conv_prefill_state_update<<<(ch + 255) / 256, 256, 0, (cudaStream_t)stream>>>(
@@ -3466,14 +3517,17 @@ extern "C" void ink_launch_pf_rmsnorm_oob(const float* src, float* dst, const fl
 
 extern "C" __global__ void inkwell_pf_clip_heads(float* __restrict__ x,
         const float* __restrict__ scale, int C, int heads, int d, float thr) {
-    const int row = blockIdx.x; // C*heads rows
-    const int lane = threadIdx.x;
-    float* xr = x + (size_t)row * d;
-    const float* sr = scale ? scale + (size_t)(row % heads) * d : nullptr;
+    const int total = C * heads;
     if (d == 128) {
+        const int wid = threadIdx.x >> 5;
+        const int lane = threadIdx.x & 31;
+        const int row = blockIdx.x * 4 + wid;
+        if (row >= total) return;
+        float* xr = x + (size_t)row * 128;
+        const float* sr = scale ? scale + (size_t)(row % heads) * 128 : nullptr;
         float4 cv = ((const float4*)xr)[lane];
         if (sr) {
-            const float4 sv = ((const float4*)sr)[lane];
+            const float4 sv = __ldg((const float4*)sr + lane);
             cv.x *= sv.x; cv.y *= sv.y; cv.z *= sv.z; cv.w *= sv.w;
         }
         float v = cv.x * cv.x + cv.y * cv.y + cv.z * cv.z + cv.w * cv.w;
@@ -3482,7 +3536,31 @@ extern "C" __global__ void inkwell_pf_clip_heads(float* __restrict__ x,
         const float f = fminf(1.f, thr / (sqrtf(v) + 1e-6f));
         cv.x *= f; cv.y *= f; cv.z *= f; cv.w *= f;
         ((float4*)xr)[lane] = cv;
-    } else if (lane == 0) {
+    } else if (d == 16) {
+        const int sub = threadIdx.x >> 2;
+        const int l4 = threadIdx.x & 3;
+        const int row = blockIdx.x * 32 + sub;
+        if (row >= total) return;
+        float* xr = x + (size_t)row * 16;
+        const float* sr = scale ? scale + (size_t)(row % heads) * 16 : nullptr;
+        float4 cv = ((const float4*)xr)[l4];
+        if (sr) {
+            const float4 sv = __ldg((const float4*)sr + l4);
+            cv.x *= sv.x; cv.y *= sv.y; cv.z *= sv.z; cv.w *= sv.w;
+        }
+        float v = cv.x * cv.x + cv.y * cv.y + cv.z * cv.z + cv.w * cv.w;
+        v += __shfl_xor_sync(0xffffffffu, v, 2);
+        v += __shfl_xor_sync(0xffffffffu, v, 1);
+        const float f = fminf(1.f, thr / (sqrtf(v) + 1e-6f));
+        cv.x *= f; cv.y *= f; cv.z *= f; cv.w *= f;
+        ((float4*)xr)[l4] = cv;
+    } else {
+        const int wid = threadIdx.x >> 5;
+        const int lane = threadIdx.x & 31;
+        const int row = blockIdx.x * 4 + wid;
+        if (row >= total || lane != 0) return;
+        float* xr = x + (size_t)row * d;
+        const float* sr = scale ? scale + (size_t)(row % heads) * d : nullptr;
         float v = 0.f;
         for (int i = 0; i < d; ++i) {
             const float cv = xr[i] * (sr ? sr[i] : 1.f);
@@ -3491,12 +3569,17 @@ extern "C" __global__ void inkwell_pf_clip_heads(float* __restrict__ x,
         const float f = fminf(1.f, thr / (sqrtf(v) + 1e-6f));
         for (int i = 0; i < d; ++i) xr[i] = xr[i] * (sr ? sr[i] : 1.f) * f;
     }
-    (void)C;
 }
 
 extern "C" void ink_launch_pf_clip_heads(float* x, const float* scale, int C, int heads,
         int d, float thr, void* stream) {
-    inkwell_pf_clip_heads<<<C * heads, 32, 0, (cudaStream_t)stream>>>(x, scale, C, heads, d, thr);
+    const int total = C * heads;
+    if (total <= 0) return;
+    if (d == 16) {
+        inkwell_pf_clip_heads<<<(unsigned)((total + 31) / 32), 128, 0, (cudaStream_t)stream>>>(x, scale, C, heads, d, thr);
+    } else {
+        inkwell_pf_clip_heads<<<(unsigned)((total + 3) / 4), 128, 0, (cudaStream_t)stream>>>(x, scale, C, heads, d, thr);
+    }
 }
 
 extern "C" __global__ void inkwell_pf_add(float* __restrict__ x, const float* __restrict__ y, long long n) {
@@ -3504,8 +3587,23 @@ extern "C" __global__ void inkwell_pf_add(float* __restrict__ x, const float* __
     if (i < n) x[i] += y[i];
 }
 
+__global__ void inkwell_pf_add_v4(float* __restrict__ x, const float* __restrict__ y, long long n4) {
+    const long long i = (long long)blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n4) {
+        float4 a = ((const float4*)x)[i];
+        const float4 b = __ldg((const float4*)y + i);
+        a.x += b.x; a.y += b.y; a.z += b.z; a.w += b.w;
+        ((float4*)x)[i] = a;
+    }
+}
+
 extern "C" void ink_launch_pf_add(float* x, const float* y, long long n, void* stream) {
-    inkwell_pf_add<<<(unsigned)((n + 255) / 256), 256, 0, (cudaStream_t)stream>>>(x, y, n);
+    if ((n & 3) == 0 && ((((uintptr_t)x | (uintptr_t)y) & 15) == 0)) {
+        const long long n4 = n >> 2;
+        inkwell_pf_add_v4<<<(unsigned)((n4 + 255) / 256), 256, 0, (cudaStream_t)stream>>>(x, y, n4);
+    } else {
+        inkwell_pf_add<<<(unsigned)((n + 255) / 256), 256, 0, (cudaStream_t)stream>>>(x, y, n);
+    }
 }
 
 extern "C" __global__ void inkwell_pf_mul_sigmoid(float* __restrict__ x, const float* __restrict__ gate, long long n) {
@@ -3513,8 +3611,26 @@ extern "C" __global__ void inkwell_pf_mul_sigmoid(float* __restrict__ x, const f
     if (i < n) x[i] *= 1.f / (1.f + expf(-gate[i]));
 }
 
+__global__ void inkwell_pf_mul_sigmoid_v4(float* __restrict__ x, const float* __restrict__ gate, long long n4) {
+    const long long i = (long long)blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n4) {
+        float4 a = ((const float4*)x)[i];
+        const float4 g = __ldg((const float4*)gate + i);
+        a.x *= 1.f / (1.f + expf(-g.x));
+        a.y *= 1.f / (1.f + expf(-g.y));
+        a.z *= 1.f / (1.f + expf(-g.z));
+        a.w *= 1.f / (1.f + expf(-g.w));
+        ((float4*)x)[i] = a;
+    }
+}
+
 extern "C" void ink_launch_pf_mul_sigmoid(float* x, const float* gate, long long n, void* stream) {
-    inkwell_pf_mul_sigmoid<<<(unsigned)((n + 255) / 256), 256, 0, (cudaStream_t)stream>>>(x, gate, n);
+    if ((n & 3) == 0 && ((((uintptr_t)x | (uintptr_t)gate) & 15) == 0)) {
+        const long long n4 = n >> 2;
+        inkwell_pf_mul_sigmoid_v4<<<(unsigned)((n4 + 255) / 256), 256, 0, (cudaStream_t)stream>>>(x, gate, n4);
+    } else {
+        inkwell_pf_mul_sigmoid<<<(unsigned)((n + 255) / 256), 256, 0, (cudaStream_t)stream>>>(x, gate, n);
+    }
 }
 
 extern "C" __global__ void inkwell_pf_softcap(float* __restrict__ x, int n, float cap) {
@@ -3764,15 +3880,15 @@ __global__ void inkwell_pf_ctrl_scales(const float* __restrict__ cur,
 
 // Batched loop-controller chain in the reduction order of the serial fused
 // rms2down + gf_apply kernels, tiled over tokens to amortize BF16 weight loads.
-__global__ void inkwell_pf_ctrl_rms2down(const float* __restrict__ cur,
+__global__ void __launch_bounds__(128) inkwell_pf_ctrl_rms2down(const float* __restrict__ cur,
         const float* __restrict__ msg, const float* __restrict__ scalesg,
         const __nv_bfloat16* __restrict__ w,
         float* __restrict__ gate, int C, int n, int rows, float eps) {
-    constexpr int TK = 64;
+    constexpr int TK = 32;
     constexpr int TOKENS = 16;
-    constexpr int TPC = 2;  // tokens per warp; each lane covers two output rows
-    __shared__ float xs[TOKENS][TK + 1];
-    __shared__ float ws[64][TK + 1];
+    constexpr int TPC = 4;  // tokens per warp (4 warps = 128 threads); each lane covers two output rows
+    __shared__ float xs[TK][TOKENS + 4];
+    __shared__ float ws[TK][68];
     __shared__ float sc[TOKENS][2];
     const int tid = threadIdx.x;
     const int lane = tid & 31;
@@ -3788,8 +3904,7 @@ __global__ void inkwell_pf_ctrl_rms2down(const float* __restrict__ cur,
     }
     __syncthreads();
 
-    const int out0 = lane;
-    const int out1 = lane + 32;
+    const int out0 = lane * 2;
     const int t0 = wid * TPC;
     float acc[TPC][2];
 #pragma unroll
@@ -3799,46 +3914,75 @@ __global__ void inkwell_pf_ctrl_rms2down(const float* __restrict__ cur,
     }
 
     const int ktot = 2 * n;
+    const bool vec_ok = ((n & 3) == 0);
     for (int k0 = 0; k0 < ktot; k0 += TK) {
-        for (int idx = tid; idx < 32 * TK; idx += 256) {
-            const int r = idx >> 5;
-            const int kk = (idx & 31) * 2;
+        // 64 rows x 32 cols = 512 uint2 (4 BF16 each) -> 4 loads/thread across 128 threads.
+#pragma unroll
+        for (int iter = 0; iter < 4; ++iter) {
+            const int idx = tid + iter * 128;
+            const int r = idx >> 3;
+            const int kk = (idx & 7) << 2;
             const int k = k0 + kk;
-            if (r < rows && k + 1 < ktot) {
-                const float2 wv = pf_dense_wload2(w, ((size_t)r * ktot + k) / 2);
-                ws[r][kk] = wv.x;
-                ws[r][kk + 1] = wv.y;
+            if (vec_ok && r < rows && k + 3 < ktot) {
+                const uint2 raw = __ldg((const uint2*)(w + (size_t)r * ktot + k));
+                ws[kk + 0][r] = __uint_as_float((raw.x & 0xffffu) << 16);
+                ws[kk + 1][r] = __uint_as_float(raw.x & 0xffff0000u);
+                ws[kk + 2][r] = __uint_as_float((raw.y & 0xffffu) << 16);
+                ws[kk + 3][r] = __uint_as_float(raw.y & 0xffff0000u);
             } else {
-                ws[r][kk] = 0.0f;
-                ws[r][kk + 1] = 0.0f;
-            }
-        }
-        for (int idx = tid; idx < TOKENS * TK; idx += 256) {
-            const int dt = idx >> 6;
-            const int kk = idx & 63;
-            const int k = k0 + kk;
-            const int tok = tok0 + dt;
-            float v = 0.0f;
-            if (tok < C && k < ktot) {
-                if (k < n) {
-                    v = __fmul_rn(sc[dt][0], __ldg(cur + (size_t)tok * n + k));
-                } else {
-                    v = __fmul_rn(sc[dt][1], __ldg(msg + (size_t)tok * n + (k - n)));
+#pragma unroll
+                for (int u = 0; u < 4; ++u) {
+                    ws[kk + u][r] = (r < rows && k + u < ktot)
+                        ? __bfloat162float(w[(size_t)r * ktot + k + u]) : 0.0f;
                 }
             }
-            xs[dt][kk] = v;
+        }
+        // 16 tokens x 32 cols = 128 float4 -> 1 load/thread across 128 threads.
+        {
+            const int dt = tid >> 3;
+            const int kk = (tid & 7) << 2;
+            const int k = k0 + kk;
+            const int tok = tok0 + dt;
+            if (vec_ok && tok < C && k + 3 < n) {
+                const float s = sc[dt][0];
+                const float4 xv = __ldg((const float4*)(cur + (size_t)tok * n + k));
+                xs[kk + 0][dt] = __fmul_rn(s, xv.x);
+                xs[kk + 1][dt] = __fmul_rn(s, xv.y);
+                xs[kk + 2][dt] = __fmul_rn(s, xv.z);
+                xs[kk + 3][dt] = __fmul_rn(s, xv.w);
+            } else if (vec_ok && tok < C && k >= n && k + 3 < ktot) {
+                const float s = sc[dt][1];
+                const float4 xv = __ldg((const float4*)(msg + (size_t)tok * n + (k - n)));
+                xs[kk + 0][dt] = __fmul_rn(s, xv.x);
+                xs[kk + 1][dt] = __fmul_rn(s, xv.y);
+                xs[kk + 2][dt] = __fmul_rn(s, xv.z);
+                xs[kk + 3][dt] = __fmul_rn(s, xv.w);
+            } else {
+#pragma unroll
+                for (int u = 0; u < 4; ++u) {
+                    const int ku = k + u;
+                    float v = 0.0f;
+                    if (tok < C && ku < ktot) {
+                        if (ku < n) v = __fmul_rn(sc[dt][0], __ldg(cur + (size_t)tok * n + ku));
+                        else v = __fmul_rn(sc[dt][1], __ldg(msg + (size_t)tok * n + (ku - n)));
+                    }
+                    xs[kk + u][dt] = v;
+                }
+            }
         }
         __syncthreads();
 #pragma unroll 8
         for (int kk = 0; kk < TK; ++kk) {
-            const float w0 = ws[out0][kk];
-            const float w1 = ws[out1][kk];
-#pragma unroll
-            for (int z = 0; z < TPC; ++z) {
-                const float xv = xs[t0 + z][kk];
-                acc[z][0] = fmaf(xv, w0, acc[z][0]);
-                acc[z][1] = fmaf(xv, w1, acc[z][1]);
-            }
+            const float2 wv = *(const float2*)&ws[kk][out0];
+            const float4 xv = *(const float4*)&xs[kk][t0];
+            acc[0][0] = fmaf(xv.x, wv.x, acc[0][0]);
+            acc[0][1] = fmaf(xv.x, wv.y, acc[0][1]);
+            acc[1][0] = fmaf(xv.y, wv.x, acc[1][0]);
+            acc[1][1] = fmaf(xv.y, wv.y, acc[1][1]);
+            acc[2][0] = fmaf(xv.z, wv.x, acc[2][0]);
+            acc[2][1] = fmaf(xv.z, wv.y, acc[2][1]);
+            acc[3][0] = fmaf(xv.w, wv.x, acc[3][0]);
+            acc[3][1] = fmaf(xv.w, wv.y, acc[3][1]);
         }
         __syncthreads();
     }
@@ -3848,7 +3992,7 @@ __global__ void inkwell_pf_ctrl_rms2down(const float* __restrict__ cur,
         const int tok = tok0 + t0 + z;
         if (tok < C) {
             if (out0 < rows) gate[(size_t)tok * rows + out0] = acc[z][0];
-            if (out1 < rows) gate[(size_t)tok * rows + out1] = acc[z][1];
+            if (out0 + 1 < rows) gate[(size_t)tok * rows + out0 + 1] = acc[z][1];
         }
     }
 }
@@ -3880,20 +4024,45 @@ __global__ void inkwell_pf_ctrl_gf_apply(const __nv_bfloat16* __restrict__ w,
     }
 
     for (int k0 = 0; k0 < K; k0 += BK) {
-        for (int idx = tid; idx < OUTPUTS * BK; idx += 256) {
-            const int r = idx / BK;
-            const int kk = idx % BK;
+        // 64 outputs x 32 cols = 512 uint2 (4 BF16 each) -> 2 loads/thread across 256 threads.
+#pragma unroll
+        for (int iter = 0; iter < 2; ++iter) {
+            const int idx = tid + iter * 256;
+            const int r = idx >> 3;
+            const int kk = (idx & 7) << 2;
             const int k = k0 + kk;
             const int go = out0blk + r;
-            wg[kk * WS + r] = (go < n) ? __bfloat162float(w[(size_t)go * K + k]) : 0.0f;
-            wf[kk * WS + r] = (go < n) ? __bfloat162float(w[(size_t)(fo + go) * K + k]) : 0.0f;
+            if (go < n) {
+                const uint2 rg = __ldg((const uint2*)(w + (size_t)go * K + k));
+                const uint2 rf = __ldg((const uint2*)(w + (size_t)(fo + go) * K + k));
+                wg[(kk + 0) * WS + r] = __uint_as_float((rg.x & 0xffffu) << 16);
+                wg[(kk + 1) * WS + r] = __uint_as_float(rg.x & 0xffff0000u);
+                wg[(kk + 2) * WS + r] = __uint_as_float((rg.y & 0xffffu) << 16);
+                wg[(kk + 3) * WS + r] = __uint_as_float(rg.y & 0xffff0000u);
+                wf[(kk + 0) * WS + r] = __uint_as_float((rf.x & 0xffffu) << 16);
+                wf[(kk + 1) * WS + r] = __uint_as_float(rf.x & 0xffff0000u);
+                wf[(kk + 2) * WS + r] = __uint_as_float((rf.y & 0xffffu) << 16);
+                wf[(kk + 3) * WS + r] = __uint_as_float(rf.y & 0xffff0000u);
+            } else {
+#pragma unroll
+                for (int u = 0; u < 4; ++u) {
+                    wg[(kk + u) * WS + r] = 0.0f;
+                    wf[(kk + u) * WS + r] = 0.0f;
+                }
+            }
         }
-        for (int idx = tid; idx < TOKENS * BK; idx += 256) {
-            const int dt = idx / BK;
-            const int kk = idx % BK;
+        // 32 tokens x 32 cols = 256 float4 -> 1 load/thread across 256 threads.
+        {
+            const int dt = tid >> 3;
+            const int kk = (tid & 7) << 2;
             const int k = k0 + kk;
             const int tok = tok0 + dt;
-            gt[kk * GS + dt] = (tok < C) ? __ldg(gate + (size_t)tok * K + k) : 0.0f;
+            const float4 gv = (tok < C) ? __ldg((const float4*)(gate + (size_t)tok * K + k))
+                                        : make_float4(0.f, 0.f, 0.f, 0.f);
+            gt[(kk + 0) * GS + dt] = gv.x;
+            gt[(kk + 1) * GS + dt] = gv.y;
+            gt[(kk + 2) * GS + dt] = gv.z;
+            gt[(kk + 3) * GS + dt] = gv.w;
         }
         __syncthreads();
 #pragma unroll 8
@@ -3913,19 +4082,33 @@ __global__ void inkwell_pf_ctrl_gf_apply(const __nv_bfloat16* __restrict__ w,
         __syncthreads();
     }
 
+    const int out = out0blk + out0;
+    const bool vec2 = ((n & 1) == 0) && (out + 1 < n);
 #pragma unroll
     for (int z = 0; z < 4; ++z) {
         const int tok = tok0 + t0 + z;
         if (tok < C) {
+            if (vec2) {
+                const float2 cv = __ldg((const float2*)(cur + (size_t)tok * n + out));
+                const float2 mv = __ldg((const float2*)(msg + (size_t)tok * n + out));
+                const float gn0 = tanhf(accg[z][0]), fg0 = tanhf(accf[z][0]);
+                const float gn1 = tanhf(accg[z][1]), fg1 = tanhf(accf[z][1]);
+                const float r0 = __fsub_rn(cv.x, __fmul_rn(fg0, cv.x));
+                const float r1 = __fsub_rn(cv.y, __fmul_rn(fg1, cv.y));
+                *(float2*)(dst + (size_t)tok * n + out) = make_float2(
+                    __fadd_rn(r0, __fmul_rn(gn0, mv.x)),
+                    __fadd_rn(r1, __fmul_rn(gn1, mv.y)));
+            } else {
 #pragma unroll
-            for (int b = 0; b < 2; ++b) {
-                const int out = out0blk + out0 + b;
-                if (out < n) {
-                    const float gn = tanhf(accg[z][b]), fg = tanhf(accf[z][b]);
-                    const float cv = cur[(size_t)tok * n + out];
-                    const float mv = msg[(size_t)tok * n + out];
-                    const float r = __fsub_rn(cv, __fmul_rn(fg, cv));
-                    dst[(size_t)tok * n + out] = __fadd_rn(r, __fmul_rn(gn, mv));
+                for (int b = 0; b < 2; ++b) {
+                    const int ob = out + b;
+                    if (ob < n) {
+                        const float gn = tanhf(accg[z][b]), fg = tanhf(accf[z][b]);
+                        const float cv = cur[(size_t)tok * n + ob];
+                        const float mv = msg[(size_t)tok * n + ob];
+                        const float r = __fsub_rn(cv, __fmul_rn(fg, cv));
+                        dst[(size_t)tok * n + ob] = __fadd_rn(r, __fmul_rn(gn, mv));
+                    }
                 }
             }
         }
@@ -3939,7 +4122,7 @@ extern "C" void ink_launch_pf_ctrl_exact(const float* cur, const float* msg,
     float* scalesg = gate + (size_t)rows * C;
     inkwell_pf_ctrl_scales<<<dim3((unsigned)((C + 3) / 4)), 256, 0, st>>>(
         cur, msg, scalesg, C, n, eps);
-    inkwell_pf_ctrl_rms2down<<<dim3(1, (unsigned)((C + 15) / 16)), 256, 0, st>>>(
+    inkwell_pf_ctrl_rms2down<<<dim3(1, (unsigned)((C + 15) / 16)), 128, 0, st>>>(
         cur, msg, scalesg, (const __nv_bfloat16*)down, gate, C, n, rows, eps);
     inkwell_pf_ctrl_gf_apply<<<dim3((unsigned)((n + 63) / 64), (unsigned)((C + 31) / 32)), 256, 0, st>>>(
         (const __nv_bfloat16*)gf, gate, cur, msg, dst, C, n, fo);
