@@ -2858,8 +2858,11 @@ __global__ void inkwell_kvq_append(const float* __restrict__ kcur, const float* 
     if (hk == 0 && d == 0) dep[0] = 1.f;
 }
 
-// Batched prefill writer.  Input rows are [token][head*128+d]; one 128-thread
-// block per (head,token), reproducing the decode ring/eviction ordering exactly.
+// Batched prefill writer.  Input rows are [token][head*128+d].  When the
+// high-precision ring is active, one block per head walks tokens sequentially
+// to preserve eviction order; when hp_cap == 0 (the K8V4 default), every token
+// writes to a disjoint row (provided C <= cap for SWA), so blocks parallelize
+// across both heads and tokens.
 __global__ void inkwell_kvq_write_batch(const float* __restrict__ k, const float* __restrict__ v,
                                         InkKvQSlot slot, int C, int pos0) {
     __shared__ float ek[128], ev[128], mn[128], mx[128];
@@ -2867,10 +2870,9 @@ __global__ void inkwell_kvq_write_batch(const float* __restrict__ k, const float
     __shared__ float ksc_s[2], vsc_s[4], vmn_s[4];
     const int hk = blockIdx.x;
     const int d = threadIdx.x;
-    // Each head walks positions in order.  This preserves the dependencies of
-    // the high-precision ring: a token can evict the row that previously held
-    // the same ring slot.  There is no cross-head dependency, so heads remain parallel.
-    for (int t = 0; t < C; ++t) {
+    const int t0 = blockIdx.y;
+    const int tstep = gridDim.y;
+    for (int t = t0; t < C; t += tstep) {
         const int pos = pos0 + t;
         const size_t src = (size_t)t * 1024 + hk * 128 + d;
         const float kk = k[src], vv = v[src];
@@ -3831,7 +3833,11 @@ extern "C" void ink_launch_kvq_append(const float* kcur, const float* vcur, cons
 
 extern "C" void ink_launch_kvq_write_batch(const float* k, const float* v, const InkKvQSlot* slot,
                                            int C, int pos0, void* stream) {
-    inkwell_kvq_write_batch<<<dim3(8), dim3(128), 0, (cudaStream_t)stream>>>(k, v, *slot, C, pos0);
+    int gy = 1;
+    if (slot->hp_cap == 0 && (!slot->is_swa || C <= slot->cap)) {
+        gy = C < 128 ? (C > 0 ? C : 1) : 128;
+    }
+    inkwell_kvq_write_batch<<<dim3(8, gy), dim3(128), 0, (cudaStream_t)stream>>>(k, v, *slot, C, pos0);
 }
 
 #include "attn_kvq_gqa3.cuh"

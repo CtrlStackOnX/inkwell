@@ -2683,10 +2683,22 @@ __device__ __forceinline__ int pf_k8v4_units_before(int rem, int s) {
 __device__ __forceinline__ int pf_k8v4_dim_unit(int cap, int qrow, int sl) {
     const int tile = qrow >> 4;
     const int t = qrow & 15;
+    if (((tile + 1) << 4) <= cap) {
+        return ((t & 7) << 5) + (sl << 1) + (t >> 3);
+    }
     const int rem = pf_k8v4_tile_rem(cap, tile);
     const int s = t & 7;
     const int cnt = pf_k8v4_row_units(rem, s);
     return pf_k8v4_units_before(rem, s) * 16 + sl * cnt + (t >> 3);
+}
+__device__ __forceinline__ int pf_k8v4_row_unit(int cap, int qrow) {
+    const int tile = qrow >> 4;
+    const int t = qrow & 15;
+    if (((tile + 1) << 4) <= cap) {
+        return ((t & 7) << 1) + (t >> 3);
+    }
+    const int rem = pf_k8v4_tile_rem(cap, tile);
+    return pf_k8v4_units_before(rem, t & 7) + (t >> 3);
 }
 __device__ __forceinline__ size_t pf_k8v4_koff(const PfKvQSlot& q, int qrow, int hk, int d) {
     const int tile = qrow >> 4;
@@ -2698,10 +2710,7 @@ __device__ __forceinline__ size_t pf_k8v4_voff(const PfKvQSlot& q, int qrow, int
 }
 __device__ __forceinline__ size_t pf_k8v4_moff(const PfKvQSlot& q, int qrow, int hk) {
     const int tile = qrow >> 4;
-    const int t = qrow & 15;
-    const int rem = pf_k8v4_tile_rem(q.cap, tile);
-    const int ru = pf_k8v4_units_before(rem, t & 7) + (t >> 3);
-    return (size_t)hk * q.cap * 12 + (size_t)tile * 192 + ru * 12;
+    return (size_t)hk * q.cap * 12 + (size_t)tile * 192 + pf_k8v4_row_unit(q.cap, qrow) * 12;
 }
 __device__ __forceinline__ bool pf_kvq_is_hp(const PfKvQSlot& q, int logical, int posref) {
     return q.hp_cap > 0 && (logical < q.sinks || logical >= posref - q.local + 1);
@@ -2823,10 +2832,14 @@ __global__ void __launch_bounds__(128) inkwell_flash_prefill_gqa3(
     __shared__ float Qs[128][36];   // transposed: [dim][query], vector aligned
     __shared__ __half KVh[128][36];  // transposed: [dim][key], vector aligned
     __shared__ float S[BQ][BK + 1];
-    __shared__ float Mstate[BQ], Lstate[BQ], Alpha[BQ];
+    __shared__ float Mstate[BQ], Lstate[BQ], Alpha[BQ], Sinks[BQ];
 
     const __half* Kh = K + (size_t)hk * kv_cap * 128;
     const __half* Vh = V + (size_t)hk * kv_cap * 128;
+    const bool fast_k8v4 = (USE_Q != 0) && (qslot.fmt == INK_KVQ_K8V4) && (qslot.hp_cap == 0);
+    const size_t k8_kbase = fast_k8v4 ? (size_t)hk * qslot.cap * 128 : 0;
+    const size_t k8_vbase = fast_k8v4 ? (size_t)hk * qslot.cap * 64 : 0;
+    const size_t k8_mbase = fast_k8v4 ? (size_t)hk * qslot.cap * 12 : 0;
     const int tx = tid & 15;          // PV: 16 strided column groups
     const int ty = tid >> 4;          // PV: 8 groups of 4 query rows
 
@@ -2845,6 +2858,8 @@ __global__ void __launch_bounds__(128) inkwell_flash_prefill_gqa3(
         if (tid < BQ) {
             Mstate[tid] = 0.f;           // sink column: fixed zero reference, weight one
             Lstate[tid] = 1.f;
+            const int gq = q0 + tid;
+            Sinks[tid] = (gq < C) ? sinks[(size_t)gq * 24 + h] : 0.f;
         }
         __syncthreads();
 
@@ -2856,24 +2871,49 @@ __global__ void __launch_bounds__(128) inkwell_flash_prefill_gqa3(
 
         for (int k0 = k_start; k0 < k_end; k0 += BK) {
             const int kcnt = min(BK, k_end - k0);
-            for (int idx = tid; idx < kcnt * 32; idx += 128) {
-                const int kr = idx >> 5, d = (idx & 31) * 4;
-                const int logical = k0 + kr;
-                const int slot = (swa_win > 0) ? (logical % swa_win) : logical;
-                const bool osnap = KS && logical >= snap_start && logical < snap_start + snap_len;
-                if (USE_Q && !osnap) {
-                    KVh[d][kr] = __float2half_rn(pf_kvq_read_k(qslot, logical, slot, hk, d, posref));
-                    KVh[d + 1][kr] = __float2half_rn(pf_kvq_read_k(qslot, logical, slot, hk, d + 1, posref));
-                    KVh[d + 2][kr] = __float2half_rn(pf_kvq_read_k(qslot, logical, slot, hk, d + 2, posref));
-                    KVh[d + 3][kr] = __float2half_rn(pf_kvq_read_k(qslot, logical, slot, hk, d + 3, posref));
-                } else {
-                    const __half* kbase = osnap ? KS + (size_t)hk * snap_len * 128 : Kh;
-                    const size_t krow = osnap ? (size_t)(logical - snap_start) : (size_t)slot;
-                    const uint2 packed = *(const uint2*)(kbase + krow * 128 + d);
-                    KVh[d][kr] = __ushort_as_half((unsigned short)(packed.x & 0xffffu));
-                    KVh[d + 1][kr] = __ushort_as_half((unsigned short)(packed.x >> 16));
-                    KVh[d + 2][kr] = __ushort_as_half((unsigned short)(packed.y & 0xffffu));
-                    KVh[d + 3][kr] = __ushort_as_half((unsigned short)(packed.y >> 16));
+            const bool tile_has_snap = (KS != nullptr) && (k0 + kcnt > snap_start) && (k0 < snap_start + snap_len);
+            if (fast_k8v4 && !tile_has_snap) {
+                for (int idx = tid; idx < kcnt * 16; idx += 128) {
+                    const int kr = idx >> 4;
+                    const int sl = idx & 15;
+                    const int d = sl * 8;
+                    const int logical = k0 + kr;
+                    const int slot = (swa_win > 0) ? (logical % swa_win) : logical;
+                    const int tile = slot >> 4;
+                    const int unit = pf_k8v4_dim_unit(qslot.cap, slot, sl);
+                    const uint2 kb = __ldg((const uint2*)(qslot.kq + k8_kbase + (size_t)tile * 2048 + unit * 8));
+                    const unsigned char* mp = qslot.meta + k8_mbase + (size_t)tile * 192 + pf_k8v4_row_unit(qslot.cap, slot) * 12;
+                    const float ksc = __half2float(__ldg((const __half*)mp + (sl >> 3)));
+                    const unsigned int w0 = kb.x, w1 = kb.y;
+                    KVh[d + 0][kr] = __float2half_rn((float)((int)(w0 << 24) >> 24) * ksc);
+                    KVh[d + 1][kr] = __float2half_rn((float)((int)(w0 << 16) >> 24) * ksc);
+                    KVh[d + 2][kr] = __float2half_rn((float)((int)(w0 << 8) >> 24) * ksc);
+                    KVh[d + 3][kr] = __float2half_rn((float)((int)w0 >> 24) * ksc);
+                    KVh[d + 4][kr] = __float2half_rn((float)((int)(w1 << 24) >> 24) * ksc);
+                    KVh[d + 5][kr] = __float2half_rn((float)((int)(w1 << 16) >> 24) * ksc);
+                    KVh[d + 6][kr] = __float2half_rn((float)((int)(w1 << 8) >> 24) * ksc);
+                    KVh[d + 7][kr] = __float2half_rn((float)((int)w1 >> 24) * ksc);
+                }
+            } else {
+                for (int idx = tid; idx < kcnt * 32; idx += 128) {
+                    const int kr = idx >> 5, d = (idx & 31) * 4;
+                    const int logical = k0 + kr;
+                    const int slot = (swa_win > 0) ? (logical % swa_win) : logical;
+                    const bool osnap = KS && logical >= snap_start && logical < snap_start + snap_len;
+                    if (USE_Q && !osnap) {
+                        KVh[d][kr] = __float2half_rn(pf_kvq_read_k(qslot, logical, slot, hk, d, posref));
+                        KVh[d + 1][kr] = __float2half_rn(pf_kvq_read_k(qslot, logical, slot, hk, d + 1, posref));
+                        KVh[d + 2][kr] = __float2half_rn(pf_kvq_read_k(qslot, logical, slot, hk, d + 2, posref));
+                        KVh[d + 3][kr] = __float2half_rn(pf_kvq_read_k(qslot, logical, slot, hk, d + 3, posref));
+                    } else {
+                        const __half* kbase = osnap ? KS + (size_t)hk * snap_len * 128 : Kh;
+                        const size_t krow = osnap ? (size_t)(logical - snap_start) : (size_t)slot;
+                        const uint2 packed = *(const uint2*)(kbase + krow * 128 + d);
+                        KVh[d][kr] = __ushort_as_half((unsigned short)(packed.x & 0xffffu));
+                        KVh[d + 1][kr] = __ushort_as_half((unsigned short)(packed.x >> 16));
+                        KVh[d + 2][kr] = __ushort_as_half((unsigned short)(packed.y & 0xffffu));
+                        KVh[d + 3][kr] = __ushort_as_half((unsigned short)(packed.y >> 16));
+                    }
                 }
             }
             __syncthreads();
@@ -2905,49 +2945,59 @@ __global__ void __launch_bounds__(128) inkwell_flash_prefill_gqa3(
                 }
 
                 // Bias tile: four threads per query row, each covering eight
-                // contiguous keys.  r[16] and the sink are hoisted out of the
-                // key loop; r/rel_w rows are aligned float4 vectors.
+                // contiguous keys.  When every (q, k) in the tile has distance
+                // >= 1024, rel_w clamps to the zero pad row so rd == 0.
                 const int qr = tid >> 2;
                 const int kb = (tid & 3) * 8;
                 const int gq = q0 + qr;
                 const int qp = pos0 + gq;
-                float rv[16];
-                float snk = 0.f;
-                if (gq < C) {
-                    const float* rp = r + ((size_t)gq * 24 + h) * 16;
+                const float snk = Sinks[qr];
+                if ((pos0 + q0) - (k0 + kcnt - 1) >= 1024) {
 #pragma unroll
-                    for (int z4 = 0; z4 < 4; ++z4) {
-                        const float4 v = *(const float4*)(rp + z4 * 4);
-                        rv[z4 * 4] = v.x; rv[z4 * 4 + 1] = v.y;
-                        rv[z4 * 4 + 2] = v.z; rv[z4 * 4 + 3] = v.w;
+                    for (int jj = 0; jj < 8; ++jj) {
+                        const int kc = kb + jj;
+                        const int gk = k0 + kc;
+                        const bool live = gq < C && kc < kcnt && gk <= qp &&
+                            (swa_win <= 0 || qp - gk < swa_win);
+                        S[qr][kc] = live ? -snk : -1e30f;
                     }
-                    snk = sinks[(size_t)gq * 24 + h];
                 } else {
+                    float rv[16];
+                    if (gq < C) {
+                        const float* rp = r + ((size_t)gq * 24 + h) * 16;
 #pragma unroll
-                    for (int z = 0; z < 16; ++z) rv[z] = 0.f;
-                }
+                        for (int z4 = 0; z4 < 4; ++z4) {
+                            const float4 v = *(const float4*)(rp + z4 * 4);
+                            rv[z4 * 4] = v.x; rv[z4 * 4 + 1] = v.y;
+                            rv[z4 * 4 + 2] = v.z; rv[z4 * 4 + 3] = v.w;
+                        }
+                    } else {
 #pragma unroll
-                for (int jj = 0; jj < 8; ++jj) {
-                    const int kc = kb + jj;
-                    const int gk = k0 + kc;
-                    float b = -1e30f;
-                    // Row 1024 is the zero pad, so the dot can be unconditional:
-                    // out-of-range distances clamp to it and contribute zero.
-                    const bool live = gq < C && kc < kcnt && gk <= qp &&
-                        (swa_win <= 0 || qp - gk < swa_win);
-                    const int dist = min(max(qp - gk, 0), 1024);
-                    const float* rw = rel_w + ((size_t)h * 1025 + dist) * 16;
-                    float rd = 0.f;
-#pragma unroll
-                    for (int z4 = 0; z4 < 4; ++z4) {
-                        const float4 v = *(const float4*)(rw + z4 * 4);
-                        rd = fmaf(rv[z4 * 4], v.x, rd);
-                        rd = fmaf(rv[z4 * 4 + 1], v.y, rd);
-                        rd = fmaf(rv[z4 * 4 + 2], v.z, rd);
-                        rd = fmaf(rv[z4 * 4 + 3], v.w, rd);
+                        for (int z = 0; z < 16; ++z) rv[z] = 0.f;
                     }
-                    if (live) b = rd - snk;
-                    S[qr][kc] = b;
+#pragma unroll
+                    for (int jj = 0; jj < 8; ++jj) {
+                        const int kc = kb + jj;
+                        const int gk = k0 + kc;
+                        float b = -1e30f;
+                        // Row 1024 is the zero pad, so the dot can be unconditional:
+                        // out-of-range distances clamp to it and contribute zero.
+                        const bool live = gq < C && kc < kcnt && gk <= qp &&
+                            (swa_win <= 0 || qp - gk < swa_win);
+                        const int dist = min(max(qp - gk, 0), 1024);
+                        const float* rw = rel_w + ((size_t)h * 1025 + dist) * 16;
+                        float rd = 0.f;
+#pragma unroll
+                        for (int z4 = 0; z4 < 4; ++z4) {
+                            const float4 v = *(const float4*)(rw + z4 * 4);
+                            rd = fmaf(rv[z4 * 4], v.x, rd);
+                            rd = fmaf(rv[z4 * 4 + 1], v.y, rd);
+                            rd = fmaf(rv[z4 * 4 + 2], v.z, rd);
+                            rd = fmaf(rv[z4 * 4 + 3], v.w, rd);
+                        }
+                        if (live) b = rd - snk;
+                        S[qr][kc] = b;
+                    }
                 }
             }
             __syncthreads();
@@ -2970,24 +3020,47 @@ __global__ void __launch_bounds__(128) inkwell_flash_prefill_gqa3(
             __syncthreads();
 
             // K is dead after QK; overwrite the same smem tile with V.
-            for (int idx = tid; idx < kcnt * 32; idx += 128) {
-                const int kr = idx >> 5, d = (idx & 31) * 4;
-                const int logical = k0 + kr;
-                const int slot = (swa_win > 0) ? (logical % swa_win) : logical;
-                const bool vsnap = VS && logical >= snap_start && logical < snap_start + snap_len;
-                if (USE_Q && !vsnap) {
-                    KVh[d][kr] = __float2half_rn(pf_kvq_read_v(qslot, logical, slot, hk, d, posref));
-                    KVh[d + 1][kr] = __float2half_rn(pf_kvq_read_v(qslot, logical, slot, hk, d + 1, posref));
-                    KVh[d + 2][kr] = __float2half_rn(pf_kvq_read_v(qslot, logical, slot, hk, d + 2, posref));
-                    KVh[d + 3][kr] = __float2half_rn(pf_kvq_read_v(qslot, logical, slot, hk, d + 3, posref));
-                } else {
-                    const __half* vbase = vsnap ? VS + (size_t)hk * snap_len * 128 : Vh;
-                    const size_t vrow = vsnap ? (size_t)(logical - snap_start) : (size_t)slot;
-                    const uint2 packed = *(const uint2*)(vbase + vrow * 128 + d);
-                    KVh[d][kr] = __ushort_as_half((unsigned short)(packed.x & 0xffffu));
-                    KVh[d + 1][kr] = __ushort_as_half((unsigned short)(packed.x >> 16));
-                    KVh[d + 2][kr] = __ushort_as_half((unsigned short)(packed.y & 0xffffu));
-                    KVh[d + 3][kr] = __ushort_as_half((unsigned short)(packed.y >> 16));
+            const bool tile_has_vsnap = (VS != nullptr) && (k0 + kcnt > snap_start) && (k0 < snap_start + snap_len);
+            if (fast_k8v4 && !tile_has_vsnap) {
+                for (int idx = tid; idx < kcnt * 16; idx += 128) {
+                    const int kr = idx >> 4;
+                    const int sl = idx & 15;
+                    const int d = sl * 8;
+                    const int logical = k0 + kr;
+                    const int slot = (swa_win > 0) ? (logical % swa_win) : logical;
+                    const int tile = slot >> 4;
+                    const int unit = pf_k8v4_dim_unit(qslot.cap, slot, sl);
+                    const unsigned int vb = __ldg((const unsigned int*)(qslot.vq + k8_vbase + (size_t)tile * 1024 + unit * 4));
+                    const unsigned char* mp = qslot.meta + k8_mbase + (size_t)tile * 192 + pf_k8v4_row_unit(qslot.cap, slot) * 12;
+                    const unsigned int vw = __ldg((const unsigned int*)(mp + 4) + (sl >> 3));
+                    const float vsc = __half2float(__ushort_as_half((unsigned short)(vw & 0xffffu)));
+                    const float vmn = __half2float(__ushort_as_half((unsigned short)(vw >> 16)));
+#pragma unroll
+                    for (int f = 0; f < 8; ++f) {
+                        const float x = (float)((vb >> (4 * f)) & 15u);
+                        KVh[d + f][kr] = __float2half_rn(x * vsc + vmn);
+                    }
+                }
+            } else {
+                for (int idx = tid; idx < kcnt * 32; idx += 128) {
+                    const int kr = idx >> 5, d = (idx & 31) * 4;
+                    const int logical = k0 + kr;
+                    const int slot = (swa_win > 0) ? (logical % swa_win) : logical;
+                    const bool vsnap = VS && logical >= snap_start && logical < snap_start + snap_len;
+                    if (USE_Q && !vsnap) {
+                        KVh[d][kr] = __float2half_rn(pf_kvq_read_v(qslot, logical, slot, hk, d, posref));
+                        KVh[d + 1][kr] = __float2half_rn(pf_kvq_read_v(qslot, logical, slot, hk, d + 1, posref));
+                        KVh[d + 2][kr] = __float2half_rn(pf_kvq_read_v(qslot, logical, slot, hk, d + 2, posref));
+                        KVh[d + 3][kr] = __float2half_rn(pf_kvq_read_v(qslot, logical, slot, hk, d + 3, posref));
+                    } else {
+                        const __half* vbase = vsnap ? VS + (size_t)hk * snap_len * 128 : Vh;
+                        const size_t vrow = vsnap ? (size_t)(logical - snap_start) : (size_t)slot;
+                        const uint2 packed = *(const uint2*)(vbase + vrow * 128 + d);
+                        KVh[d][kr] = __ushort_as_half((unsigned short)(packed.x & 0xffffu));
+                        KVh[d + 1][kr] = __ushort_as_half((unsigned short)(packed.x >> 16));
+                        KVh[d + 2][kr] = __ushort_as_half((unsigned short)(packed.y & 0xffffu));
+                        KVh[d + 3][kr] = __ushort_as_half((unsigned short)(packed.y >> 16));
+                    }
                 }
             }
             __syncthreads();
