@@ -3149,6 +3149,354 @@ __global__ void __launch_bounds__(128) inkwell_flash_prefill_gqa3(
     }
 }
 
+union PfK8V4FastTile {
+    struct {
+        int32_t Ks8[32][33];
+        float Ksc[32][2];
+    } k8;
+    struct {
+        uint32_t V4s[32][17];
+        float Vsc[32][2];
+        float Vmn[32][2];
+    } v4;
+};
+
+// Dedicated K8V4 prefill path: int8 QK uses dp4a directly on packed cache
+// bytes, and the PV loop reads V4 nibbles directly instead of materializing
+// an FP16 V tile.  Q is quantized once per GQA query head with one absmax
+// scale for each 64-dimensional K scale group.
+extern "C" __global__ void __launch_bounds__(128, 2) inkwell_flash_prefill_gqa3_k8v4_fast(
+        const float* __restrict__ Q, const float* __restrict__ r,
+        const float* __restrict__ rel_w, const float* __restrict__ sinks,
+        float* __restrict__ out, int C, int pos0, int swa_win, float scale,
+        PfKvQSlot qslot) {
+    constexpr int BQ = 32, BK = 32;
+    const int q0 = (gridDim.y - 1 - blockIdx.y) * BQ;
+    const int hk = blockIdx.x;
+    const int tid = threadIdx.x;
+    __shared__ int32_t Qs8[32][33];
+    __shared__ float Qsc[32][2];
+    __shared__ PfK8V4FastTile kv;
+    __shared__ float S[32][33];
+    __shared__ float Mstate[32], Lstate[32], Alpha[32], Sinks[32];
+
+    const size_t k8_kbase = (size_t)hk * qslot.cap * 128;
+    const size_t k8_vbase = (size_t)hk * qslot.cap * 64;
+    const size_t k8_mbase = (size_t)hk * qslot.cap * 12;
+    const int tx = tid & 15;          // PV: 16 strided column groups
+    const int ty = tid >> 4;          // PV: 8 groups of 4 query rows
+    const int vsl0 = tx >> 3;
+    const int vshift = 4 * (tx & 7);
+
+    const int max_qpos = pos0 + min(q0 + BQ - 1, C - 1);
+    const int min_kpos = (swa_win > 0) ? max(0, pos0 + q0 - swa_win + 1) : 0;
+    const int k_start = (min_kpos / BK) * BK;
+    const int k_end = max_qpos + 1;
+
+    for (int hh = 0; hh < 3; ++hh) {
+        const int h = hk * 3 + hh;
+
+        // Quantize Q in two independent 64-dimensional scale groups.  Each
+        // thread scans one aligned 32-element quarter; XOR pairing produces
+        // the two 64-element group maxima without extra shared memory.
+        {
+            const int qr = tid >> 2;
+            const int part = tid & 3;
+            const int gq = q0 + qr;
+            const bool qvalid = gq < C;
+            const float* qp = Q + (qvalid ? ((size_t)gq * 24 + h) * 128 + part * 32 : 0);
+            float mx = 0.f;
+#pragma unroll
+            for (int z4 = 0; z4 < 8; ++z4) {
+                const float4 x = qvalid ? *(const float4*)(qp + z4 * 4) : make_float4(0.f, 0.f, 0.f, 0.f);
+                mx = fmaxf(mx, fmaxf(fmaxf(fabsf(x.x), fabsf(x.y)), fmaxf(fabsf(x.z), fabsf(x.w))));
+            }
+            mx = fmaxf(mx, __shfl_xor_sync(0xffffffffu, mx, 1));
+            if ((part & 1) == 0) Qsc[qr][part >> 1] = mx * (1.0f / 127.0f);
+            if (tid < BQ) {
+                const int gq_state = q0 + tid;
+                Mstate[tid] = 0.f;       // sink column: fixed zero reference, weight one
+                Lstate[tid] = 1.f;
+                Sinks[tid] = gq_state < C ? sinks[(size_t)gq_state * 24 + h] : 0.f;
+            }
+            __syncthreads();
+
+            const float inv = mx > 0.f ? 127.0f / mx : 0.f;
+#pragma unroll
+            for (int z4 = 0; z4 < 8; ++z4) {
+                const float4 x = qvalid ? *(const float4*)(qp + z4 * 4) : make_float4(0.f, 0.f, 0.f, 0.f);
+                Qs8[qr][part * 8 + z4] = (int32_t)pf_pack_q8(
+                    pf_quant_i8(x.x, inv), pf_quant_i8(x.y, inv),
+                    pf_quant_i8(x.z, inv), pf_quant_i8(x.w, inv));
+            }
+        }
+        __syncthreads();
+
+        float acc[4][8];
+#pragma unroll
+        for (int i = 0; i < 4; ++i)
+#pragma unroll
+            for (int j = 0; j < 8; ++j) acc[i][j] = 0.f;
+
+        for (int k0 = k_start; k0 < k_end; k0 += BK) {
+            const int kcnt = min(BK, k_end - k0);
+
+            // Stage packed K bytes and their two scales.  Rows past kcnt keep
+            // stale integer data, but zero scales make their QK products zero.
+            for (int z = tid; z < (BK - kcnt) * 2; z += 128) {
+                kv.k8.Ksc[kcnt + (z >> 1)][z & 1] = 0.f;
+            }
+            for (int idx = tid; idx < kcnt * 16; idx += 128) {
+                const int kr = idx >> 4;
+                const int sl = idx & 15;
+                const int logical = k0 + kr;
+                const int slot = (swa_win > 0) ? (logical % swa_win) : logical;
+                const int tile = slot >> 4;
+                const int unit = pf_k8v4_dim_unit(qslot.cap, slot, sl);
+                const uint2 kb = __ldg((const uint2*)(qslot.kq + k8_kbase + (size_t)tile * 2048 + unit * 8));
+                kv.k8.Ks8[kr][sl * 2] = (int32_t)kb.x;
+                kv.k8.Ks8[kr][sl * 2 + 1] = (int32_t)kb.y;
+                if (sl == 0 || sl == 8) {
+                    const unsigned char* mp = qslot.meta + k8_mbase + (size_t)tile * 192 + pf_k8v4_row_unit(qslot.cap, slot) * 12;
+                    kv.k8.Ksc[kr][sl >> 3] = __half2float(__ldg((const __half*)mp + (sl >> 3)));
+                }
+            }
+            __syncthreads();
+
+            // QK tile: 4 query rows x 2 keys per thread, with independent
+            // integer accumulators for the two 64-dimensional scale groups.
+            float aqk[4][2];
+            {
+                const int qtx = tid & 15;  // groups of two keys
+                const int qty = tid >> 4;  // groups of four query rows
+                int iq0[4][2], iq1[4][2];
+#pragma unroll
+                for (int i = 0; i < 4; ++i)
+#pragma unroll
+                    for (int j = 0; j < 2; ++j) {
+                        iq0[i][j] = 0;
+                        iq1[i][j] = 0;
+                    }
+#pragma unroll 4
+                for (int d4 = 0; d4 < 16; ++d4) {
+                    const int qv[4] = {
+                        Qs8[qty * 4][d4], Qs8[qty * 4 + 1][d4],
+                        Qs8[qty * 4 + 2][d4], Qs8[qty * 4 + 3][d4]
+                    };
+                    const uint32_t kw[2] = {
+                        (uint32_t)kv.k8.Ks8[qtx * 2][d4],
+                        (uint32_t)kv.k8.Ks8[qtx * 2 + 1][d4]
+                    };
+#pragma unroll
+                    for (int i = 0; i < 4; ++i)
+#pragma unroll
+                        for (int j = 0; j < 2; ++j)
+                            iq0[i][j] = pf_dp4a_s32_s32(qv[i], kw[j], iq0[i][j]);
+                }
+#pragma unroll 4
+                for (int d4 = 16; d4 < 32; ++d4) {
+                    const int qv[4] = {
+                        Qs8[qty * 4][d4], Qs8[qty * 4 + 1][d4],
+                        Qs8[qty * 4 + 2][d4], Qs8[qty * 4 + 3][d4]
+                    };
+                    const uint32_t kw[2] = {
+                        (uint32_t)kv.k8.Ks8[qtx * 2][d4],
+                        (uint32_t)kv.k8.Ks8[qtx * 2 + 1][d4]
+                    };
+#pragma unroll
+                    for (int i = 0; i < 4; ++i)
+#pragma unroll
+                        for (int j = 0; j < 2; ++j)
+                            iq1[i][j] = pf_dp4a_s32_s32(qv[i], kw[j], iq1[i][j]);
+                }
+#pragma unroll
+                for (int i = 0; i < 4; ++i) {
+                    const int qr = qty * 4 + i;
+#pragma unroll
+                    for (int j = 0; j < 2; ++j) {
+                        const int kc = qtx * 2 + j;
+                        aqk[i][j] = fmaf((float)iq0[i][j], Qsc[qr][0] * kv.k8.Ksc[kc][0],
+                            (float)iq1[i][j] * (Qsc[qr][1] * kv.k8.Ksc[kc][1]));
+                    }
+                }
+
+                // Bias tile: four threads per query row, each covering eight
+                // contiguous keys.  When every (q, k) in the tile has distance
+                // >= 1024, rel_w clamps to the zero pad row so rd == 0.
+                const int qr = tid >> 2;
+                const int kb = (tid & 3) * 8;
+                const int gq = q0 + qr;
+                const int qp = pos0 + gq;
+                const float snk = Sinks[qr];
+                if ((pos0 + q0) - (k0 + kcnt - 1) >= 1024) {
+#pragma unroll 1
+                    for (int jj = 0; jj < 8; ++jj) {
+                        const int kc = kb + jj;
+                        const int gk = k0 + kc;
+                        const bool live = gq < C && kc < kcnt && gk <= qp &&
+                            (swa_win <= 0 || qp - gk < swa_win);
+                        S[qr][kc] = live ? -snk : -1e30f;
+                    }
+                } else {
+                    float rv[16];
+                    if (gq < C) {
+                        const float* rp = r + ((size_t)gq * 24 + h) * 16;
+#pragma unroll
+                        for (int z4 = 0; z4 < 4; ++z4) {
+                            const float4 v = *(const float4*)(rp + z4 * 4);
+                            rv[z4 * 4] = v.x; rv[z4 * 4 + 1] = v.y;
+                            rv[z4 * 4 + 2] = v.z; rv[z4 * 4 + 3] = v.w;
+                        }
+                    } else {
+#pragma unroll
+                        for (int z = 0; z < 16; ++z) rv[z] = 0.f;
+                    }
+#pragma unroll 1
+                    for (int jj = 0; jj < 8; ++jj) {
+                        const int kc = kb + jj;
+                        const int gk = k0 + kc;
+                        float b = -1e30f;
+                        // Row 1024 is the zero pad, so the dot can be unconditional:
+                        // out-of-range distances clamp to it and contribute zero.
+                        const bool live = gq < C && kc < kcnt && gk <= qp &&
+                            (swa_win <= 0 || qp - gk < swa_win);
+                        const int dist = min(max(qp - gk, 0), 1024);
+                        const float* rw = rel_w + ((size_t)h * 1025 + dist) * 16;
+                        float rd = 0.f;
+#pragma unroll
+                        for (int z4 = 0; z4 < 4; ++z4) {
+                            const float4 v = *(const float4*)(rw + z4 * 4);
+                            rd = fmaf(rv[z4 * 4], v.x, rd);
+                            rd = fmaf(rv[z4 * 4 + 1], v.y, rd);
+                            rd = fmaf(rv[z4 * 4 + 2], v.z, rd);
+                            rd = fmaf(rv[z4 * 4 + 3], v.w, rd);
+                        }
+                        if (live) b = rd - snk;
+                        S[qr][kc] = b;
+                    }
+                }
+            }
+            __syncthreads();
+
+            // Merge QK and bias using the same 2x4 ownership.
+            {
+                const int qtx = tid & 15;
+                const int qty = tid >> 4;
+#pragma unroll
+                for (int i = 0; i < 4; ++i) {
+                    const int qr = qty * 4 + i;
+#pragma unroll
+                    for (int j = 0; j < 2; ++j) {
+                        const int kc = qtx * 2 + j;
+                        const float b = S[qr][kc];
+                        S[qr][kc] = (b > -1e29f) ? fmaf(aqk[i][j], scale, b) : b;
+                    }
+                }
+            }
+            __syncthreads();
+
+            // K is dead after QK.  Overwrite the union with packed V4 rows and
+            // only the two scale/minimum pairs needed by the PV algebra.
+            for (int idx = tid; idx < kcnt * 16; idx += 128) {
+                const int kr = idx >> 4;
+                const int sl = idx & 15;
+                const int logical = k0 + kr;
+                const int slot = (swa_win > 0) ? (logical % swa_win) : logical;
+                const int tile = slot >> 4;
+                const int unit = pf_k8v4_dim_unit(qslot.cap, slot, sl);
+                kv.v4.V4s[kr][sl] = __ldg((const unsigned int*)(qslot.vq + k8_vbase + (size_t)tile * 1024 + unit * 4));
+                if (sl == 0 || sl == 8) {
+                    const unsigned char* mp = qslot.meta + k8_mbase + (size_t)tile * 192 + pf_k8v4_row_unit(qslot.cap, slot) * 12;
+                    const unsigned int vw = __ldg((const unsigned int*)(mp + 4) + (sl >> 3));
+                    kv.v4.Vsc[kr][sl >> 3] = __half2float(__ushort_as_half((unsigned short)(vw & 0xffffu)));
+                    kv.v4.Vmn[kr][sl >> 3] = __half2float(__ushort_as_half((unsigned short)(vw >> 16)));
+                }
+            }
+            __syncthreads();
+
+            // One thread per query row updates the flash-softmax state and
+            // rewrites S in place as probabilities.  Row order is fixed.
+            if (tid < BQ) {
+                const int qr = tid;
+                float mx = -1e30f;
+                for (int kk = 0; kk < kcnt; ++kk) mx = fmaxf(mx, S[qr][kk]);
+                const float mn = fmaxf(Mstate[qr], mx);
+                const float alpha = __expf(Mstate[qr] - mn);
+                float sum = 0.f;
+                for (int kk = 0; kk < kcnt; ++kk) {
+                    const float sc = S[qr][kk];
+                    const float p = (sc > -1e29f) ? __expf(sc - mn) : 0.f;
+                    S[qr][kk] = p;
+                    sum += p;
+                }
+                Lstate[qr] = Lstate[qr] * alpha + sum;
+                Mstate[qr] = mn;
+                Alpha[qr] = alpha;
+            }
+            __syncthreads();
+
+            // PV tile.  For v = x * vsc + vmn, accumulate p * vsc * x in the
+            // nibble loop and sum p * vmn separately once per key row.
+#pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                const float al = Alpha[ty * 4 + i];
+#pragma unroll
+                for (int j = 0; j < 8; ++j) acc[i][j] *= al;
+            }
+            float pmn0[4] = {0.f, 0.f, 0.f, 0.f};
+            float pmn1[4] = {0.f, 0.f, 0.f, 0.f};
+            for (int kr = 0; kr < kcnt; ++kr) {
+                const float vsc0 = kv.v4.Vsc[kr][0], vsc1 = kv.v4.Vsc[kr][1];
+                const float vmn0 = kv.v4.Vmn[kr][0], vmn1 = kv.v4.Vmn[kr][1];
+                float psc0[4], psc1[4];
+#pragma unroll
+                for (int i = 0; i < 4; ++i) {
+                    const float p = S[ty * 4 + i][kr];
+                    psc0[i] = p * vsc0;
+                    psc1[i] = p * vsc1;
+                    pmn0[i] = fmaf(p, vmn0, pmn0[i]);
+                    pmn1[i] = fmaf(p, vmn1, pmn1[i]);
+                }
+#pragma unroll
+                for (int j = 0; j < 4; ++j) {
+                    const float vf = (float)((kv.v4.V4s[kr][vsl0 + 2 * j] >> vshift) & 15u);
+#pragma unroll
+                    for (int i = 0; i < 4; ++i)
+                        acc[i][j] = fmaf(psc0[i], vf, acc[i][j]);
+                }
+#pragma unroll
+                for (int j = 4; j < 8; ++j) {
+                    const float vf = (float)((kv.v4.V4s[kr][vsl0 + 2 * j] >> vshift) & 15u);
+#pragma unroll
+                    for (int i = 0; i < 4; ++i)
+                        acc[i][j] = fmaf(psc1[i], vf, acc[i][j]);
+                }
+            }
+#pragma unroll
+            for (int i = 0; i < 4; ++i) {
+#pragma unroll
+                for (int j = 0; j < 4; ++j) acc[i][j] += pmn0[i];
+#pragma unroll
+                for (int j = 4; j < 8; ++j) acc[i][j] += pmn1[i];
+            }
+            __syncthreads();
+        }
+
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            const int qr = ty * 4 + i;
+            const int gq = q0 + qr;
+            if (gq < C) {
+                const float inv = 1.f / Lstate[qr];
+                float* dst = out + ((size_t)gq * 24 + h) * 128;
+#pragma unroll
+                for (int j = 0; j < 8; ++j) dst[tx + 16 * j] = acc[i][j] * inv;
+            }
+        }
+        __syncthreads();
+    }
+}
+
 extern "C" void ink_launch_flash_prefill_gqa3(const void* K, const void* V, const float* Q,
         const float* r, const float* rel_w, const float* sinks, float* out,
         int C, int pos0, int kv_cap, int swa_win, float scale, void* stream) {
@@ -3173,9 +3521,17 @@ extern "C" void ink_launch_flash_prefill_gqa3_snap_kvq(const PfKvQSlot* qslot, c
         int C, int pos0, int kv_cap, int swa_win, float scale,
         const void* KS, const void* VS, int snap_start, int snap_len, void* stream) {
     dim3 g(8, (C + 31) / 32);
-    inkwell_flash_prefill_gqa3<1><<<g, 128, 0, (cudaStream_t)stream>>>(nullptr,
-        nullptr, Q, r, rel_w, sinks, out, C, pos0, kv_cap, swa_win, scale,
-        (const __half*)KS, (const __half*)VS, snap_start, snap_len, *qslot);
+    const char* no_fast = getenv("INKWELL_NO_PF_K8V4_FAST");
+    if (qslot != nullptr && qslot->fmt == INK_KVQ_K8V4 && qslot->hp_cap == 0 &&
+            (snap_len <= 0 || (KS == nullptr && VS == nullptr)) && ink_gpu_has_dp4a() &&
+            !(no_fast != nullptr && no_fast[0] == '1')) {
+        inkwell_flash_prefill_gqa3_k8v4_fast<<<g, 128, 0, (cudaStream_t)stream>>>(
+            Q, r, rel_w, sinks, out, C, pos0, swa_win, scale, *qslot);
+    } else {
+        inkwell_flash_prefill_gqa3<1><<<g, 128, 0, (cudaStream_t)stream>>>(nullptr,
+            nullptr, Q, r, rel_w, sinks, out, C, pos0, kv_cap, swa_win, scale,
+            (const __half*)KS, (const __half*)VS, snap_start, snap_len, *qslot);
+    }
 }
 
 // Exact-reference attention for one query token.  This follows the non-split
