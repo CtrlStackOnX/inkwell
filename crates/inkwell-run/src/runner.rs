@@ -1854,7 +1854,7 @@ impl Runner {
         };
         let mut dynamic_cache_reserve_bytes = 0usize;
         let long_ctx_6gb_joint = is_6gb_profile
-            && max_ctx >= 32768
+            && max_ctx >= 16384
             && std::env::var_os("INKWELL_NO_JOINTPLACE").is_none()
             && std::env::var("INKWELL_DEV_LAYERS").is_err()
             && std::env::var("INKWELL_DEV_EXPERT_MB").is_err()
@@ -1870,7 +1870,8 @@ impl Runner {
                 && std::env::var("INKWELL_DEV_LAYERS").is_err()
                 && std::env::var("INKWELL_DEV_EXPERT_MB").is_err();
             if long_ctx_6gb_joint {
-                for il in [6usize, 12] { plan[il] = true; }
+                let on: &[usize] = if max_ctx >= 32768 { &[6, 12] } else { &[6, 12, 13, 14, 15] };
+                for &il in on { plan[il] = true; }
             } else if joint_default {
                 // Joint placement/cache optimum replayed on the short-context
                 // routing trace: keeping these layers resident frees more cache
