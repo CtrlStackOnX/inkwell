@@ -208,6 +208,7 @@ impl KvQ {
         let mf_pages = if mf_enabled { cap / 16 } else { 0 };
         let mf_bytes = if mf_enabled { mf_pages as usize * (1024 + 512 + 96) } else { 0 };
         let mf_off = if mf_enabled { (total + 255) & !255 } else { total };
+        let hv = std::env::var("INKWELL_KVQ_HV").is_ok_and(|v| v == "1");
         let buf = inkwell_cuda::DevBuf::new_bytes(mf_off + mf_bytes);
         buf.zero();
         let base = buf.dev_ptr() as usize;
@@ -227,6 +228,7 @@ impl KvQ {
             khp: if hp_cap == 0 { std::ptr::null_mut() } else { khp as *mut u8 }, vhp: if hp_cap == 0 { std::ptr::null_mut() } else { vhp as *mut u8 },
             cap: cap as i32, hp_cap, swa: swa as i32, sinks, local, is_swa: i32::from(is_swa), fmt: fmt.code(),
             krow: krow as i32, vrow: vrow as i32, mrow: mrow as i32,
+            hv_rot: i32::from(fmt == KvFormat::K8V4 && hv),
             mf_k: if mf_enabled { mf_k as *mut u8 } else { std::ptr::null_mut() },
             mf_v: if mf_enabled { mf_v as *mut u8 } else { std::ptr::null_mut() },
             mf_m: if mf_enabled { mf_m as *mut u8 } else { std::ptr::null_mut() },
@@ -649,6 +651,7 @@ struct QkvrPrepArgs {
     kvq_meta: *mut u8,
     kvq_cap: i32,
     kvq_is_swa: i32,
+    kvq_hv_rot: i32,
     kvcap: i32,
     k_region_off: i32,
     v_region_off: i32,
@@ -693,7 +696,7 @@ unsafe extern "C" fn qkvr_prep_cb(dst: *mut std::ffi::c_void, _ith: i32, _nth: i
             a.kw, a.vw, a.qw, a.rw, opt_src(a.tau_src),
             a.state, a.k_region_off, a.v_region_off,
             inkwell_ggml::ink_tensor_data(dst).cast(), a.kvpos, a.kdst, a.vdst,
-            a.kvq_kq, a.kvq_vq, a.kvq_meta, a.kvq_cap, a.kvq_is_swa, a.kvcap,
+            a.kvq_kq, a.kvq_vq, a.kvq_meta, a.kvq_cap, a.kvq_is_swa, a.kvq_hv_rot, a.kvcap,
             a.hd, a.nh, a.hkv, a.nrel, a.conv_scale, a.qk_thr, a.rel_thr,
             a.sink_w, sink_inp, a.sink_rel, a.sink_pos, a.sink_nkv,
             a.sink_bias_off, a.sink_ystride, a.sink_nkv_static, a.sink_ncols2,
@@ -3457,11 +3460,11 @@ impl Runner {
                 let pass = self.kvq.as_ref().expect("kvq").passes[slot].as_ref().expect("kvq slot");
                 pass.desc.fmt == KvFormat::K8V4.code() && pass.desc.hp_cap == 0
             };
-            let (kvq_kq, kvq_vq, kvq_meta, kvq_cap, kvq_is_swa) = if qkvr_kvqwrite {
+            let (kvq_kq, kvq_vq, kvq_meta, kvq_cap, kvq_is_swa, kvq_hv_rot) = if qkvr_kvqwrite {
                 let desc = self.kvq.as_ref().expect("kvq").passes[slot].as_ref().expect("kvq slot").desc;
-                (desc.kq, desc.vq, desc.meta, desc.cap, desc.is_swa)
+                (desc.kq, desc.vq, desc.meta, desc.cap, desc.is_swa, desc.hv_rot)
             } else {
-                (std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null_mut(), 0, 0)
+                (std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null_mut(), 0, 0, 0)
             };
             let conv_scale = 1.0 / ((if is_swa { 1.0 } else { 2.0 }) * 4.0f32 + 1.0).sqrt();
             let ud = Box::leak(Box::new(QkvrPrepArgs {
@@ -3474,6 +3477,7 @@ impl Runner {
                 kvq_meta,
                 kvq_cap,
                 kvq_is_swa,
+                kvq_hv_rot,
                 kvcap: if qkvr_kvwrite { t::ne(self.k_arena[slot], 1) as i32 } else { 0 },
                 k_region_off: 0,
                 v_region_off: gqa as i32,

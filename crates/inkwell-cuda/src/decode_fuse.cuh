@@ -313,7 +313,7 @@ __global__ void __launch_bounds__(256) inkwell_attn_qkvr_prep(
         float* __restrict__ out,
         const int* __restrict__ kvpos, __half* __restrict__ kdst, __half* __restrict__ vdst,
         unsigned char* kvq_kq, unsigned char* kvq_vq, unsigned char* kvq_meta,
-        int kvq_cap, int kvq_is_swa,
+        int kvq_cap, int kvq_is_swa, int kvq_hv_rot,
         int kvcap, int hd, int nh, int hkv, int nrel,
         float conv_scale, float qk_thr, float rel_thr,
         const __nv_bfloat16* __restrict__ sink_w,
@@ -429,6 +429,7 @@ __global__ void __launch_bounds__(256) inkwell_attn_qkvr_prep(
         }
         if (kvq_vq) {
             __syncthreads();
+            if (kvq_hv_rot) ink_had128_smem(s_conv, i, i < 128);
             if (i < 128) {
                 const float v = s_conv[i];
                 s_vmin[i] = v;
@@ -582,7 +583,7 @@ extern "C" void ink_launch_attn_qkvr_prep(
         const float* tau, float* state, int k_region_off, int v_region_off,
         float* out, const int* kvpos, void* kdst, void* vdst,
         unsigned char* kvq_kq, unsigned char* kvq_vq, unsigned char* kvq_meta,
-        int kvq_cap, int kvq_is_swa, int kvcap,
+        int kvq_cap, int kvq_is_swa, int kvq_hv_rot, int kvcap,
         int hd, int nh, int hkv, int nrel,
         float conv_scale, float qk_thr, float rel_thr,
         const void* sink_w, const float* sink_inp, const void* sink_rel_bias,
@@ -592,7 +593,7 @@ extern "C" void ink_launch_attn_qkvr_prep(
     inkwell_attn_qkvr_prep<<<2 * nh + 2 * hkv, 256, 0, (cudaStream_t)stream>>>(
         proj, nmax, dynkv, kw, vw, qw, rw, tau, state, k_region_off, v_region_off,
         out, kvpos, (__half*)kdst, (__half*)vdst, kvq_kq, kvq_vq, kvq_meta,
-        kvq_cap, kvq_is_swa, kvcap, hd, nh, hkv, nrel,
+        kvq_cap, kvq_is_swa, kvq_hv_rot, kvcap, hd, nh, hkv, nrel,
         conv_scale, qk_thr, rel_thr,
         (const __nv_bfloat16*)sink_w, sink_inp, (const __nv_bfloat16*)sink_rel_bias,
         (const int*)sink_pos, sink_dnkv,

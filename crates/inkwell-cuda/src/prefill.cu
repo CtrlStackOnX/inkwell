@@ -106,6 +106,46 @@ __device__ __forceinline__ void pf_had128_warp(float* __restrict__ v, int ebase)
     }
 }
 
+__device__ __forceinline__ void pf_had128_reg8(float* __restrict__ v) {
+#pragma unroll
+    for (int s = 1; s < 8; s <<= 1) {
+        float u[8];
+#pragma unroll
+        for (int i = 0; i < 8; ++i)
+            u[i] = (i & s) ? __fsub_rn(v[i ^ s], v[i]) : __fadd_rn(v[i], v[i ^ s]);
+#pragma unroll
+        for (int i = 0; i < 8; ++i) v[i] = u[i];
+    }
+}
+
+__device__ __forceinline__ void pf_had128_out8_contig(float* __restrict__ v, int tx) {
+    pf_had128_reg8(v);
+#pragma unroll
+    for (int x = 1; x < 16; x <<= 1) {
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            const float o = __shfl_xor_sync(0xffffffffu, v[i], x);
+            v[i] = (tx & x) ? __fsub_rn(o, v[i]) : __fadd_rn(v[i], o);
+        }
+    }
+#pragma unroll
+    for (int i = 0; i < 8; ++i) v[i] = __fmul_rn(v[i], PF_INV_SQRT128);
+}
+
+__device__ __forceinline__ void pf_had128_out8_strided(float* __restrict__ v, int tx) {
+#pragma unroll
+    for (int x = 1; x < 16; x <<= 1) {
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            const float o = __shfl_xor_sync(0xffffffffu, v[i], x);
+            v[i] = (tx & x) ? __fsub_rn(o, v[i]) : __fadd_rn(v[i], o);
+        }
+    }
+    pf_had128_reg8(v);
+#pragma unroll
+    for (int i = 0; i < 8; ++i) v[i] = __fmul_rn(v[i], PF_INV_SQRT128);
+}
+
 extern "C" __global__ void inkwell_pf_zero_f32(float* dst, long long n) {
     const long long i = (long long)blockIdx.x * blockDim.x + threadIdx.x;
     if (i < n) dst[i] = 0.f;
@@ -2650,6 +2690,7 @@ struct PfKvQSlot {
     int krow;
     int vrow;
     int mrow;
+    int hv_rot;
 };
 
 static inline bool pf_k8v4_fast_enabled() {
@@ -2838,7 +2879,7 @@ __global__ void __launch_bounds__(128) inkwell_flash_prefill_gqa3(
         const float* __restrict__ rel_w, const float* __restrict__ sinks,
         float* __restrict__ out, int C, int pos0, int kv_cap, int swa_win, float scale,
         const __half* __restrict__ KS, const __half* __restrict__ VS, int snap_start, int snap_len,
-        PfKvQSlot qslot) {
+        int hv_rot, PfKvQSlot qslot) {
     // Register-tiled flash attention.  One CTA owns BQ=32 queries for one KV
     // head and reuses every BK=32 K/V tile for the three GQA query heads.
     // QK uses a 4x4 register tile on 64 threads (two shared-memory loads per
@@ -3158,8 +3199,18 @@ __global__ void __launch_bounds__(128) inkwell_flash_prefill_gqa3(
         for (int i = 0; i < 4; ++i) {
             const int qr = ty * 4 + i;
             const int gq = q0 + qr;
-            if (gq < C) {
-                const float inv = 1.f / Lstate[qr];
+            const float inv = 1.f / Lstate[qr];
+            if (USE_Q && hv_rot) {
+                float o[8];
+#pragma unroll
+                for (int j = 0; j < 8; ++j) o[j] = acc[i][j] * inv;
+                pf_had128_out8_strided(o, tx);
+                if (gq < C) {
+                    float* dst = out + ((size_t)gq * 24 + h) * 128;
+#pragma unroll
+                    for (int j = 0; j < 8; ++j) dst[tx + 16 * j] = o[j];
+                }
+            } else if (gq < C) {
                 float* dst = out + ((size_t)gq * 24 + h) * 128;
 #pragma unroll
                 for (int j = 0; j < 8; ++j) dst[tx + 16 * j] = acc[i][j] * inv;
@@ -3191,7 +3242,7 @@ extern "C" __global__ void __launch_bounds__(128, 3) inkwell_flash_prefill_gqa3_
         float* __restrict__ out, int C, int pos0, int swa_win, float scale,
         const unsigned char* __restrict__ snap_kq, const unsigned char* __restrict__ snap_vq,
         const unsigned char* __restrict__ snap_meta, int snap_start, int snap_len,
-        PfKvQSlot qslot) {
+        int hv_rot, PfKvQSlot qslot) {
     constexpr int BQ = 32, BK = 32;
     const int q0 = (gridDim.y - 1 - blockIdx.y) * BQ;
     const int hk = blockIdx.x;
@@ -3508,8 +3559,18 @@ extern "C" __global__ void __launch_bounds__(128, 3) inkwell_flash_prefill_gqa3_
         for (int i = 0; i < 4; ++i) {
             const int qr = ty * 4 + i;
             const int gq = q0 + qr;
-            if (gq < C) {
-                const float inv = 1.f / Lstate[qr];
+            const float inv = 1.f / Lstate[qr];
+            if (hv_rot) {
+                float o[8];
+#pragma unroll
+                for (int j = 0; j < 8; ++j) o[j] = acc[i][j] * inv;
+                pf_had128_out8_contig(o, tx);
+                if (gq < C) {
+                    float* dst = out + ((size_t)gq * 24 + h) * 128;
+                    *(float4*)(dst + tx * 8) = make_float4(o[0], o[1], o[2], o[3]);
+                    *(float4*)(dst + tx * 8 + 4) = make_float4(o[4], o[5], o[6], o[7]);
+                }
+            } else if (gq < C) {
                 float* dst = out + ((size_t)gq * 24 + h) * 128;
                 *(float4*)(dst + tx * 8) = make_float4(
                     acc[i][0] * inv, acc[i][1] * inv, acc[i][2] * inv, acc[i][3] * inv);
@@ -3527,7 +3588,7 @@ extern "C" void ink_launch_flash_prefill_gqa3(const void* K, const void* V, cons
     dim3 g(8, (C + 31) / 32);
     inkwell_flash_prefill_gqa3<0><<<g, 128, 0, (cudaStream_t)stream>>>((const __half*)K,
         (const __half*)V, Q, r, rel_w, sinks, out, C, pos0, kv_cap, swa_win, scale,
-        nullptr, nullptr, 0, 0, PfKvQSlot{});
+        nullptr, nullptr, 0, 0, 0, PfKvQSlot{});
 }
 
 extern "C" void ink_launch_flash_prefill_gqa3_snap(const void* K, const void* V, const float* Q,
@@ -3537,7 +3598,7 @@ extern "C" void ink_launch_flash_prefill_gqa3_snap(const void* K, const void* V,
     dim3 g(8, (C + 31) / 32);
     inkwell_flash_prefill_gqa3<0><<<g, 128, 0, (cudaStream_t)stream>>>((const __half*)K,
         (const __half*)V, Q, r, rel_w, sinks, out, C, pos0, kv_cap, swa_win, scale,
-        (const __half*)KS, (const __half*)VS, snap_start, snap_len, PfKvQSlot{});
+        (const __half*)KS, (const __half*)VS, snap_start, snap_len, 0, PfKvQSlot{});
 }
 
 extern "C" void ink_launch_flash_prefill_gqa3_snap_kvq(const PfKvQSlot* qslot, const float* Q,
@@ -3546,6 +3607,7 @@ extern "C" void ink_launch_flash_prefill_gqa3_snap_kvq(const PfKvQSlot* qslot, c
         const void* KS, const void* VS, int snap_start, int snap_len, void* stream) {
     dim3 g(8, (C + 31) / 32);
     const bool raw_snap = snap_len > 0 && pf_k8v4_raw_snap_ok(qslot, kv_cap, swa_win, snap_len, KS, VS);
+    const int hv_rot = qslot != nullptr && qslot->fmt == INK_KVQ_K8V4 ? qslot->hv_rot : 0;
     const bool fast = qslot != nullptr && qslot->fmt == INK_KVQ_K8V4 && qslot->hp_cap == 0 &&
         pf_k8v4_fast_enabled() && (snap_len <= 0 || raw_snap);
     if (fast) {
@@ -3554,11 +3616,11 @@ extern "C" void ink_launch_flash_prefill_gqa3_snap_kvq(const PfKvQSlot* qslot, c
         const unsigned char* snap_meta = raw_snap ? (const unsigned char*)VS + (size_t)8 * kv_cap * 64 : nullptr;
         inkwell_flash_prefill_gqa3_k8v4_fast<<<g, 128, 0, (cudaStream_t)stream>>>(
             Q, r, rel_w, sinks, out, C, pos0, swa_win, scale,
-            snap_kq, snap_vq, snap_meta, snap_start, raw_snap ? snap_len : 0, *qslot);
+            snap_kq, snap_vq, snap_meta, snap_start, raw_snap ? snap_len : 0, hv_rot, *qslot);
     } else {
         inkwell_flash_prefill_gqa3<1><<<g, 128, 0, (cudaStream_t)stream>>>(nullptr,
             nullptr, Q, r, rel_w, sinks, out, C, pos0, kv_cap, swa_win, scale,
-            (const __half*)KS, (const __half*)VS, snap_start, snap_len, *qslot);
+            (const __half*)KS, (const __half*)VS, snap_start, snap_len, hv_rot, *qslot);
     }
 }
 
