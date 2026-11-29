@@ -84,9 +84,34 @@ cat > "$BIN_DIR/inkwell.tmp" <<EOF
 set -eu
 ROOT="$DATA_ROOT/current"
 CUDA_LIB=""
-for d in "\${INKWELL_CUDA_HOME:-}/lib64" "\${CUDA_HOME:-}/lib64" "\$HOME/lfm-gtx1060-bench/cuda-12.6/lib64" /usr/local/cuda/lib64 /opt/cuda/lib64; do
-  if [ -f "\$d/libcudart.so.12" ]; then CUDA_LIB="\$d"; break; fi
+try_cuda_dir() {
+  if [ -z "\$CUDA_LIB" ] && [ -n "\$1" ] && [ -f "\$1/libcudart.so.12" ]; then
+    CUDA_LIB="\$1"
+  fi
+}
+if [ -n "\${INKWELL_CUDA_HOME:-}" ]; then
+  try_cuda_dir "\$INKWELL_CUDA_HOME/lib64"
+  try_cuda_dir "\$INKWELL_CUDA_HOME/targets/x86_64-linux/lib"
+  try_cuda_dir "\$INKWELL_CUDA_HOME"
+fi
+if [ -n "\${CUDA_HOME:-}" ]; then
+  try_cuda_dir "\$CUDA_HOME/lib64"
+  try_cuda_dir "\$CUDA_HOME/targets/x86_64-linux/lib"
+  try_cuda_dir "\$CUDA_HOME"
+fi
+for d in \\
+  /usr/local/cuda/lib64 \\
+  /usr/local/cuda/targets/x86_64-linux/lib \\
+  /usr/local/cuda-12*/lib64 \\
+  /usr/local/cuda-12*/targets/x86_64-linux/lib \\
+  /opt/cuda/lib64 \\
+  /opt/cuda/targets/x86_64-linux/lib
+do
+  try_cuda_dir "\$d"
 done
+if [ -n "\${HOME:-}" ]; then
+  try_cuda_dir "\$HOME/lfm-gtx1060-bench/cuda-12.6/lib64"
+fi
 export LD_LIBRARY_PATH="\$ROOT/lib\${CUDA_LIB:+:\$CUDA_LIB}\${LD_LIBRARY_PATH:+:\$LD_LIBRARY_PATH}"
 export GGML_PASCAL_GRAPHS="\${GGML_PASCAL_GRAPHS:-1}"
 export INKWELL_PREFILL_CHUNK="\${INKWELL_PREFILL_CHUNK:-1024}"
