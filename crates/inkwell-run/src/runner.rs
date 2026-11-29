@@ -630,6 +630,11 @@ struct QkvrPrepArgs {
     kvpos: *const i32,
     kdst: *mut std::ffi::c_void,
     vdst: *mut std::ffi::c_void,
+    kvq_kq: *mut u8,
+    kvq_vq: *mut u8,
+    kvq_meta: *mut u8,
+    kvq_cap: i32,
+    kvq_is_swa: i32,
     kvcap: i32,
     k_region_off: i32,
     v_region_off: i32,
@@ -673,7 +678,8 @@ unsafe extern "C" fn qkvr_prep_cb(dst: *mut std::ffi::c_void, _ith: i32, _nth: i
         inkwell_cuda::attn_qkvr_prep_async(src(0), a.nmax, opt_src(a.dyn_src),
             a.kw, a.vw, a.qw, a.rw, opt_src(a.tau_src),
             a.state, a.k_region_off, a.v_region_off,
-            inkwell_ggml::ink_tensor_data(dst).cast(), a.kvpos, a.kdst, a.vdst, a.kvcap,
+            inkwell_ggml::ink_tensor_data(dst).cast(), a.kvpos, a.kdst, a.vdst,
+            a.kvq_kq, a.kvq_vq, a.kvq_meta, a.kvq_cap, a.kvq_is_swa, a.kvcap,
             a.hd, a.nh, a.hkv, a.nrel, a.conv_scale, a.qk_thr, a.rel_thr,
             a.sink_w, sink_inp, a.sink_rel, a.sink_pos, a.sink_nkv,
             a.sink_bias_off, a.sink_ystride, a.sink_nkv_static, a.sink_ncols2,
@@ -3377,19 +3383,22 @@ impl Runner {
             && l.attn_q_clip.is_none_or(|x| unsafe { inkwell_ggml::ink_is_contiguous(x.0) != 0 })
             && l.attn_rel_clip.is_none_or(|x| unsafe { inkwell_ggml::ink_is_contiguous(x.0) != 0 });
         let mut qkvr_bias = None;
+        let mut qkvr_packed = None;
+        let mut qkvr_kvqwrite = false;
         let (q, k, v, r, qkvr_fused) = if qkvr_active {
             let qkvr_total = hd * nh + 2 * hd * hkv + n_rel * nh;
             let qkvr_sink_w = l.attn_sink_proj.expect("sink");
             let qkvr_rel_w = l.attn_rel_bias_pad.or(l.attn_rel_bias).expect("relbias");
             let qkvr_sink = std::env::var_os("INKWELL_NO_QKVR_SINK").is_none()
                 && std::env::var_os("INKWELL_NO_SINKRELBIAS").is_none()
-                && !use_kvq && step.dyn_nkv
+                && ((!use_kvq && step.dyn_nkv) || (use_kvq && step.direct_relbias))
                 && unsafe {
                     inkwell_ggml::ink_tensor_type(qkvr_sink_w.0) == BF16
                         && inkwell_ggml::ink_tensor_type(qkvr_rel_w.0) == BF16
                         && inkwell_ggml::ink_tensor_ne(qkvr_rel_w.0, 0) == n_rel
                 };
-            let bias_len = if qkvr_sink { n_kv * nh } else { 0 };
+            let sink_rows = if use_kvq { i64::from(self.cfg.rel_extent) + 1 } else { n_kv };
+            let bias_len = if qkvr_sink { sink_rows * nh } else { 0 };
             let total = qkvr_total + bias_len;
             let mut args: Vec<*mut std::ffi::c_void> = vec![q.0];
             let mut next = 1i32;
@@ -3403,12 +3412,16 @@ impl Runner {
             let tau_src = if is_swa { -1 } else { take(step_tau(step)) };
             let rel_pos = if is_swa { step.rel_pos_swa } else { step.rel_pos_full };
             let (sink_mode, sink_pos_t, sink_nkv_t) = if qkvr_sink {
-                let nkv_dev = if is_swa { step.n_kv_swa_dev } else { step.n_kv_full_dev }.expect("dyn n_kv scalar");
-                if step.direct_relbias {
-                    let mode = if !is_swa { 0 } else if self.swa_legacy_min { 2 } else { 1 };
-                    (mode, step.pos, nkv_dev)
+                if use_kvq {
+                    (3, Ptr(std::ptr::null_mut()), Ptr(std::ptr::null_mut()))
                 } else {
-                    (-1, rel_pos, nkv_dev)
+                    let nkv_dev = if is_swa { step.n_kv_swa_dev } else { step.n_kv_full_dev }.expect("dyn n_kv scalar");
+                    if step.direct_relbias {
+                        let mode = if !is_swa { 0 } else if self.swa_legacy_min { 2 } else { 1 };
+                        (mode, step.pos, nkv_dev)
+                    } else {
+                        (-1, rel_pos, nkv_dev)
+                    }
                 }
             } else {
                 (0, rel_pos, rel_pos)
@@ -3418,19 +3431,34 @@ impl Runner {
                     take(inputs[0]),
                     unsafe { inkwell_ggml::ink_tensor_data(qkvr_sink_w.0) as *const std::ffi::c_void },
                     unsafe { inkwell_ggml::ink_tensor_data(qkvr_rel_w.0) as *const std::ffi::c_void },
-                    unsafe { inkwell_ggml::ink_tensor_data(sink_pos_t.0) as *const std::ffi::c_void },
-                    unsafe { inkwell_ggml::ink_tensor_data(sink_nkv_t.0) as *const i32 },
+                    if sink_mode == 3 { std::ptr::null() } else { unsafe { inkwell_ggml::ink_tensor_data(sink_pos_t.0) as *const std::ffi::c_void } },
+                    if sink_mode == 3 { std::ptr::null() } else { unsafe { inkwell_ggml::ink_tensor_data(sink_nkv_t.0) as *const i32 } },
                     unsafe { inkwell_ggml::ink_tensor_ne(qkvr_sink_w.0, 0) as i32 / 2 },
                 )
             } else {
                 (-1, std::ptr::null(), std::ptr::null(), std::ptr::null(), std::ptr::null(), 0)
             };
+            qkvr_kvqwrite = use_kvq && std::env::var_os("INKWELL_NO_QKVR_KVQWRITE").is_none() && {
+                let pass = self.kvq.as_ref().expect("kvq").passes[slot].as_ref().expect("kvq slot");
+                pass.desc.fmt == KvFormat::K8V4.code() && pass.desc.hp_cap == 0
+            };
+            let (kvq_kq, kvq_vq, kvq_meta, kvq_cap, kvq_is_swa) = if qkvr_kvqwrite {
+                let desc = self.kvq.as_ref().expect("kvq").passes[slot].as_ref().expect("kvq slot").desc;
+                (desc.kq, desc.vq, desc.meta, desc.cap, desc.is_swa)
+            } else {
+                (std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null_mut(), 0, 0)
+            };
             let conv_scale = 1.0 / ((if is_swa { 1.0 } else { 2.0 }) * 4.0f32 + 1.0).sqrt();
             let ud = Box::leak(Box::new(QkvrPrepArgs {
                 state: unsafe { inkwell_ggml::ink_tensor_data(self.conv_state[slot].0) }.cast(),
-                kvpos: if qkvr_kvwrite { unsafe { inkwell_ggml::ink_tensor_data(kv_idx.0) }.cast() } else { std::ptr::null() },
+                kvpos: if qkvr_kvwrite { unsafe { inkwell_ggml::ink_tensor_data(kv_idx.0) }.cast() } else if qkvr_kvqwrite { unsafe { inkwell_ggml::ink_tensor_data(step.pos.0) }.cast() } else { std::ptr::null() },
                 kdst: if qkvr_kvwrite { unsafe { inkwell_ggml::ink_tensor_data(self.k_arena[slot].0) } } else { std::ptr::null_mut() },
                 vdst: if qkvr_kvwrite { unsafe { inkwell_ggml::ink_tensor_data(self.v_arena[slot].0) } } else { std::ptr::null_mut() },
+                kvq_kq,
+                kvq_vq,
+                kvq_meta,
+                kvq_cap,
+                kvq_is_swa,
                 kvcap: if qkvr_kvwrite { t::ne(self.k_arena[slot], 1) as i32 } else { 0 },
                 k_region_off: 0,
                 v_region_off: gqa as i32,
@@ -3454,8 +3482,8 @@ impl Runner {
                 sink_pos,
                 sink_nkv,
                 sink_bias_off: if qkvr_sink { qkvr_total as i32 } else { 0 },
-                sink_ystride: n_kv as i32,
-                sink_nkv_static: n_kv as i32,
+                sink_ystride: sink_rows as i32,
+                sink_nkv_static: sink_rows as i32,
                 sink_ncols2,
                 sink_mode,
                 sink_swa: self.swa as i32,
@@ -3463,9 +3491,10 @@ impl Runner {
             }));
             let packed = Ptr(unsafe { inkwell_ggml::custom_4d(c.0, F32, [total, 1, 1, 1], &mut args,
                 qkvr_prep_cb as usize, (ud as *mut QkvrPrepArgs).cast()) });
+            qkvr_packed = Some(packed);
             if qkvr_sink {
                 qkvr_bias = Some(t::reshape4(c,
-                    t::view1(c, packed, bias_len, qkvr_total * 4), n_kv, 1, nh, 1));
+                    t::view1(c, packed, bias_len, qkvr_total * 4), sink_rows, 1, nh, 1));
             }
             let koff = hd * nh * 4;
             let voff = koff + hd * hkv * 4;
@@ -3510,8 +3539,12 @@ impl Runner {
         // device scalar; the fallback keeps master's 64-token padded shapes.
         let direct_kvwrite = qkvr_fused && qkvr_kvwrite;
         let (k_upd, v_upd, kvq_dep) = if use_kvq {
-            let dep = self.kvq_append_op(c, k, v, step.pos, slot);
-            (Ptr(std::ptr::null_mut()), Ptr(std::ptr::null_mut()), Some(dep))
+            if qkvr_fused && qkvr_kvqwrite {
+                (Ptr(std::ptr::null_mut()), Ptr(std::ptr::null_mut()), qkvr_packed)
+            } else {
+                let dep = self.kvq_append_op(c, k, v, step.pos, slot);
+                (Ptr(std::ptr::null_mut()), Ptr(std::ptr::null_mut()), Some(dep))
+            }
         } else if direct_kvwrite {
             (self.k_arena[slot], self.v_arena[slot], None)
         } else {
