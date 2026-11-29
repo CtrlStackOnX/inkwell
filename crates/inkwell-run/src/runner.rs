@@ -1190,8 +1190,8 @@ fn plan_dynamic_expert_placement(
 }
 
 /// Distribute `budget_mib` across streamed (`!on_dev`) layers weighted by
-/// per-token visits (3x for loop layers 6..18, 1x for outer layers), aligned to
-/// 4 MiB granules and capped at each layer's usable kslot limit (`kmax <= 64`).
+/// per-token visits and layer size, aligned to 4 MiB granules and capped at
+/// each layer's usable kslot limit (`kmax <= 64`).
 fn plan_dynamic_cache_mb(
     on_dev: &[bool; 24],
     totals: &[usize; 24],
@@ -1211,13 +1211,21 @@ fn plan_dynamic_cache_mb(
         }
         // kslot claimed mask is u64 (at most 64 resident experts per layer).
         let max_kslot_bytes = 64usize.saturating_mul(3).saturating_mul(max_slots[il]);
-        let cap_mib = (totals[il].min(max_kslot_bytes) >> 20) & !3usize;
+        let est_64_bytes = totals[il].saturating_mul(9) / 16;
+        let cap_mib = (totals[il].min(max_kslot_bytes).min(est_64_bytes) >> 20) & !3usize;
         if cap_mib == 0 {
             continue;
         }
         caps[il] = cap_mib;
-        weights[il] = if (6..18).contains(&il) { 3 } else { 1 };
-        total_w += weights[il];
+        let visit_weight = if (6..18).contains(&il) {
+            20usize
+        } else if il < 6 {
+            13usize
+        } else {
+            10usize
+        };
+        weights[il] = visit_weight.saturating_mul((totals[il] >> 20).max(1));
+        total_w = total_w.saturating_add(weights[il]);
     }
     if total_w == 0 {
         return (0, out);
@@ -1839,6 +1847,12 @@ impl Runner {
             full_bytes + swa_bytes + conv_bytes
         };
         let mut dynamic_cache_reserve_bytes = 0usize;
+        let long_ctx_6gb_joint = is_6gb_profile
+            && max_ctx >= 32768
+            && std::env::var_os("INKWELL_NO_JOINTPLACE").is_none()
+            && std::env::var("INKWELL_DEV_LAYERS").is_err()
+            && std::env::var("INKWELL_DEV_EXPERT_MB").is_err()
+            && std::env::var_os("INKWELL_NO_LONG_JOINT").is_none();
         let place_plan: Option<Vec<bool>> = if std::env::var_os("INKWELL_PLACE_INDEX").is_some() {
             None
         } else {
@@ -1849,7 +1863,9 @@ impl Runner {
                 && std::env::var_os("INKWELL_NO_JOINTPLACE").is_none()
                 && std::env::var("INKWELL_DEV_LAYERS").is_err()
                 && std::env::var("INKWELL_DEV_EXPERT_MB").is_err();
-            if joint_default {
+            if long_ctx_6gb_joint {
+                for il in [6usize, 12] { plan[il] = true; }
+            } else if joint_default {
                 // Joint placement/cache optimum replayed on the short-context
                 // routing trace: keeping these layers resident frees more cache
                 // bytes than it costs, and lowers miss traffic by ~13% without reducing resident expert bytes.
@@ -1910,7 +1926,7 @@ impl Runner {
             Some(plan)
         };
 
-        let joint_place_active = is_6gb_profile && place_plan.as_ref().map_or(false, |p| {
+        let joint_place_active = !long_ctx_6gb_joint && is_6gb_profile && place_plan.as_ref().map_or(false, |p| {
             [3usize, 6, 7, 8, 10, 11, 12, 14, 16, 17].iter().all(|&i| p[i])
                 && std::env::var_os("INKWELL_NO_JOINTPLACE").is_none()
                 && std::env::var("INKWELL_DEV_LAYERS").is_err()
@@ -2457,7 +2473,9 @@ impl Runner {
             } else if is_6gb_profile {
                 let res = std::env::var("INKWELL_RUNTIME_RESERVE_MB").ok()
                     .and_then(|v| v.parse().ok()).unwrap_or(56);
-                (5080usize, res)
+                let headroom_mib = if max_ctx > 8192 { 360usize } else { 240usize };
+                let cap = (vram_baseline_free >> 20).saturating_sub(headroom_mib).min(5080);
+                (cap, res)
             } else {
                 // Dynamic GPU-agnostic cap for > 6 GiB VRAM: size directly from
                 // remaining free VRAM after dense weights, resident experts, KV
@@ -2476,7 +2494,7 @@ impl Runner {
                 .saturating_sub(reserve_bytes) >> 20;
             let dyn_table: [usize; 24];
             let (table_mib, table): (usize, &[usize; 24]) = if vramcap && budgeted {
-                if !is_6gb_profile && explicit_cap_mib.is_none() {
+                if (!is_6gb_profile && explicit_cap_mib.is_none()) || long_ctx_6gb_joint {
                     let mut on_dev_mask = [false; 24];
                     let mut max_slots = [0usize; 24];
                     for a in &moe_args_exl3 {
@@ -6894,8 +6912,8 @@ mod vram_plan_tests {
     fn dynamic_cache_distributes_by_visit_weight_and_respects_caps() {
         let mut on_dev = [true; 24];
         on_dev[0] = false;
-        on_dev[9] = false;  // loop layer (3x weight)
-        on_dev[15] = false; // loop layer (3x weight)
+        on_dev[9] = false;  // loop layer
+        on_dev[15] = false; // loop layer
         on_dev[23] = false;
         let totals = [300usize << 20; 24];
         let max_slots = [1usize << 20; 24]; // 64*3*1MiB = 192 MiB cap per layer
@@ -6908,5 +6926,32 @@ mod vram_plan_tests {
             assert_eq!(tbl[il] % 4, 0, "granule alignment");
             assert!(tbl[il] <= 192, "kslot u64 cap");
         }
+    }
+
+    #[test]
+    fn dynamic_cache_long_ctx_joint_streams_all_layers() {
+        let mut on_dev = [false; 24];
+        on_dev[6] = true;
+        on_dev[12] = true;
+        let totals_mib: [usize; 24] = [
+            220, 210, 197, 230, 215, 225, 300, 310, 290, 280, 305, 320,
+            315, 300, 330, 340, 360, 360, 260, 250, 240, 255, 245, 235,
+        ];
+        let totals = totals_mib.map(|mib| mib << 20);
+        let max_slots = [2usize << 20; 24];
+        let (sum, tbl) = plan_dynamic_cache_mb(&on_dev, &totals, &max_slots, 2660);
+        assert!(sum <= 2660, "cache allocation exceeds budget: {sum}");
+        for il in 0..24 {
+            assert_eq!(tbl[il] % 4, 0, "granule alignment");
+            if on_dev[il] {
+                assert_eq!(tbl[il], 0, "on_dev layer L{il} should get 0 cache");
+            } else {
+                assert!(tbl[il] > 0, "streamed layer L{il} should get cache: {tbl:?}");
+            }
+        }
+        let min_loop = (6..18).filter(|&il| !on_dev[il]).map(|il| tbl[il]).min().unwrap();
+        let max_tail = (18..24).map(|il| tbl[il]).max().unwrap();
+        assert!(min_loop > max_tail, "streamed loop layers should outweigh tail layers: {tbl:?}");
+        assert!(tbl[17] > tbl[8], "larger loop layers should receive more cache: {tbl:?}");
     }
 }
