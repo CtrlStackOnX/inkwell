@@ -3185,7 +3185,7 @@ union PfK8V4FastTile {
 // bytes, and the PV loop reads V4 nibbles directly instead of materializing
 // an FP16 V tile.  Q is quantized once per GQA query head with one absmax
 // scale for each 64-dimensional K scale group.
-extern "C" __global__ void __launch_bounds__(128, 2) inkwell_flash_prefill_gqa3_k8v4_fast(
+extern "C" __global__ void __launch_bounds__(128, 3) inkwell_flash_prefill_gqa3_k8v4_fast(
         const float* __restrict__ Q, const float* __restrict__ r,
         const float* __restrict__ rel_w, const float* __restrict__ sinks,
         float* __restrict__ out, int C, int pos0, int swa_win, float scale,
@@ -3201,14 +3201,14 @@ extern "C" __global__ void __launch_bounds__(128, 2) inkwell_flash_prefill_gqa3_
     __shared__ PfK8V4FastTile kv;
     __shared__ float S[32][33];
     __shared__ float Mstate[32], Lstate[32], Alpha[32], Sinks[32];
+    __shared__ __align__(16) float Rs[32][16];
 
     const size_t k8_kbase = (size_t)hk * qslot.cap * 128;
     const size_t k8_vbase = (size_t)hk * qslot.cap * 64;
     const size_t k8_mbase = (size_t)hk * qslot.cap * 12;
-    const int tx = tid & 15;          // PV: 16 strided column groups
+    const int tx = tid & 15;          // PV: 16 contiguous eight-dimension groups
     const int ty = tid >> 4;          // PV: 8 groups of 4 query rows
-    const int vsl0 = tx >> 3;
-    const int vshift = 4 * (tx & 7);
+    const int vgrp = tx >> 3;
 
     const int max_qpos = pos0 + min(q0 + BQ - 1, C - 1);
     const int min_kpos = (swa_win > 0) ? max(0, pos0 + q0 - swa_win + 1) : 0;
@@ -3251,6 +3251,9 @@ extern "C" __global__ void __launch_bounds__(128, 2) inkwell_flash_prefill_gqa3_
                     pf_quant_i8(x.x, inv), pf_quant_i8(x.y, inv),
                     pf_quant_i8(x.z, inv), pf_quant_i8(x.w, inv));
             }
+            const float4 rv = qvalid ? *(const float4*)(r + ((size_t)gq * 24 + h) * 16 + part * 4) :
+                make_float4(0.f, 0.f, 0.f, 0.f);
+            *(float4*)&Rs[qr][part * 4] = rv;
         }
         __syncthreads();
 
@@ -3363,19 +3366,6 @@ extern "C" __global__ void __launch_bounds__(128, 2) inkwell_flash_prefill_gqa3_
                         S[qr][kc] = live ? -snk : -1e30f;
                     }
                 } else {
-                    float rv[16];
-                    if (gq < C) {
-                        const float* rp = r + ((size_t)gq * 24 + h) * 16;
-#pragma unroll
-                        for (int z4 = 0; z4 < 4; ++z4) {
-                            const float4 v = *(const float4*)(rp + z4 * 4);
-                            rv[z4 * 4] = v.x; rv[z4 * 4 + 1] = v.y;
-                            rv[z4 * 4 + 2] = v.z; rv[z4 * 4 + 3] = v.w;
-                        }
-                    } else {
-#pragma unroll
-                        for (int z = 0; z < 16; ++z) rv[z] = 0.f;
-                    }
 #pragma unroll 1
                     for (int jj = 0; jj < 8; ++jj) {
                         const int kc = kb + jj;
@@ -3391,10 +3381,10 @@ extern "C" __global__ void __launch_bounds__(128, 2) inkwell_flash_prefill_gqa3_
 #pragma unroll
                         for (int z4 = 0; z4 < 4; ++z4) {
                             const float4 v = *(const float4*)(rw + z4 * 4);
-                            rd = fmaf(rv[z4 * 4], v.x, rd);
-                            rd = fmaf(rv[z4 * 4 + 1], v.y, rd);
-                            rd = fmaf(rv[z4 * 4 + 2], v.z, rd);
-                            rd = fmaf(rv[z4 * 4 + 3], v.w, rd);
+                            rd = fmaf(Rs[qr][z4 * 4], v.x, rd);
+                            rd = fmaf(Rs[qr][z4 * 4 + 1], v.y, rd);
+                            rd = fmaf(Rs[qr][z4 * 4 + 2], v.z, rd);
+                            rd = fmaf(Rs[qr][z4 * 4 + 3], v.w, rd);
                         }
                         if (live) b = rd - snk;
                         S[qr][kc] = b;
@@ -3442,24 +3432,40 @@ extern "C" __global__ void __launch_bounds__(128, 2) inkwell_flash_prefill_gqa3_
             }
             __syncthreads();
 
-            // One thread per query row updates the flash-softmax state and
-            // rewrites S in place as probabilities.  Row order is fixed.
-            if (tid < BQ) {
-                const int qr = tid;
+            // Four threads per query row update the flash-softmax state and
+            // rewrite S in place as probabilities.
+            {
+                const int qr = tid >> 2;
+                const int lane4 = tid & 3;
+                const int kb = lane4 * 8;
                 float mx = -1e30f;
-                for (int kk = 0; kk < kcnt; ++kk) mx = fmaxf(mx, S[qr][kk]);
+#pragma unroll
+                for (int jj = 0; jj < 8; ++jj) {
+                    const int kk = kb + jj;
+                    if (kk < kcnt) mx = fmaxf(mx, S[qr][kk]);
+                }
+                mx = fmaxf(mx, __shfl_xor_sync(0xffffffffu, mx, 1));
+                mx = fmaxf(mx, __shfl_xor_sync(0xffffffffu, mx, 2));
                 const float mn = fmaxf(Mstate[qr], mx);
                 const float alpha = __expf(Mstate[qr] - mn);
                 float sum = 0.f;
-                for (int kk = 0; kk < kcnt; ++kk) {
-                    const float sc = S[qr][kk];
-                    const float p = (sc > -1e29f) ? __expf(sc - mn) : 0.f;
-                    S[qr][kk] = p;
-                    sum += p;
+#pragma unroll
+                for (int jj = 0; jj < 8; ++jj) {
+                    const int kk = kb + jj;
+                    if (kk < kcnt) {
+                        const float sc = S[qr][kk];
+                        const float p = (sc > -1e29f) ? __expf(sc - mn) : 0.f;
+                        S[qr][kk] = p;
+                        sum += p;
+                    }
                 }
-                Lstate[qr] = Lstate[qr] * alpha + sum;
-                Mstate[qr] = mn;
-                Alpha[qr] = alpha;
+                sum += __shfl_xor_sync(0xffffffffu, sum, 1);
+                sum += __shfl_xor_sync(0xffffffffu, sum, 2);
+                if (lane4 == 0) {
+                    Lstate[qr] = Lstate[qr] * alpha + sum;
+                    Mstate[qr] = mn;
+                    Alpha[qr] = alpha;
+                }
             }
             __syncthreads();
 
@@ -3471,42 +3477,30 @@ extern "C" __global__ void __launch_bounds__(128, 2) inkwell_flash_prefill_gqa3_
 #pragma unroll
                 for (int j = 0; j < 8; ++j) acc[i][j] *= al;
             }
-            float pmn0[4] = {0.f, 0.f, 0.f, 0.f};
-            float pmn1[4] = {0.f, 0.f, 0.f, 0.f};
+            float pmn[4] = {0.f, 0.f, 0.f, 0.f};
             for (int kr = 0; kr < kcnt; ++kr) {
-                const float vsc0 = kv.v4.Vsc[kr][0], vsc1 = kv.v4.Vsc[kr][1];
-                const float vmn0 = kv.v4.Vmn[kr][0], vmn1 = kv.v4.Vmn[kr][1];
-                float psc0[4], psc1[4];
+                const float vsc = kv.v4.Vsc[kr][vgrp];
+                const float vmn = kv.v4.Vmn[kr][vgrp];
+                const uint32_t vw = kv.v4.V4s[kr][tx];
+                float psc[4];
 #pragma unroll
                 for (int i = 0; i < 4; ++i) {
                     const float p = S[ty * 4 + i][kr];
-                    psc0[i] = p * vsc0;
-                    psc1[i] = p * vsc1;
-                    pmn0[i] = fmaf(p, vmn0, pmn0[i]);
-                    pmn1[i] = fmaf(p, vmn1, pmn1[i]);
+                    psc[i] = p * vsc;
+                    pmn[i] = fmaf(p, vmn, pmn[i]);
                 }
 #pragma unroll
-                for (int j = 0; j < 4; ++j) {
-                    const float vf = (float)((kv.v4.V4s[kr][vsl0 + 2 * j] >> vshift) & 15u);
+                for (int j = 0; j < 8; ++j) {
+                    const float vf = (float)((vw >> (4 * j)) & 15u);
 #pragma unroll
                     for (int i = 0; i < 4; ++i)
-                        acc[i][j] = fmaf(psc0[i], vf, acc[i][j]);
-                }
-#pragma unroll
-                for (int j = 4; j < 8; ++j) {
-                    const float vf = (float)((kv.v4.V4s[kr][vsl0 + 2 * j] >> vshift) & 15u);
-#pragma unroll
-                    for (int i = 0; i < 4; ++i)
-                        acc[i][j] = fmaf(psc1[i], vf, acc[i][j]);
+                        acc[i][j] = fmaf(psc[i], vf, acc[i][j]);
                 }
             }
 #pragma unroll
-            for (int i = 0; i < 4; ++i) {
+            for (int i = 0; i < 4; ++i)
 #pragma unroll
-                for (int j = 0; j < 4; ++j) acc[i][j] += pmn0[i];
-#pragma unroll
-                for (int j = 4; j < 8; ++j) acc[i][j] += pmn1[i];
-            }
+                for (int j = 0; j < 8; ++j) acc[i][j] += pmn[i];
             __syncthreads();
         }
 
@@ -3517,8 +3511,10 @@ extern "C" __global__ void __launch_bounds__(128, 2) inkwell_flash_prefill_gqa3_
             if (gq < C) {
                 const float inv = 1.f / Lstate[qr];
                 float* dst = out + ((size_t)gq * 24 + h) * 128;
-#pragma unroll
-                for (int j = 0; j < 8; ++j) dst[tx + 16 * j] = acc[i][j] * inv;
+                *(float4*)(dst + tx * 8) = make_float4(
+                    acc[i][0] * inv, acc[i][1] * inv, acc[i][2] * inv, acc[i][3] * inv);
+                *(float4*)(dst + tx * 8 + 4) = make_float4(
+                    acc[i][4] * inv, acc[i][5] * inv, acc[i][6] * inv, acc[i][7] * inv);
             }
         }
         __syncthreads();
