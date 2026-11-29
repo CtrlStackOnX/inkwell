@@ -140,26 +140,54 @@ fn atomic_swap_current(root: &Path, target_rel: &Path) -> Result<(), String> {
     Ok(())
 }
 
-fn write_wrapper(root: &Path) -> Result<(), String> {
-    let wrapper = bin_wrapper_path()?;
-    if let Some(parent) = wrapper.parent() {
-        fs::create_dir_all(parent)
-            .map_err(|e| format!("failed to create {}: {e}", parent.display()))?;
-    }
+fn wrapper_script(root: &Path) -> String {
     let root_s = sh_quote(&root.join("current").to_string_lossy());
-    let script = format!(
+    format!(
         "#!/usr/bin/env sh\n\
          set -eu\n\
          ROOT={root_s}\n\
          CUDA_LIB=\"\"\n\
-         for d in \"${{INKWELL_CUDA_HOME:-}}/lib64\" \"${{CUDA_HOME:-}}/lib64\" \"$HOME/lfm-gtx1060-bench/cuda-12.6/lib64\" /usr/local/cuda/lib64 /opt/cuda/lib64; do\n\
-           if [ -f \"$d/libcudart.so.12\" ]; then CUDA_LIB=\"$d\"; break; fi\n\
+         try_cuda_dir() {{\n\
+           if [ -z \"$CUDA_LIB\" ] && [ -n \"$1\" ] && [ -f \"$1/libcudart.so.12\" ]; then\n\
+             CUDA_LIB=\"$1\"\n\
+           fi\n\
+         }}\n\
+         if [ -n \"${{INKWELL_CUDA_HOME:-}}\" ]; then\n\
+           try_cuda_dir \"$INKWELL_CUDA_HOME/lib64\"\n\
+           try_cuda_dir \"$INKWELL_CUDA_HOME/targets/x86_64-linux/lib\"\n\
+           try_cuda_dir \"$INKWELL_CUDA_HOME\"\n\
+         fi\n\
+         if [ -n \"${{CUDA_HOME:-}}\" ]; then\n\
+           try_cuda_dir \"$CUDA_HOME/lib64\"\n\
+           try_cuda_dir \"$CUDA_HOME/targets/x86_64-linux/lib\"\n\
+           try_cuda_dir \"$CUDA_HOME\"\n\
+         fi\n\
+         for d in \\\n\
+           /usr/local/cuda/lib64 \\\n\
+           /usr/local/cuda/targets/x86_64-linux/lib \\\n\
+           /usr/local/cuda-12*/lib64 \\\n\
+           /usr/local/cuda-12*/targets/x86_64-linux/lib \\\n\
+           /opt/cuda/lib64 \\\n\
+           /opt/cuda/targets/x86_64-linux/lib\n\
+         do\n\
+           try_cuda_dir \"$d\"\n\
          done\n\
+         if [ -n \"${{HOME:-}}\" ]; then\n\
+           try_cuda_dir \"$HOME/lfm-gtx1060-bench/cuda-12.6/lib64\"\n\
+         fi\n\
          export LD_LIBRARY_PATH=\"$ROOT/lib${{CUDA_LIB:+:$CUDA_LIB}}${{LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}}\"\n\
          export GGML_PASCAL_GRAPHS=\"${{GGML_PASCAL_GRAPHS:-1}}\"\n\
          export INKWELL_PREFILL_CHUNK=\"${{INKWELL_PREFILL_CHUNK:-1024}}\"\n\
          exec \"$ROOT/inkwell\" \"$@\"\n"
-    );
+    )
+}
+
+fn write_wrapper_to(root: &Path, wrapper: &Path) -> Result<(), String> {
+    if let Some(parent) = wrapper.parent() {
+        fs::create_dir_all(parent)
+            .map_err(|e| format!("failed to create {}: {e}", parent.display()))?;
+    }
+    let script = wrapper_script(root);
     let tmp = wrapper.with_extension("tmp");
     fs::write(&tmp, script).map_err(|e| format!("failed to write wrapper: {e}"))?;
     #[cfg(unix)]
@@ -168,8 +196,48 @@ fn write_wrapper(root: &Path) -> Result<(), String> {
         fs::set_permissions(&tmp, fs::Permissions::from_mode(0o755))
             .map_err(|e| format!("failed to chmod wrapper: {e}"))?;
     }
-    fs::rename(&tmp, &wrapper).map_err(|e| format!("failed to install wrapper: {e}"))?;
+    fs::rename(&tmp, wrapper).map_err(|e| format!("failed to install wrapper: {e}"))?;
     Ok(())
+}
+
+fn write_wrapper(root: &Path) -> Result<PathBuf, String> {
+    let wrapper = bin_wrapper_path()?;
+    write_wrapper_to(root, &wrapper)?;
+    Ok(wrapper)
+}
+
+/// Ask the newly activated binary to write its own wrapper so updates pick up
+/// new launcher env defaults and CUDA search paths rather than stamping the
+/// old binary's template. Falls back to the current binary's template when the
+/// target release does not support `--refresh-wrapper` (e.g. rollback to v0.1.0).
+fn refresh_wrapper_to(root: &Path, wrapper: &Path) -> Result<(), String> {
+    let current = root.join("current");
+    let bin = current.join("inkwell");
+    let lib = current.join("lib");
+    let ld_path = match std::env::var_os("LD_LIBRARY_PATH") {
+        Some(existing) if !existing.is_empty() => {
+            let mut joined = lib.into_os_string();
+            joined.push(":");
+            joined.push(existing);
+            joined
+        }
+        _ => lib.into_os_string(),
+    };
+    if let Ok(output) = Command::new(&bin)
+        .args(["update", "--refresh-wrapper"])
+        .env("LD_LIBRARY_PATH", ld_path)
+        .output()
+    {
+        if output.status.success() {
+            return Ok(());
+        }
+    }
+    write_wrapper_to(root, wrapper)
+}
+
+fn refresh_wrapper(root: &Path) -> Result<(), String> {
+    let wrapper = bin_wrapper_path()?;
+    refresh_wrapper_to(root, &wrapper)
 }
 
 fn rollback(root: &Path) -> Result<(), String> {
@@ -202,6 +270,7 @@ fn rollback(root: &Path) -> Result<(), String> {
         return Err("no previous version installed to roll back to".to_owned());
     };
     atomic_swap_current(root, &PathBuf::from("versions").join(prev))?;
+    refresh_wrapper(root)?;
     println!("Rolled back inkwell to {prev}.");
     Ok(())
 }
@@ -236,16 +305,18 @@ fn prune_old_versions(root: &Path, keep_tag: &str) {
     }
 }
 
-/// Entry point for `inkwell update [--check | --rollback | --version <tag>]`.
+/// Entry point for `inkwell update [--check | --rollback | --refresh-wrapper | --version <tag>]`.
 pub fn run_update(mut args: std::vec::IntoIter<String>) -> Result<(), String> {
     let mut check_only = false;
     let mut do_rollback = false;
+    let mut refresh_only = false;
     let mut target_tag: Option<String> = None;
 
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "--check" => check_only = true,
             "--rollback" => do_rollback = true,
+            "--refresh-wrapper" => refresh_only = true,
             "--version" => {
                 let v = args
                     .next()
@@ -258,12 +329,13 @@ pub fn run_update(mut args: std::vec::IntoIter<String>) -> Result<(), String> {
             }
             "-h" | "--help" => {
                 println!(
-                    "Usage: inkwell update [--check | --rollback | --version <tag>]\n\
+                    "Usage: inkwell update [--check | --rollback | --refresh-wrapper | --version <tag>]\n\
                      \n\
                      Options:\n\
                        --check            Check for a newer release without installing\n\
                        --rollback         Switch back to the previously installed version\n\
-                       --version <tag>    Install a specific release tag (e.g. v0.1.0)"
+                       --refresh-wrapper  Rewrite ~/.local/bin/inkwell for the active version\n\
+                       --version <tag>    Install a specific release tag (e.g. v0.1.2)"
                 );
                 return Ok(());
             }
@@ -272,6 +344,11 @@ pub fn run_update(mut args: std::vec::IntoIter<String>) -> Result<(), String> {
     }
 
     let root = data_root()?;
+    if refresh_only {
+        let wrapper = write_wrapper(&root)?;
+        println!("Refreshed inkwell wrapper ({}).", wrapper.display());
+        return Ok(());
+    }
     if do_rollback {
         return rollback(&root);
     }
@@ -354,7 +431,7 @@ pub fn run_update(mut args: std::vec::IntoIter<String>) -> Result<(), String> {
     let _ = fs::remove_dir_all(&backup_dest);
 
     atomic_swap_current(&root, &PathBuf::from("versions").join(&tag))?;
-    write_wrapper(&root)?;
+    refresh_wrapper(&root)?;
     let _ = fs::remove_dir_all(&staging);
     prune_old_versions(&root, &tag);
 
@@ -364,7 +441,10 @@ pub fn run_update(mut args: std::vec::IntoIter<String>) -> Result<(), String> {
 
 #[cfg(test)]
 mod tests {
-    use super::{sh_quote, validate_tag};
+    use super::{refresh_wrapper_to, sh_quote, validate_tag, wrapper_script};
+    use std::fs;
+    use std::path::PathBuf;
+    use std::process::Command;
 
     #[test]
     fn validate_tag_rejects_path_separators() {
@@ -378,5 +458,158 @@ mod tests {
     fn shell_quote_escapes_single_quotes() {
         assert_eq!(sh_quote("/plain/path"), "'/plain/path'");
         assert_eq!(sh_quote("/a'b/c"), "'/a'\''b/c'");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn wrapper_resolves_cuda_lib_and_env_defaults() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let base = std::env::temp_dir().join(format!(
+            "inkwell-wrapper-test-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&base);
+        let root = base.join("data");
+        let current = root.join("current");
+        let cuda_space = base.join("cuda with space");
+        let cuda_lib = cuda_space.join("lib64");
+        let direct_lib = base.join("direct-cuda-lib");
+        fs::create_dir_all(&current).expect("create current dir");
+        fs::create_dir_all(&cuda_lib).expect("create cuda lib dir");
+        fs::create_dir_all(&direct_lib).expect("create direct cuda lib dir");
+        fs::write(cuda_lib.join("libcudart.so.12"), b"").expect("touch fake libcudart");
+        fs::write(direct_lib.join("libcudart.so.12"), b"").expect("touch direct libcudart");
+
+        let stub = current.join("inkwell");
+        fs::write(
+            &stub,
+            "#!/usr/bin/env sh\nprintf 'LD=%s\\nCHUNK=%s\\nGRAPHS=%s\\nARGS=%s\\n' \"$LD_LIBRARY_PATH\" \"$INKWELL_PREFILL_CHUNK\" \"$GGML_PASCAL_GRAPHS\" \"$*\"\n",
+        )
+        .expect("write stub binary");
+        fs::set_permissions(&stub, fs::Permissions::from_mode(0o755)).expect("chmod stub");
+
+        let wrapper = base.join("inkwell");
+        fs::write(&wrapper, wrapper_script(&root)).expect("write wrapper");
+        fs::set_permissions(&wrapper, fs::Permissions::from_mode(0o755)).expect("chmod wrapper");
+
+        // 1. INKWELL_CUDA_HOME with spaces resolves to <dir>/lib64.
+        let out = Command::new(&wrapper)
+            .arg("--version")
+            .env_clear()
+            .env("PATH", "/usr/bin:/bin")
+            .env("INKWELL_CUDA_HOME", &cuda_space)
+            .output()
+            .expect("run wrapper with spaced INKWELL_CUDA_HOME");
+        assert!(
+            out.status.success(),
+            "wrapper failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let expected_ld = format!(
+            "LD={}:{}",
+            current.join("lib").display(),
+            cuda_lib.display()
+        );
+        assert!(stdout.contains(&expected_ld), "unexpected stdout: {stdout}");
+        assert!(stdout.contains("CHUNK=1024\n"), "unexpected stdout: {stdout}");
+        assert!(stdout.contains("GRAPHS=1\n"), "unexpected stdout: {stdout}");
+        assert!(stdout.contains("ARGS=--version\n"), "unexpected stdout: {stdout}");
+
+        // 2. CUDA_HOME pointing directly at a directory containing libcudart.so.12 works.
+        let out2 = Command::new(&wrapper)
+            .env_clear()
+            .env("PATH", "/usr/bin:/bin")
+            .env("CUDA_HOME", &direct_lib)
+            .env("INKWELL_PREFILL_CHUNK", "512")
+            .output()
+            .expect("run wrapper with direct CUDA_HOME");
+        assert!(
+            out2.status.success(),
+            "wrapper failed: {}",
+            String::from_utf8_lossy(&out2.stderr)
+        );
+        let stdout2 = String::from_utf8_lossy(&out2.stdout);
+        let expected_ld2 = format!(
+            "LD={}:{}",
+            current.join("lib").display(),
+            direct_lib.display()
+        );
+        assert!(stdout2.contains(&expected_ld2), "unexpected stdout: {stdout2}");
+        assert!(stdout2.contains("CHUNK=512\n"), "unexpected stdout: {stdout2}");
+
+        // 3. Unset INKWELL_CUDA_HOME / CUDA_HOME / HOME never picks /lib64.
+        let out3 = Command::new(&wrapper)
+            .env_clear()
+            .env("PATH", "/usr/bin:/bin")
+            .output()
+            .expect("run wrapper with empty env");
+        assert!(
+            out3.status.success(),
+            "wrapper failed with empty env: {}",
+            String::from_utf8_lossy(&out3.stderr)
+        );
+        let stdout3 = String::from_utf8_lossy(&out3.stdout);
+        assert!(
+            !stdout3.contains(":/lib64"),
+            "wrapper must never fall back to /lib64: {stdout3}"
+        );
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn wrapper_script_never_probes_empty_prefix_lib64() {
+        let script = wrapper_script(&PathBuf::from("/opt/inkwell"));
+        assert!(!script.contains("\"${INKWELL_CUDA_HOME:-}/lib64\""));
+        assert!(!script.contains("\"${CUDA_HOME:-}/lib64\""));
+        assert!(script.contains("/usr/local/cuda-12*/lib64"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn refresh_wrapper_delegates_to_installed_binary_and_falls_back() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let base = std::env::temp_dir().join(format!(
+            "inkwell-refresh-test-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&base);
+        let root = base.join("data");
+        let current = root.join("current");
+        let wrapper = base.join("bin").join("inkwell");
+        fs::create_dir_all(&current).expect("create current dir");
+
+        // 1. Installed binary supports `--refresh-wrapper` -> its output wins.
+        let bin = current.join("inkwell");
+        fs::write(
+            &bin,
+            format!(
+                "#!/usr/bin/env sh\nmkdir -p {}\nprintf '# new-binary-wrapper %s\\n' \"$*\" > {}\n",
+                sh_quote(&wrapper.parent().expect("parent").to_string_lossy()),
+                sh_quote(&wrapper.to_string_lossy()),
+            ),
+        )
+        .expect("write delegating stub");
+        fs::set_permissions(&bin, fs::Permissions::from_mode(0o755)).expect("chmod stub");
+
+        refresh_wrapper_to(&root, &wrapper).expect("delegate refresh");
+        let content = fs::read_to_string(&wrapper).expect("read delegated wrapper");
+        assert_eq!(content, "# new-binary-wrapper update --refresh-wrapper\n");
+
+        // 2. Installed binary rejects `--refresh-wrapper` (old release) -> falls back to local template.
+        fs::write(&bin, "#!/usr/bin/env sh\nexit 2\n").expect("write failing stub");
+        fs::set_permissions(&bin, fs::Permissions::from_mode(0o755)).expect("chmod failing stub");
+
+        refresh_wrapper_to(&root, &wrapper).expect("fallback refresh");
+        let fallback = fs::read_to_string(&wrapper).expect("read fallback wrapper");
+        assert!(
+            fallback.contains("try_cuda_dir"),
+            "expected fallback wrapper template, got: {fallback}"
+        );
+
+        let _ = fs::remove_dir_all(&base);
     }
 }
