@@ -157,6 +157,7 @@ struct KvQPass {
     buf: inkwell_cuda::DevBuf,
     desc: inkwell_cuda::KvQSlot,
     bytes: usize,
+    mf_bytes: usize,
 }
 
 #[derive(Debug)]
@@ -201,7 +202,13 @@ impl KvQ {
         let qbytes = cap as usize * (krow + vrow + mrow);
         let hp_one = 8 * hp_cap as usize * 128 * 2;
         let total = qbytes + 2 * hp_one + 512;
-        let buf = inkwell_cuda::DevBuf::new_bytes(total);
+        let mf_enabled = std::env::var("INKWELL_KVQ_MF_TAU").ok()
+            .and_then(|v| v.parse::<f32>().ok()).unwrap_or(0.0) > 0.0
+            && !is_swa && fmt == KvFormat::K8V4 && cap >= 4096;
+        let mf_pages = if mf_enabled { cap / 16 } else { 0 };
+        let mf_bytes = if mf_enabled { mf_pages as usize * (1024 + 512 + 96) } else { 0 };
+        let mf_off = if mf_enabled { (total + 255) & !255 } else { total };
+        let buf = inkwell_cuda::DevBuf::new_bytes(mf_off + mf_bytes);
         buf.zero();
         let base = buf.dev_ptr() as usize;
         let mut off = 0usize;
@@ -212,11 +219,18 @@ impl KvQ {
         let khp = base + off; off += hp_one;
         off = (off + 255) & !255;
         let vhp = base + off;
-        Box::new(KvQPass { buf, bytes: total, desc: inkwell_cuda::KvQSlot {
+        let mf_k = base + mf_off;
+        let mf_v = mf_k + mf_pages as usize * 1024;
+        let mf_m = mf_v + mf_pages as usize * 512;
+        Box::new(KvQPass { buf, bytes: total, mf_bytes, desc: inkwell_cuda::KvQSlot {
             kq: kq as *mut u8, vq: vq as *mut u8, meta: if mrow == 0 { std::ptr::null_mut() } else { meta as *mut u8 },
             khp: if hp_cap == 0 { std::ptr::null_mut() } else { khp as *mut u8 }, vhp: if hp_cap == 0 { std::ptr::null_mut() } else { vhp as *mut u8 },
             cap: cap as i32, hp_cap, swa: swa as i32, sinks, local, is_swa: i32::from(is_swa), fmt: fmt.code(),
             krow: krow as i32, vrow: vrow as i32, mrow: mrow as i32,
+            mf_k: if mf_enabled { mf_k as *mut u8 } else { std::ptr::null_mut() },
+            mf_v: if mf_enabled { mf_v as *mut u8 } else { std::ptr::null_mut() },
+            mf_m: if mf_enabled { mf_m as *mut u8 } else { std::ptr::null_mut() },
+            mf_pages: mf_pages as i32,
         }})
     }
 
@@ -229,7 +243,7 @@ impl KvQ {
                 let p = Self::new_pass(fmt, cap, is_swa, sinks, local, if is_swa { cap } else { 0 });
                 let (kr, vr, mr) = fmt.rows();
                 quant_bytes += cap as usize * (kr + vr + mr);
-                hp_bytes += p.bytes - cap as usize * (kr + vr + mr);
+                hp_bytes += p.bytes - cap as usize * (kr + vr + mr) + p.mf_bytes;
                 passes.push(Some(p));
             } else { passes.push(None); }
         }
@@ -5086,8 +5100,22 @@ impl Runner {
         }
     }
 
-    /// Load state written by [`Runner::save_state`].
-    pub fn load_state(&self, path: &str) {
+    fn build_kvq_mf_summaries(&self, pos: i64) {
+        if let Some(q) = self.kvq.as_ref() {
+            for pass in q.passes.iter().flatten() {
+                if pass.desc.mf_pages > 0 {
+                    let n_pages = (pos / 16).clamp(0, i64::from(pass.desc.mf_pages)) as i32;
+                    if n_pages > 0 {
+                        unsafe { inkwell_cuda::kvq_build_mf_summary_async(&pass.desc, 0, n_pages) };
+                    }
+                }
+            }
+        }
+    }
+
+    /// Load state written by [`Runner::save_state`]. `pos` is the next decode
+    /// position, equal to the number of tokens already present in the cache.
+    pub fn load_state(&self, path: &str, pos: i64) {
         let tensors: Vec<Ptr> = self.k_arena.iter().chain(self.v_arena.iter()).chain(self.conv_state.iter())
             .copied().filter(|x| !x.is_null()).collect();
         let qpasses: Vec<&KvQPass> = self.kvq.as_ref().map_or_else(Vec::new, |q| q.passes.iter().flatten().map(|p| &**p).collect());
@@ -5120,7 +5148,10 @@ impl Runner {
             let mut v = vec![0u8; n];
             f.read_exact(&mut v).expect("read quantized state");
             unsafe { inkwell_cuda::memcpy_h2d_async(q.buf.dev_ptr(), v.as_ptr().cast(), n) };
+            inkwell_cuda::DevBuf::sync();
         }
+        self.build_kvq_mf_summaries(pos);
+        inkwell_cuda::DevBuf::sync();
     }
 
     /// Verify forward: run `ids[NT]` at positions `pos..pos+NT` through the full
@@ -6403,6 +6434,13 @@ impl Runner {
                         snap_start, snap_len, cap as i32, swa, pos0 as i32 - 1);
                 }
                 inkwell_cuda::kvq_write_batch_async(a.ptr("kout").cast_const(), a.ptr("vout").cast_const(), qdesc, c as i32, pos0 as i32);
+                if pass.desc.mf_pages > 0 {
+                    let page0 = (pos0 / 16) as i32;
+                    let page1 = ((pos0 + c as i64) / 16).min(i64::from(pass.desc.mf_pages)) as i32;
+                    if page1 > page0 {
+                        inkwell_cuda::kvq_build_mf_summary_async(qdesc, page0, page1 - page0);
+                    }
+                }
                 assert!(!(a.exact_attn_ws.is_some() && pf_exact_attn_enabled()), "quantized KV does not yet support INKWELL_PF_EXACT_ATTN");
                 inkwell_cuda::flash_prefill_gqa3_snap_kvq_async(qdesc, q.cast_const(), r.cast_const(),
                     a.ptr("rel").cast_const(), a.ptr("sink").cast_const(), a.ptr("attn"), c as i32, pos0 as i32,

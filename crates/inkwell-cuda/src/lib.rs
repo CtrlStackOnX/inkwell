@@ -68,6 +68,10 @@ pub struct KvQSlot {
     pub krow: i32,
     pub vrow: i32,
     pub mrow: i32,
+    pub mf_k: *mut u8,
+    pub mf_v: *mut u8,
+    pub mf_m: *mut u8,
+    pub mf_pages: i32,
 }
 
 #[repr(C)]
@@ -97,6 +101,7 @@ extern "C" {
     fn ink_launch_attn_decode_dyn(K: *const c_void, V: *const c_void, Q: *const f32, bias: *const f32, mask: *const f32, out: *mut f32, nh: i64, hkv: i64, d_nkv: *const i32, hd: i64, cap: i64, k_s1: i64, k_s2: i64, v_s1: i64, v_s2: i64, q_s2: i64, b_s2: i64, scale: f32, kv16: i32, use_split: i32, allow_gqa: i32, chunk_len: i32, split_min: i64, stream: *mut c_void);
     fn ink_launch_kvq_append(kcur: *const f32, vcur: *const f32, pos: *const i32, slot: *const KvQSlot, dep: *mut f32, stream: *mut c_void);
     fn ink_launch_kvq_write_batch(k: *const f32, v: *const f32, slot: *const KvQSlot, c: i32, pos0: i32, stream: *mut c_void);
+    fn ink_launch_kvq_build_mf_summary(slot: *const KvQSlot, page0: i32, n_pages: i32, stream: *mut c_void);
     fn ink_launch_attn_kvq_dyn(slot: *const KvQSlot, pos: *const i32, d_nkv: *const i32, q: *const c_void, bias: *const c_void, mask: *const c_void, out: *mut c_void, nh: i64, cap: i64, q_s2: i64, b_s2: i64, scale: f32, chunk_len: i32, mask_zero: i32, bias_mode: i32, swa: i32, rel_extent: i32, stream: *mut c_void) -> i32;
     fn ink_launch_mmvq_iq2_s_moe_i8(wp: *const *const c_void, x: *const f32, y: *mut f32, nrows: i64, ncols: i64, x_stride: i64, nslots: i32, stream: *mut c_void);
     fn ink_launch_mmvq_iq2_xs_moe_i8(wp: *const *const c_void, x: *const f32, y: *mut f32, nrows: i64, ncols: i64, x_stride: i64, nslots: i32, stream: *mut c_void);
@@ -753,6 +758,14 @@ pub unsafe fn kvq_append_async(kcur: *const f32, vcur: *const f32, pos: *const i
 /// Device pointers must remain live for the stream operation.
 pub unsafe fn kvq_write_batch_async(k: *const f32, v: *const f32, slot: *const KvQSlot, c: i32, pos0: i32) {
     unsafe { ink_launch_kvq_write_batch(k, v, slot, c, pos0, stream()) };
+}
+
+/// Build mean-field page summaries for a quantized KV cache pass.
+///
+/// # Safety
+/// Device pointers must remain live for the stream operation.
+pub unsafe fn kvq_build_mf_summary_async(slot: *const KvQSlot, page0: i32, n_pages: i32) {
+    unsafe { ink_launch_kvq_build_mf_summary(slot, page0, n_pages, stream()) };
 }
 
 /// Dynamic-n_kv split-K decode attention over quantized KV.

@@ -5,6 +5,7 @@
 #include <cstdio>
 #include <cstdint>
 #include <cstring>
+#include <cstdlib>
 #include <time.h>
 #include <cuda.h>
 #include <cuda_runtime.h>
@@ -1789,6 +1790,7 @@ __global__ void inkwell_attn_decode_gqa3_exact(const void* __restrict__ K, const
 // heads sharing one KV head. Partials are [m, l, acc(hd)] per (chunk, q head);
 // the reduce kernel adds the same zero-logit sink as the single-block kernel.
 #define INKWELL_ATTN_MAX_SPLIT 512
+#define INKWELL_KVQ_MF_CHUNK_MULT 8
 
 // Keep the fixed split grid inside the partials table.  A user-supplied small
 // chunk length otherwise makes the split launcher fail at long context and the
@@ -2466,13 +2468,18 @@ __global__ void inkwell_attn_decode_splitw_dyn(const void* __restrict__ K, const
 }
 
 __global__ void inkwell_attn_decode_reduce_dyn(const float* __restrict__ part, const float* __restrict__ mask,
-                                           float* __restrict__ out, int nh, const int* __restrict__ d_nkv, int hd, int chunk_len) {
+                                           float* __restrict__ out, int nh, const int* __restrict__ d_nkv, int hd, int chunk_len,
+                                           int mf_compact) {
     __shared__ float ws[INKWELL_ATTN_MAX_SPLIT];
     __shared__ float red[128];
     const int h = blockIdx.x;
     const int tid = threadIdx.x;
     const int n_kv = *d_nkv;
-    const int nchunks = (n_kv + chunk_len - 1) / chunk_len;
+    int nchunks = (n_kv + chunk_len - 1) / chunk_len;
+    if (mf_compact) {
+        const int n_old = max(0, nchunks - 4);
+        nchunks = min(4, nchunks) + (n_old + INKWELL_KVQ_MF_CHUNK_MULT - 1) / INKWELL_KVQ_MF_CHUNK_MULT;
+    }
     float mc = -1e30f;
     for (int c = tid; c < nchunks; c += 128) {
         mc = fmaxf(mc, part[((size_t)c * nh + h) * (hd + 2)]);
@@ -2519,6 +2526,13 @@ static unsigned char* inkwell_kvq_qbuf() {
     if (!p && cudaMalloc((void**)&p, 8192) != cudaSuccess) return nullptr;
     return p;
 }
+static inline float inkwell_host_env_float(const char* name, float def) {
+    const char* e = getenv(name);
+    return e ? (float)atof(e) : def;
+}
+static float g_mf_tau_cfg = -1e30f;
+static float g_mf_delta_cfg = -1e30f;
+static float* g_mf_mxrec = nullptr;
 // Row-major per cache pass.  K/V rows contain all eight KV heads for one
 // token; metadata rows are 12 fp16 slots per head (96 B/token) when used.
 #define INK_KVQ_INT8 1
@@ -2551,6 +2565,10 @@ struct InkKvQSlot {
     int krow;
     int vrow;
     int mrow;
+    unsigned char* mf_k;
+    unsigned char* mf_v;
+    unsigned char* mf_m;
+    int mf_pages;
 };
 
 __device__ __forceinline__ float ink_kvq_half_as_float(unsigned int x) {
@@ -2671,6 +2689,109 @@ __device__ __forceinline__ unsigned char* ink_k8v4_vptr_mut(const InkKvQSlot& sl
 }
 __device__ __forceinline__ unsigned char* ink_k8v4_mptr_mut(const InkKvQSlot& slot, int qrow, int hk) {
     return (unsigned char*)ink_k8v4_mptr(slot, qrow, hk);
+}
+
+// Build one mean-field centroid page for K8V4.  The block must have exactly
+// 128 threads; thread d owns dimension d of the head-local 128-dim row.
+__device__ void ink_kvq_build_mf_page(InkKvQSlot slot, int page, int hk, int d) {
+    __shared__ float ek[128], ev[128], mn[128], mx[128];
+    __shared__ unsigned char qk[128], qv[128];
+    __shared__ float ksc_s[2], vsc_s[2], vmn_s[2];
+
+    float ksum = 0.f, vsum = 0.f;
+    const int kg = d >> 6;
+    #pragma unroll
+    for (int r = 0; r < 16; ++r) {
+        const int qrow = page * 16 + r;
+        const unsigned char* mp = ink_k8v4_mptr(slot, qrow, hk);
+        const float ksc = ink_kvq_half_as_float((unsigned int)__ldg((const unsigned short*)mp + kg));
+        const unsigned int vw = __ldg((const unsigned int*)(mp + 4) + kg);
+        const float vsc = ink_kvq_half_as_float(vw & 0xffffu);
+        const float vmn = ink_kvq_half_as_float(vw >> 16);
+
+        const int kqi = (int)*(const signed char*)ink_k8v4_kptr(slot, qrow, hk, d);
+        ksum += (float)kqi * ksc;
+
+        const unsigned int vb = (unsigned int)*ink_k8v4_vptr(slot, qrow, hk, d >> 1);
+        const unsigned int vq4 = (vb >> ((d & 1) * 4)) & 15u;
+        vsum += (float)vq4 * vsc + vmn;
+    }
+    ek[d] = ksum * 0.0625f;
+    ev[d] = vsum * 0.0625f;
+    __syncthreads();
+
+    mx[d] = fabsf(ek[d]);
+    __syncthreads();
+    for (int s = 32; s > 0; s >>= 1) {
+        const int r = d & 63;
+        if (r < s) mx[d] = fmaxf(mx[d], mx[d + s]);
+        __syncthreads();
+    }
+    if (d == 0 || d == 64) {
+        ksc_s[d >> 6] = ink_kvq_half_as_float((unsigned int)__half_as_ushort(__float2half_rn(__fdiv_rn(mx[d], 127.f))));
+    }
+    __syncthreads();
+
+    mn[d] = ev[d];
+    mx[d] = ev[d];
+    __syncthreads();
+    for (int st = 32; st > 0; st >>= 1) {
+        const int r = d & 63;
+        if (r < st) {
+            mn[d] = fminf(mn[d], mn[d + st]);
+            mx[d] = fmaxf(mx[d], mx[d + st]);
+        }
+        __syncthreads();
+    }
+    if ((d & 63) == 0) {
+        const int vg = d >> 6;
+        vsc_s[vg] = ink_kvq_half_as_float((unsigned int)__half_as_ushort(__float2half_rn(__fdiv_rn(mx[d] - mn[d], 15.f))));
+        vmn_s[vg] = ink_kvq_half_as_float((unsigned int)__half_as_ushort(__float2half_rn(mn[d])));
+    }
+    __syncthreads();
+
+    {
+        const float den = ksc_s[kg] == 0.f ? 1.f : ksc_s[kg];
+        int q = (int)nearbyintf(__fdiv_rn(ek[d], den));
+        q = min(127, max(-127, q));
+        qk[d] = (unsigned char)(q & 0xff);
+    }
+    {
+        const float den = vsc_s[kg] == 0.f ? 1.f : vsc_s[kg];
+        int q = (int)nearbyintf(__fdiv_rn(ev[d] - vmn_s[kg], den));
+        q = min(15, max(0, q));
+        qv[d] = (unsigned char)q;
+    }
+    __syncthreads();
+
+    const size_t base = (size_t)page * 8 + hk;
+    slot.mf_k[base * 128 + d] = qk[d];
+    if ((d & 1) == 0) {
+        slot.mf_v[base * 64 + (d >> 1)] = (unsigned char)(qv[d] | (qv[d + 1] << 4));
+    }
+    if (d == 127) {
+        __half* mh = (__half*)(slot.mf_m + base * 12);
+        mh[0] = __float2half_rn(ksc_s[0]);
+        mh[1] = __float2half_rn(ksc_s[1]);
+        mh[2] = __float2half_rn(vsc_s[0]);
+        mh[3] = __float2half_rn(vmn_s[0]);
+        mh[4] = __float2half_rn(vsc_s[1]);
+        mh[5] = __float2half_rn(vmn_s[1]);
+    }
+    __syncthreads();
+}
+
+__global__ void inkwell_kvq_build_mf_summary(InkKvQSlot slot, int page0, int n_pages) {
+    const int page = page0 + (int)blockIdx.x;
+    if ((int)blockIdx.x >= n_pages || page < 0 || page >= slot.mf_pages) return;
+    ink_kvq_build_mf_page(slot, page, blockIdx.y, threadIdx.x);
+}
+
+__global__ void inkwell_kvq_build_mf_tail(InkKvQSlot slot, const int* __restrict__ d_nkv) {
+    const int n_kv = *d_nkv;
+    if (n_kv < 1040 || ((n_kv - 1024) & 15) != 0) return;
+    const int page = (n_kv - 1024) / 16 - 1;
+    if (page < slot.mf_pages) ink_kvq_build_mf_page(slot, page, blockIdx.y, threadIdx.x);
 }
 
 // Quantize one 128-dim K/V pair for head hk.  The block must have exactly
@@ -3840,6 +3961,35 @@ extern "C" void ink_launch_kvq_write_batch(const float* k, const float* v, const
     inkwell_kvq_write_batch<<<dim3(8, gy), dim3(128), 0, (cudaStream_t)stream>>>(k, v, *slot, C, pos0);
 }
 
+extern "C" void ink_launch_kvq_build_mf_summary(const InkKvQSlot* slot, int page0, int n_pages, void* stream) {
+    if (!slot || !slot->mf_k || !slot->mf_v || !slot->mf_m || n_pages <= 0) return;
+    if (page0 < 0) {
+        n_pages += page0;
+        page0 = 0;
+    }
+    n_pages = min(n_pages, slot->mf_pages - page0);
+    if (n_pages <= 0) return;
+    inkwell_kvq_build_mf_summary<<<dim3((unsigned)n_pages, 8), dim3(128), 0, (cudaStream_t)stream>>>(
+        *slot, page0, n_pages);
+}
+
+__global__ void inkwell_attn_mf_mxrec_reduce(const float* __restrict__ part, const float* __restrict__ mask,
+        const int* __restrict__ d_nkv, int chunk_len, int nh, float* __restrict__ mxrec) {
+    const int h = blockIdx.x;
+    const int lane = threadIdx.x;
+    if (h >= nh || lane >= 32) return;
+    const int n_kv = *d_nkv;
+    const int nchunks = (n_kv + chunk_len - 1) / chunk_len;
+    float m = mask[n_kv];
+    const int nrecent = min(4, nchunks);
+    for (int c = lane; c < nrecent; c += 32) {
+        m = fmaxf(m, __ldg(part + ((size_t)c * nh + h) * 130));
+    }
+    #pragma unroll
+    for (int o = 16; o > 0; o >>= 1) m = fmaxf(m, __shfl_xor_sync(0xffffffffu, m, o));
+    if (lane == 0) mxrec[h] = m;
+}
+
 #include "attn_kvq_gqa3.cuh"
 
 extern "C" int ink_launch_attn_kvq_dyn(const InkKvQSlot* slot, const int* pos, const int* d_nkv,
@@ -3869,6 +4019,17 @@ extern "C" int ink_launch_attn_kvq_dyn(const InkKvQSlot* slot, const int* pos, c
         }
     }
     if (use_gqa3 && slot->fmt == INK_KVQ_K8V4 && (chunk_len & 15) != 0) use_gqa3 = false;
+    if (g_mf_tau_cfg == -1e30f) g_mf_tau_cfg = inkwell_host_env_float("INKWELL_KVQ_MF_TAU", 0.0f);
+    if (g_mf_delta_cfg == -1e30f) g_mf_delta_cfg = inkwell_host_env_float("INKWELL_KVQ_MF_DELTA", 0.0f);
+    const float mf_tau = g_mf_tau_cfg;
+    const float mf_delta = g_mf_delta_cfg;
+    if (mf_tau > 0.f && !g_mf_mxrec) {
+        cudaMalloc((void**)&g_mf_mxrec, 32 * sizeof(float));
+    }
+    const bool use_mf = use_gqa3 && slot->fmt == INK_KVQ_K8V4 && !slot->is_swa &&
+        slot->mf_k != nullptr && mf_tau > 0.f && max_chunks > 4 && chunk_len == 256 &&
+        mask_zero && bias_mode == 0;
+    if (use_mf && !g_mf_mxrec) return 0;
     unsigned char* qbuf = nullptr;
     float* qscales = nullptr;
     if (use_dp4a) {
@@ -3967,20 +4128,35 @@ extern "C" int ink_launch_attn_kvq_dyn(const InkKvQSlot* slot, const int* pos, c
                 (int)nh, d_nkv, (int)q_s2, (int)b_s2, scale, chunk_len, qper, nsub, mask_zero, \
                 bias_mode, swa, rel_extent, nullptr, nullptr); \
         }
-    switch (slot->fmt) {
-        case INK_KVQ_INT8: INK_LAUNCH_KVQ_SPLIT(INK_KVQ_INT8); break;
-        case INK_KVQ_FP8_E4M3: INK_LAUNCH_KVQ_SPLIT(INK_KVQ_FP8_E4M3); break;
-        case INK_KVQ_K8V4: INK_LAUNCH_KVQ_SPLIT(INK_KVQ_K8V4); break;
-        case INK_KVQ_K8V4G32: INK_LAUNCH_KVQ_SPLIT(INK_KVQ_K8V4G32); break;
-        case INK_KVQ_K8V6: INK_LAUNCH_KVQ_SPLIT(INK_KVQ_K8V6); break;
-        case INK_KVQ_K10V6: INK_LAUNCH_KVQ_SPLIT(INK_KVQ_K10V6); break;
-        case INK_KVQ_K4V2: INK_LAUNCH_KVQ_SPLIT(INK_KVQ_K4V2); break;
-        case INK_KVQ_FP8_E5M2: INK_LAUNCH_KVQ_SPLIT(INK_KVQ_FP8_E5M2); break;
-        default: return 0;
+    if (use_mf) {
+        const size_t smg = (size_t)(4 * 3 * 128 + 4 * 3 * 2 + 4 * 3 * 16) * 4;
+        inkwell_kvq_build_mf_tail<<<dim3(1, 8), dim3(128), 0, (cudaStream_t)stream>>>(*slot, d_nkv);
+        inkwell_attn_kvq_gqa3_v2_row_mf_recent<<<dim3(4, 8), dim3(128), smg, (cudaStream_t)stream>>>(
+            *slot, pos, (const float*)Q, (const float*)bias, (const float*)mask, part,
+            (int)nh, d_nkv, (int)q_s2, (int)b_s2, scale, chunk_len, mask_zero,
+            bias_mode, swa, rel_extent, qbuf, qscales);
+        inkwell_attn_mf_mxrec_reduce<<<dim3(24), dim3(32), 0, (cudaStream_t)stream>>>(
+            part, (const float*)mask, d_nkv, chunk_len, (int)nh, g_mf_mxrec);
+        inkwell_attn_kvq_gqa3_v2_mf_old<<<dim3((unsigned)((max_chunks - 4 + INKWELL_KVQ_MF_CHUNK_MULT - 1) / INKWELL_KVQ_MF_CHUNK_MULT), 8), dim3(128), smg, (cudaStream_t)stream>>>(
+            *slot, pos, (const float*)Q, (const float*)bias, (const float*)mask, part,
+            (int)nh, d_nkv, (int)q_s2, (int)b_s2, scale, chunk_len, mask_zero,
+            bias_mode, swa, rel_extent, qbuf, qscales, g_mf_mxrec, mf_tau, mf_delta);
+    } else {
+        switch (slot->fmt) {
+            case INK_KVQ_INT8: INK_LAUNCH_KVQ_SPLIT(INK_KVQ_INT8); break;
+            case INK_KVQ_FP8_E4M3: INK_LAUNCH_KVQ_SPLIT(INK_KVQ_FP8_E4M3); break;
+            case INK_KVQ_K8V4: INK_LAUNCH_KVQ_SPLIT(INK_KVQ_K8V4); break;
+            case INK_KVQ_K8V4G32: INK_LAUNCH_KVQ_SPLIT(INK_KVQ_K8V4G32); break;
+            case INK_KVQ_K8V6: INK_LAUNCH_KVQ_SPLIT(INK_KVQ_K8V6); break;
+            case INK_KVQ_K10V6: INK_LAUNCH_KVQ_SPLIT(INK_KVQ_K10V6); break;
+            case INK_KVQ_K4V2: INK_LAUNCH_KVQ_SPLIT(INK_KVQ_K4V2); break;
+            case INK_KVQ_FP8_E5M2: INK_LAUNCH_KVQ_SPLIT(INK_KVQ_FP8_E5M2); break;
+            default: return 0;
+        }
     }
     #undef INK_LAUNCH_KVQ_SPLIT
     inkwell_attn_decode_reduce_dyn<<<dim3((unsigned)nh), 128, 0, (cudaStream_t)stream>>>(
-        part, (const float*)mask, (float*)out, (int)nh, d_nkv, 128, chunk_len);
+        part, (const float*)mask, (float*)out, (int)nh, d_nkv, 128, chunk_len, use_mf ? 1 : 0);
     return 1;
 }
 
@@ -4176,7 +4352,7 @@ extern "C" int ink_launch_attn_decode_split_dyn(const void* K, const void* V, co
             chunk_len, qper, nsub);
     }
     inkwell_attn_decode_reduce_dyn<<<dim3((unsigned)nh), 128, 0, st>>>(
-        part, (const float*)mask, (float*)out, (int)nh, d_nkv, (int)hd, chunk_len);
+        part, (const float*)mask, (float*)out, (int)nh, d_nkv, (int)hd, chunk_len, 0);
     return 1;
 }
 

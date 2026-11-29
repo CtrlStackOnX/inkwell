@@ -790,8 +790,8 @@ fn run_e2e(gg: Option<&inkwell_gguf::GgufFile>, cfg: &inkwell_core::InklingConfi
     let mut pos = 0i64;
     let mut logits = Vec::new();
     if let Some(state) = std::env::var_os("INKWELL_STATE_LOAD") {
-        r.load_state(&state.to_string_lossy());
         pos = ids.len() as i64 - 1;
+        r.load_state(&state.to_string_lossy(), pos);
         eprintln!("state loaded; skipped encode of {} tok", ids.len() - 1);
     } else {
         let prompt = &ids[..ids.len() - 1];
