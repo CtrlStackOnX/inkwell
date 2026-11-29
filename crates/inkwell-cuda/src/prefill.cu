@@ -2652,6 +2652,19 @@ struct PfKvQSlot {
     int mrow;
 };
 
+static inline bool pf_k8v4_fast_enabled() {
+    const char* no_fast = getenv("INKWELL_NO_PF_K8V4_FAST");
+    return ink_gpu_has_dp4a() && !(no_fast != nullptr && no_fast[0] == '1');
+}
+
+static inline bool pf_k8v4_raw_snap_ok(const PfKvQSlot* qslot, int cap, int swa, int snap_len,
+        const void* ks, const void* vs) {
+    return qslot != nullptr && qslot->fmt == INK_KVQ_K8V4 && qslot->hp_cap == 0 &&
+        qslot->cap == cap && pf_k8v4_fast_enabled() && swa > 0 && cap == swa &&
+        snap_len > 0 && snap_len <= cap && (size_t)snap_len * 2 >= (size_t)cap &&
+        ks != nullptr && vs != nullptr;
+}
+
 __device__ __forceinline__ float pf_fp8_e4m3_f(unsigned char b) {
     const float sign = (b & 0x80u) ? -1.f : 1.f;
     const int e = (b >> 3) & 15;
@@ -2799,6 +2812,13 @@ extern "C" __global__ void inkwell_pf_snapshot_kvq(PfKvQSlot qslot,
 }
 extern "C" void ink_launch_pf_snapshot_kvq(const PfKvQSlot* qslot, void* ks, void* vs,
         int snap_start, int snap_len, int cap, int swa, int posref, void* stream) {
+    if (pf_k8v4_raw_snap_ok(qslot, cap, swa, snap_len, ks, vs)) {
+        cudaMemcpyAsync(ks, qslot->kq, (size_t)8 * cap * 128, cudaMemcpyDeviceToDevice, (cudaStream_t)stream);
+        cudaMemcpyAsync(vs, qslot->vq, (size_t)8 * cap * 64, cudaMemcpyDeviceToDevice, (cudaStream_t)stream);
+        cudaMemcpyAsync((unsigned char*)vs + (size_t)8 * cap * 64, qslot->meta,
+            (size_t)8 * cap * 12, cudaMemcpyDeviceToDevice, (cudaStream_t)stream);
+        return;
+    }
     dim3 g(4, snap_len);
     inkwell_pf_snapshot_kvq<<<g, 256, 0, (cudaStream_t)stream>>>(*qslot, ks, vs,
         snap_start, snap_len, cap, swa, posref);
@@ -3169,6 +3189,8 @@ extern "C" __global__ void __launch_bounds__(128, 2) inkwell_flash_prefill_gqa3_
         const float* __restrict__ Q, const float* __restrict__ r,
         const float* __restrict__ rel_w, const float* __restrict__ sinks,
         float* __restrict__ out, int C, int pos0, int swa_win, float scale,
+        const unsigned char* __restrict__ snap_kq, const unsigned char* __restrict__ snap_vq,
+        const unsigned char* __restrict__ snap_meta, int snap_start, int snap_len,
         PfKvQSlot qslot) {
     constexpr int BQ = 32, BK = 32;
     const int q0 = (gridDim.y - 1 - blockIdx.y) * BQ;
@@ -3253,11 +3275,14 @@ extern "C" __global__ void __launch_bounds__(128, 2) inkwell_flash_prefill_gqa3_
                 const int slot = (swa_win > 0) ? (logical % swa_win) : logical;
                 const int tile = slot >> 4;
                 const int unit = pf_k8v4_dim_unit(qslot.cap, slot, sl);
-                const uint2 kb = __ldg((const uint2*)(qslot.kq + k8_kbase + (size_t)tile * 2048 + unit * 8));
+                const bool osnap = snap_kq != nullptr && logical >= snap_start && logical < snap_start + snap_len;
+                const unsigned char* ksrc = osnap ? snap_kq : qslot.kq;
+                const unsigned char* msrc = osnap ? snap_meta : qslot.meta;
+                const uint2 kb = __ldg((const uint2*)(ksrc + k8_kbase + (size_t)tile * 2048 + unit * 8));
                 kv.k8.Ks8[kr][sl * 2] = (int32_t)kb.x;
                 kv.k8.Ks8[kr][sl * 2 + 1] = (int32_t)kb.y;
                 if (sl == 0 || sl == 8) {
-                    const unsigned char* mp = qslot.meta + k8_mbase + (size_t)tile * 192 + pf_k8v4_row_unit(qslot.cap, slot) * 12;
+                    const unsigned char* mp = msrc + k8_mbase + (size_t)tile * 192 + pf_k8v4_row_unit(qslot.cap, slot) * 12;
                     kv.k8.Ksc[kr][sl >> 3] = __half2float(__ldg((const __half*)mp + (sl >> 3)));
                 }
             }
@@ -3404,9 +3429,12 @@ extern "C" __global__ void __launch_bounds__(128, 2) inkwell_flash_prefill_gqa3_
                 const int slot = (swa_win > 0) ? (logical % swa_win) : logical;
                 const int tile = slot >> 4;
                 const int unit = pf_k8v4_dim_unit(qslot.cap, slot, sl);
-                kv.v4.V4s[kr][sl] = __ldg((const unsigned int*)(qslot.vq + k8_vbase + (size_t)tile * 1024 + unit * 4));
+                const bool osnap = snap_vq != nullptr && logical >= snap_start && logical < snap_start + snap_len;
+                const unsigned char* vsrc = osnap ? snap_vq : qslot.vq;
+                const unsigned char* msrc = osnap ? snap_meta : qslot.meta;
+                kv.v4.V4s[kr][sl] = __ldg((const unsigned int*)(vsrc + k8_vbase + (size_t)tile * 1024 + unit * 4));
                 if (sl == 0 || sl == 8) {
-                    const unsigned char* mp = qslot.meta + k8_mbase + (size_t)tile * 192 + pf_k8v4_row_unit(qslot.cap, slot) * 12;
+                    const unsigned char* mp = msrc + k8_mbase + (size_t)tile * 192 + pf_k8v4_row_unit(qslot.cap, slot) * 12;
                     const unsigned int vw = __ldg((const unsigned int*)(mp + 4) + (sl >> 3));
                     kv.v4.Vsc[kr][sl >> 3] = __half2float(__ushort_as_half((unsigned short)(vw & 0xffffu)));
                     kv.v4.Vmn[kr][sl >> 3] = __half2float(__ushort_as_half((unsigned short)(vw >> 16)));
@@ -3521,12 +3549,16 @@ extern "C" void ink_launch_flash_prefill_gqa3_snap_kvq(const PfKvQSlot* qslot, c
         int C, int pos0, int kv_cap, int swa_win, float scale,
         const void* KS, const void* VS, int snap_start, int snap_len, void* stream) {
     dim3 g(8, (C + 31) / 32);
-    const char* no_fast = getenv("INKWELL_NO_PF_K8V4_FAST");
-    if (qslot != nullptr && qslot->fmt == INK_KVQ_K8V4 && qslot->hp_cap == 0 &&
-            (snap_len <= 0 || (KS == nullptr && VS == nullptr)) && ink_gpu_has_dp4a() &&
-            !(no_fast != nullptr && no_fast[0] == '1')) {
+    const bool raw_snap = snap_len > 0 && pf_k8v4_raw_snap_ok(qslot, kv_cap, swa_win, snap_len, KS, VS);
+    const bool fast = qslot != nullptr && qslot->fmt == INK_KVQ_K8V4 && qslot->hp_cap == 0 &&
+        pf_k8v4_fast_enabled() && (snap_len <= 0 || raw_snap);
+    if (fast) {
+        const unsigned char* snap_kq = raw_snap ? (const unsigned char*)KS : nullptr;
+        const unsigned char* snap_vq = raw_snap ? (const unsigned char*)VS : nullptr;
+        const unsigned char* snap_meta = raw_snap ? (const unsigned char*)VS + (size_t)8 * kv_cap * 64 : nullptr;
         inkwell_flash_prefill_gqa3_k8v4_fast<<<g, 128, 0, (cudaStream_t)stream>>>(
-            Q, r, rel_w, sinks, out, C, pos0, swa_win, scale, *qslot);
+            Q, r, rel_w, sinks, out, C, pos0, swa_win, scale,
+            snap_kq, snap_vq, snap_meta, snap_start, raw_snap ? snap_len : 0, *qslot);
     } else {
         inkwell_flash_prefill_gqa3<1><<<g, 128, 0, (cudaStream_t)stream>>>(nullptr,
             nullptr, Q, r, rel_w, sinks, out, C, pos0, kv_cap, swa_win, scale,
