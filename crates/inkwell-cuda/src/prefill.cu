@@ -4461,6 +4461,120 @@ __device__ __forceinline__ float2 pf_dense_wload2(const __nv_bfloat16* w, size_t
     return make_float2(__bfloat162float(v.x), __bfloat162float(v.y));
 }
 
+extern "C" __global__ void __launch_bounds__(256) inkwell_pf_dense_bf16_gemm(
+        const float* __restrict__ x, const __nv_bfloat16* __restrict__ w,
+        float* __restrict__ y, int M, int N, int K) {
+    constexpr int BM = 32;
+    constexpr int BN = 64;
+    constexpr int BK = 32;
+    constexpr int XS = BM + 4;
+    constexpr int WS = BN + 4;
+    __shared__ float xs[BK][XS];
+    __shared__ float ws[BK][WS];
+
+    const int tid = threadIdx.x;
+    const int tm = tid >> 5;
+    const int tn = tid & 31;
+    const int tok0 = blockIdx.y * BM;
+    const int out0 = blockIdx.x * BN;
+
+    const int xdt = tid >> 3;
+    const int xkk = (tid & 7) << 2;
+    const int xtok = tok0 + xdt;
+    const bool xtok_ok = xtok < M;
+    const float* const xrow = x + (size_t)(xtok_ok ? xtok : 0) * K + xkk;
+
+    const int wrbase = tid >> 3;
+    const int wkk = xkk;
+    const int wr0 = out0 + wrbase;
+    const int wr1 = wr0 + 32;
+    const bool wr0_ok = wr0 < N;
+    const bool wr1_ok = wr1 < N;
+    const __nv_bfloat16* wp[2] = {
+        w + (size_t)(wr0_ok ? wr0 : 0) * K + wkk,
+        w + (size_t)(wr1_ok ? wr1 : 0) * K + wkk,
+    };
+
+    float acc[4][2];
+#pragma unroll
+    for (int z = 0; z < 4; ++z) {
+        acc[z][0] = 0.0f;
+        acc[z][1] = 0.0f;
+    }
+
+    for (int k0 = 0; k0 < K; k0 += BK) {
+        const int k = k0 + xkk;
+        float4 xv = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+        if (xtok_ok && k < K) {
+            xv = __ldg((const float4*)(xrow + k0));
+        }
+        xs[xkk + 0][xdt] = xv.x;
+        xs[xkk + 1][xdt] = xv.y;
+        xs[xkk + 2][xdt] = xv.z;
+        xs[xkk + 3][xdt] = xv.w;
+
+#pragma unroll
+        for (int iter = 0; iter < 2; ++iter) {
+            const int r = wrbase + iter * 32;
+            const bool rok = iter == 0 ? wr0_ok : wr1_ok;
+            uint2 raw = make_uint2(0u, 0u);
+            if (rok && k < K) {
+                raw = __ldg((const uint2*)wp[iter]);
+            }
+            ws[wkk + 0][r] = __uint_as_float((raw.x & 0xffffu) << 16);
+            ws[wkk + 1][r] = __uint_as_float(raw.x & 0xffff0000u);
+            ws[wkk + 2][r] = __uint_as_float((raw.y & 0xffffu) << 16);
+            ws[wkk + 3][r] = __uint_as_float(raw.y & 0xffff0000u);
+            wp[iter] += BK;
+        }
+        __syncthreads();
+
+#pragma unroll 8
+        for (int kk = 0; kk < BK; ++kk) {
+            const float4 xt = *(const float4*)&xs[kk][tm * 4];
+            const float2 wt = *(const float2*)&ws[kk][tn * 2];
+            acc[0][0] = fmaf(xt.x, wt.x, acc[0][0]);
+            acc[0][1] = fmaf(xt.x, wt.y, acc[0][1]);
+            acc[1][0] = fmaf(xt.y, wt.x, acc[1][0]);
+            acc[1][1] = fmaf(xt.y, wt.y, acc[1][1]);
+            acc[2][0] = fmaf(xt.z, wt.x, acc[2][0]);
+            acc[2][1] = fmaf(xt.z, wt.y, acc[2][1]);
+            acc[3][0] = fmaf(xt.w, wt.x, acc[3][0]);
+            acc[3][1] = fmaf(xt.w, wt.y, acc[3][1]);
+        }
+        __syncthreads();
+    }
+
+    const int col = out0 + tn * 2;
+    const bool vec2out = ((N & 1) == 0) && ((((uintptr_t)y) & 7u) == 0);
+#pragma unroll
+    for (int z = 0; z < 4; ++z) {
+        const int tok = tok0 + tm * 4 + z;
+        if (tok < M) {
+            float* const dst = y + (size_t)tok * N + col;
+            if (col + 1 < N) {
+                if (vec2out) {
+                    *(float2*)dst = make_float2(acc[z][0], acc[z][1]);
+                } else {
+                    dst[0] = acc[z][0];
+                    dst[1] = acc[z][1];
+                }
+            } else if (col < N) {
+                dst[0] = acc[z][0];
+            }
+        }
+    }
+}
+
+static bool pf_bf16_gemm_enabled() {
+    static int enabled = -1;
+    if (enabled < 0) {
+        const char* no_bf16_gemm = getenv("INKWELL_NO_PF_BF16_GEMM");
+        enabled = !(no_bf16_gemm != nullptr && no_bf16_gemm[0] == '1');
+    }
+    return enabled != 0;
+}
+
 // Batched dense projection in the serial mmvf reduction order. blockIdx.y is
 // the token row, so every token sees the same pair order as a single-token GEMV.
 template <typename T, int R, int BLOCK>
@@ -4588,7 +4702,13 @@ static void pf_launch_dense_exact_type(const float* x, const T* w, float* y,
 extern "C" void ink_launch_pf_dense_gemm_exact(const float* x, const void* w, float* y,
         int M, int N, int K, int w_is_bf16, void* stream) {
     if (M <= 0 || N <= 0) return;
-    if (w_is_bf16) {
+    if (w_is_bf16 && M >= 16 && K > 0 && (K & 3) == 0
+            && (((uintptr_t)x) & 15u) == 0 && (((uintptr_t)w) & 7u) == 0
+            && pf_bf16_gemm_enabled()) {
+        dim3 g((unsigned)((N + 63) / 64), (unsigned)((M + 31) / 32));
+        inkwell_pf_dense_bf16_gemm<<<g, 256, 0, (cudaStream_t)stream>>>(
+            x, (const __nv_bfloat16*)w, y, M, N, K);
+    } else if (w_is_bf16) {
         pf_launch_dense_exact_type(x, (const __nv_bfloat16*)w, y, M, N, K, (cudaStream_t)stream);
     } else {
         pf_launch_dense_exact_type(x, (const float*)w, y, M, N, K, (cudaStream_t)stream);
@@ -4637,13 +4757,13 @@ __global__ void inkwell_pf_ctrl_scales(const float* __restrict__ cur,
 
 // Batched loop-controller chain in the reduction order of the serial fused
 // rms2down + gf_apply kernels, tiled over tokens to amortize BF16 weight loads.
-__global__ void __launch_bounds__(128) inkwell_pf_ctrl_rms2down(const float* __restrict__ cur,
+__global__ void __launch_bounds__(256) inkwell_pf_ctrl_rms2down(const float* __restrict__ cur,
         const float* __restrict__ msg, const float* __restrict__ scalesg,
         const __nv_bfloat16* __restrict__ w,
         float* __restrict__ gate, int C, int n, int rows, float eps) {
     constexpr int TK = 32;
-    constexpr int TOKENS = 16;
-    constexpr int TPC = 4;  // tokens per warp (4 warps = 128 threads); each lane covers two output rows
+    constexpr int TOKENS = 32;
+    constexpr int TPC = 4;  // tokens per warp (8 warps = 256 threads); each lane covers two output rows
     __shared__ float xs[TK][TOKENS + 4];
     __shared__ float ws[TK][68];
     __shared__ float sc[TOKENS][2];
@@ -4672,16 +4792,31 @@ __global__ void __launch_bounds__(128) inkwell_pf_ctrl_rms2down(const float* __r
 
     const int ktot = 2 * n;
     const bool vec_ok = ((n & 3) == 0);
+    const int load_dt = tid >> 3;
+    const int load_kk = (tid & 7) << 2;
+    const int load_tok = tok0 + load_dt;
+    const bool load_tok_ok = load_tok < C;
+    const float* const cur_base = load_tok_ok ? cur + (size_t)load_tok * n : cur;
+    const float* const msg_base = load_tok_ok ? msg + (size_t)load_tok * n : msg;
+    const float* cur_ptr = cur_base + load_kk;
+    int msg_k = load_kk - n;
+
+    const int wrow = tid >> 3;
+    const int wkk = load_kk;
+    const __nv_bfloat16* wp[2] = {
+        w + ((wrow < rows) ? (size_t)wrow * ktot : 0) + wkk,
+        w + ((wrow + 32 < rows) ? (size_t)(wrow + 32) * ktot : 0) + wkk,
+    };
+
     for (int k0 = 0; k0 < ktot; k0 += TK) {
-        // 64 rows x 32 cols = 512 uint2 (4 BF16 each) -> 4 loads/thread across 128 threads.
+        // 64 rows x 32 cols = 512 uint2 (4 BF16 each) -> 2 loads/thread across 256 threads.
 #pragma unroll
-        for (int iter = 0; iter < 4; ++iter) {
-            const int idx = tid + iter * 128;
-            const int r = idx >> 3;
-            const int kk = (idx & 7) << 2;
+        for (int iter = 0; iter < 2; ++iter) {
+            const int r = wrow + iter * 32;
+            const int kk = wkk;
             const int k = k0 + kk;
             if (vec_ok && r < rows && k + 3 < ktot) {
-                const uint2 raw = __ldg((const uint2*)(w + (size_t)r * ktot + k));
+                const uint2 raw = __ldg((const uint2*)wp[iter]);
                 ws[kk + 0][r] = __uint_as_float((raw.x & 0xffffu) << 16);
                 ws[kk + 1][r] = __uint_as_float(raw.x & 0xffff0000u);
                 ws[kk + 2][r] = __uint_as_float((raw.y & 0xffffu) << 16);
@@ -4690,26 +4825,26 @@ __global__ void __launch_bounds__(128) inkwell_pf_ctrl_rms2down(const float* __r
 #pragma unroll
                 for (int u = 0; u < 4; ++u) {
                     ws[kk + u][r] = (r < rows && k + u < ktot)
-                        ? __bfloat162float(w[(size_t)r * ktot + k + u]) : 0.0f;
+                        ? __bfloat162float(wp[iter][u]) : 0.0f;
                 }
             }
+            wp[iter] += TK;
         }
-        // 16 tokens x 32 cols = 128 float4 -> 1 load/thread across 128 threads.
+        // 32 tokens x 32 cols = 256 float4 -> 1 load/thread across 256 threads.
         {
-            const int dt = tid >> 3;
-            const int kk = (tid & 7) << 2;
+            const int dt = load_dt;
+            const int kk = load_kk;
             const int k = k0 + kk;
-            const int tok = tok0 + dt;
-            if (vec_ok && tok < C && k + 3 < n) {
+            if (vec_ok && load_tok_ok && k + 3 < n) {
                 const float s = sc[dt][0];
-                const float4 xv = __ldg((const float4*)(cur + (size_t)tok * n + k));
+                const float4 xv = __ldg((const float4*)cur_ptr);
                 xs[kk + 0][dt] = __fmul_rn(s, xv.x);
                 xs[kk + 1][dt] = __fmul_rn(s, xv.y);
                 xs[kk + 2][dt] = __fmul_rn(s, xv.z);
                 xs[kk + 3][dt] = __fmul_rn(s, xv.w);
-            } else if (vec_ok && tok < C && k >= n && k + 3 < ktot) {
+            } else if (vec_ok && load_tok_ok && k >= n && k + 3 < ktot) {
                 const float s = sc[dt][1];
-                const float4 xv = __ldg((const float4*)(msg + (size_t)tok * n + (k - n)));
+                const float4 xv = __ldg((const float4*)(msg_base + msg_k));
                 xs[kk + 0][dt] = __fmul_rn(s, xv.x);
                 xs[kk + 1][dt] = __fmul_rn(s, xv.y);
                 xs[kk + 2][dt] = __fmul_rn(s, xv.z);
@@ -4719,13 +4854,15 @@ __global__ void __launch_bounds__(128) inkwell_pf_ctrl_rms2down(const float* __r
                 for (int u = 0; u < 4; ++u) {
                     const int ku = k + u;
                     float v = 0.0f;
-                    if (tok < C && ku < ktot) {
-                        if (ku < n) v = __fmul_rn(sc[dt][0], __ldg(cur + (size_t)tok * n + ku));
-                        else v = __fmul_rn(sc[dt][1], __ldg(msg + (size_t)tok * n + (ku - n)));
+                    if (load_tok_ok && ku < ktot) {
+                        if (ku < n) v = __fmul_rn(sc[dt][0], cur_ptr[u]);
+                        else v = __fmul_rn(sc[dt][1], msg_base[msg_k + u]);
                     }
                     xs[kk + u][dt] = v;
                 }
             }
+            cur_ptr += TK;
+            msg_k += TK;
         }
         __syncthreads();
 #pragma unroll 8
@@ -4754,7 +4891,27 @@ __global__ void __launch_bounds__(128) inkwell_pf_ctrl_rms2down(const float* __r
     }
 }
 
-__global__ void inkwell_pf_ctrl_gf_apply(const __nv_bfloat16* __restrict__ w,
+__device__ __forceinline__ void pf_ctrl_gf_accum32(const float* __restrict__ ws,
+        const float* __restrict__ gt, int out0, int t0, float acc[2][4]) {
+    constexpr int BK = 32;
+    constexpr int WS = 68;
+    constexpr int GS = 36;
+#pragma unroll 8
+    for (int kk = 0; kk < BK; ++kk) {
+        const float4 wv = *(const float4*)&ws[kk * WS + out0];
+        const float2 xv = *(const float2*)&gt[kk * GS + t0];
+        acc[0][0] = fmaf(xv.x, wv.x, acc[0][0]);
+        acc[0][1] = fmaf(xv.x, wv.y, acc[0][1]);
+        acc[0][2] = fmaf(xv.x, wv.z, acc[0][2]);
+        acc[0][3] = fmaf(xv.x, wv.w, acc[0][3]);
+        acc[1][0] = fmaf(xv.y, wv.x, acc[1][0]);
+        acc[1][1] = fmaf(xv.y, wv.y, acc[1][1]);
+        acc[1][2] = fmaf(xv.y, wv.z, acc[1][2]);
+        acc[1][3] = fmaf(xv.y, wv.w, acc[1][3]);
+    }
+}
+
+__global__ void __launch_bounds__(256) inkwell_pf_ctrl_gf_apply(const __nv_bfloat16* __restrict__ w,
         const float* __restrict__ gate, const float* __restrict__ cur,
         const float* __restrict__ msg, float* __restrict__ dst, int C, int n, int fo) {
     constexpr int K = 64;
@@ -4763,101 +4920,115 @@ __global__ void inkwell_pf_ctrl_gf_apply(const __nv_bfloat16* __restrict__ w,
     constexpr int OUTPUTS = 64;
     constexpr int WS = 68;
     constexpr int GS = 36;
-    __shared__ float wg[BK * WS];
-    __shared__ float wf[BK * WS];
+    __shared__ float ws[BK * WS];
     __shared__ float gt[BK * GS];
     const int tid = threadIdx.x;
-    const int lane = tid & 31;
-    const int wid = tid >> 5;
     const int tok0 = blockIdx.y * TOKENS;
     const int out0blk = blockIdx.x * OUTPUTS;
-    const int out0 = lane * 2;
-    const int t0 = wid * 4;
-    float accg[4][2], accf[4][2];
+    const int out0 = (tid & 15) * 4;
+    const int t0 = (tid >> 4) * 2;
+    float accg[2][4], accf[2][4];
 #pragma unroll
-    for (int z = 0; z < 4; ++z) {
-        accg[z][0] = 0.0f; accg[z][1] = 0.0f;
-        accf[z][0] = 0.0f; accf[z][1] = 0.0f;
+    for (int z = 0; z < 2; ++z) {
+#pragma unroll
+        for (int b = 0; b < 4; ++b) {
+            accg[z][b] = 0.0f;
+            accf[z][b] = 0.0f;
+        }
     }
 
+    const int wrow = tid >> 3;
+    const int wkk = (tid & 7) << 2;
+    const int grow0 = out0blk + wrow;
+    const int grow1 = grow0 + 32;
+    const bool grow0_ok = grow0 < n;
+    const bool grow1_ok = grow1 < n;
+    const __nv_bfloat16* wgp[2] = {
+        w + (grow0_ok ? (size_t)grow0 * K : 0) + wkk,
+        w + (grow1_ok ? (size_t)grow1 * K : 0) + wkk,
+    };
+    const __nv_bfloat16* wfp[2] = {
+        w + (grow0_ok ? (size_t)(fo + grow0) * K : 0) + wkk,
+        w + (grow1_ok ? (size_t)(fo + grow1) * K : 0) + wkk,
+    };
+    const int gdt = tid >> 3;
+    const int gtok = tok0 + gdt;
+    const bool gtok_ok = gtok < C;
+    const float* gate_ptr = (gtok_ok ? gate + (size_t)gtok * K : gate) + wkk;
+
     for (int k0 = 0; k0 < K; k0 += BK) {
-        // 64 outputs x 32 cols = 512 uint2 (4 BF16 each) -> 2 loads/thread across 256 threads.
-#pragma unroll
-        for (int iter = 0; iter < 2; ++iter) {
-            const int idx = tid + iter * 256;
-            const int r = idx >> 3;
-            const int kk = (idx & 7) << 2;
-            const int k = k0 + kk;
-            const int go = out0blk + r;
-            if (go < n) {
-                const uint2 rg = __ldg((const uint2*)(w + (size_t)go * K + k));
-                const uint2 rf = __ldg((const uint2*)(w + (size_t)(fo + go) * K + k));
-                wg[(kk + 0) * WS + r] = __uint_as_float((rg.x & 0xffffu) << 16);
-                wg[(kk + 1) * WS + r] = __uint_as_float(rg.x & 0xffff0000u);
-                wg[(kk + 2) * WS + r] = __uint_as_float((rg.y & 0xffffu) << 16);
-                wg[(kk + 3) * WS + r] = __uint_as_float(rg.y & 0xffff0000u);
-                wf[(kk + 0) * WS + r] = __uint_as_float((rf.x & 0xffffu) << 16);
-                wf[(kk + 1) * WS + r] = __uint_as_float(rf.x & 0xffff0000u);
-                wf[(kk + 2) * WS + r] = __uint_as_float((rf.y & 0xffffu) << 16);
-                wf[(kk + 3) * WS + r] = __uint_as_float(rf.y & 0xffff0000u);
-            } else {
-#pragma unroll
-                for (int u = 0; u < 4; ++u) {
-                    wg[(kk + u) * WS + r] = 0.0f;
-                    wf[(kk + u) * WS + r] = 0.0f;
-                }
-            }
-        }
         // 32 tokens x 32 cols = 256 float4 -> 1 load/thread across 256 threads.
         {
-            const int dt = tid >> 3;
-            const int kk = (tid & 7) << 2;
-            const int k = k0 + kk;
-            const int tok = tok0 + dt;
-            const float4 gv = (tok < C) ? __ldg((const float4*)(gate + (size_t)tok * K + k))
-                                        : make_float4(0.f, 0.f, 0.f, 0.f);
-            gt[(kk + 0) * GS + dt] = gv.x;
-            gt[(kk + 1) * GS + dt] = gv.y;
-            gt[(kk + 2) * GS + dt] = gv.z;
-            gt[(kk + 3) * GS + dt] = gv.w;
+            const float4 gv = gtok_ok ? __ldg((const float4*)gate_ptr)
+                                      : make_float4(0.f, 0.f, 0.f, 0.f);
+            gt[(wkk + 0) * GS + gdt] = gv.x;
+            gt[(wkk + 1) * GS + gdt] = gv.y;
+            gt[(wkk + 2) * GS + gdt] = gv.z;
+            gt[(wkk + 3) * GS + gdt] = gv.w;
+            gate_ptr += BK;
+        }
+        // 64 gain rows x 32 cols = 512 uint2 -> 2 loads/thread.
+#pragma unroll
+        for (int iter = 0; iter < 2; ++iter) {
+            const int r = wrow + iter * 32;
+            const bool rok = iter == 0 ? grow0_ok : grow1_ok;
+            uint2 raw = make_uint2(0u, 0u);
+            if (rok) raw = __ldg((const uint2*)wgp[iter]);
+            ws[(wkk + 0) * WS + r] = __uint_as_float((raw.x & 0xffffu) << 16);
+            ws[(wkk + 1) * WS + r] = __uint_as_float(raw.x & 0xffff0000u);
+            ws[(wkk + 2) * WS + r] = __uint_as_float((raw.y & 0xffffu) << 16);
+            ws[(wkk + 3) * WS + r] = __uint_as_float(raw.y & 0xffff0000u);
+            wgp[iter] += BK;
         }
         __syncthreads();
-#pragma unroll 8
-        for (int kk = 0; kk < BK; ++kk) {
-            const float2 wgv = *(const float2*)&wg[kk * WS + out0];
-            const float2 wfv = *(const float2*)&wf[kk * WS + out0];
-            const float4 xv = *(const float4*)&gt[kk * GS + t0];
-            const float xa[4] = {xv.x, xv.y, xv.z, xv.w};
+        pf_ctrl_gf_accum32(ws, gt, out0, t0, accg);
+        __syncthreads();
+
 #pragma unroll
-            for (int z = 0; z < 4; ++z) {
-                accg[z][0] = fmaf(xa[z], wgv.x, accg[z][0]);
-                accg[z][1] = fmaf(xa[z], wgv.y, accg[z][1]);
-                accf[z][0] = fmaf(xa[z], wfv.x, accf[z][0]);
-                accf[z][1] = fmaf(xa[z], wfv.y, accf[z][1]);
-            }
+        for (int iter = 0; iter < 2; ++iter) {
+            const int r = wrow + iter * 32;
+            const bool rok = iter == 0 ? grow0_ok : grow1_ok;
+            uint2 raw = make_uint2(0u, 0u);
+            if (rok) raw = __ldg((const uint2*)wfp[iter]);
+            ws[(wkk + 0) * WS + r] = __uint_as_float((raw.x & 0xffffu) << 16);
+            ws[(wkk + 1) * WS + r] = __uint_as_float(raw.x & 0xffff0000u);
+            ws[(wkk + 2) * WS + r] = __uint_as_float((raw.y & 0xffffu) << 16);
+            ws[(wkk + 3) * WS + r] = __uint_as_float(raw.y & 0xffff0000u);
+            wfp[iter] += BK;
         }
+        __syncthreads();
+        pf_ctrl_gf_accum32(ws, gt, out0, t0, accf);
         __syncthreads();
     }
 
     const int out = out0blk + out0;
-    const bool vec2 = ((n & 1) == 0) && (out + 1 < n);
+    const bool vec4 = ((n & 3) == 0) && (out + 3 < n)
+        && ((((uintptr_t)cur | (uintptr_t)msg | (uintptr_t)dst) & 15u) == 0);
 #pragma unroll
-    for (int z = 0; z < 4; ++z) {
+    for (int z = 0; z < 2; ++z) {
         const int tok = tok0 + t0 + z;
         if (tok < C) {
-            if (vec2) {
-                const float2 cv = __ldg((const float2*)(cur + (size_t)tok * n + out));
-                const float2 mv = __ldg((const float2*)(msg + (size_t)tok * n + out));
-                const float gn0 = tanhf(accg[z][0]), fg0 = tanhf(accf[z][0]);
-                const float gn1 = tanhf(accg[z][1]), fg1 = tanhf(accf[z][1]);
-                const float r0 = __fsub_rn(cv.x, __fmul_rn(fg0, cv.x));
-                const float r1 = __fsub_rn(cv.y, __fmul_rn(fg1, cv.y));
-                *(float2*)(dst + (size_t)tok * n + out) = make_float2(
-                    __fadd_rn(r0, __fmul_rn(gn0, mv.x)),
-                    __fadd_rn(r1, __fmul_rn(gn1, mv.y)));
+            if (vec4) {
+                const float4 cv = __ldg((const float4*)(cur + (size_t)tok * n + out));
+                const float4 mv = __ldg((const float4*)(msg + (size_t)tok * n + out));
+                float4 rv;
+#pragma unroll
+                for (int b = 0; b < 4; ++b) {
+                    const float gn = tanhf(accg[z][b]);
+                    const float fg = tanhf(accf[z][b]);
+                    const float cb = b == 0 ? cv.x : (b == 1 ? cv.y : (b == 2 ? cv.z : cv.w));
+                    const float mb = b == 0 ? mv.x : (b == 1 ? mv.y : (b == 2 ? mv.z : mv.w));
+                    const float r = __fsub_rn(cb, __fmul_rn(fg, cb));
+                    const float v = __fadd_rn(r, __fmul_rn(gn, mb));
+                    if (b == 0) rv.x = v;
+                    else if (b == 1) rv.y = v;
+                    else if (b == 2) rv.z = v;
+                    else rv.w = v;
+                }
+                *(float4*)(dst + (size_t)tok * n + out) = rv;
             } else {
 #pragma unroll
-                for (int b = 0; b < 2; ++b) {
+                for (int b = 0; b < 4; ++b) {
                     const int ob = out + b;
                     if (ob < n) {
                         const float gn = tanhf(accg[z][b]), fg = tanhf(accf[z][b]);
@@ -4879,7 +5050,7 @@ extern "C" void ink_launch_pf_ctrl_exact(const float* cur, const float* msg,
     float* scalesg = gate + (size_t)rows * C;
     inkwell_pf_ctrl_scales<<<dim3((unsigned)((C + 3) / 4)), 256, 0, st>>>(
         cur, msg, scalesg, C, n, eps);
-    inkwell_pf_ctrl_rms2down<<<dim3(1, (unsigned)((C + 15) / 16)), 128, 0, st>>>(
+    inkwell_pf_ctrl_rms2down<<<dim3(1, (unsigned)((C + 31) / 32)), 256, 0, st>>>(
         cur, msg, scalesg, (const __nv_bfloat16*)down, gate, C, n, rows, eps);
     inkwell_pf_ctrl_gf_apply<<<dim3((unsigned)((n + 63) / 64), (unsigned)((C + 31) / 32)), 256, 0, st>>>(
         (const __nv_bfloat16*)gf, gate, cur, msg, dst, C, n, fo);
