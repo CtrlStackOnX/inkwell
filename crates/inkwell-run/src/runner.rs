@@ -5199,9 +5199,11 @@ impl Runner {
         let tensors: Vec<Ptr> = self.k_arena.iter().chain(self.v_arena.iter()).chain(self.conv_state.iter())
             .copied().filter(|x| !x.is_null()).collect();
         let qpasses: Vec<&KvQPass> = self.kvq.as_ref().map_or_else(Vec::new, |q| q.passes.iter().flatten().map(|p| &**p).collect());
+        let has_k8v4_hv = self.kvq.as_ref().is_some_and(|q| q.format == KvFormat::K8V4 && qpasses.iter().any(|p| p.desc.hv_rot != 0));
         let mut f = std::fs::File::create(path).expect("create state snapshot");
         use std::io::Write as _;
-        f.write_all(b"INKWST03").expect("write state magic");
+        let magic = if has_k8v4_hv { b"INKWST04" } else { b"INKWST03" };
+        f.write_all(magic).expect("write state magic");
         f.write_all(&((tensors.len() + qpasses.len()) as u64).to_le_bytes()).expect("write state count");
         for x in tensors {
             let n = t::nbytes(x);
@@ -5242,11 +5244,16 @@ impl Runner {
         let mut magic = [0u8; 8];
         f.read_exact(&mut magic).expect("read state magic");
         let has_k8v4 = self.kvq.as_ref().is_some_and(|q| q.format == KvFormat::K8V4 && !qpasses.is_empty());
+        let has_k8v4_hv = self.kvq.as_ref().is_some_and(|q| q.format == KvFormat::K8V4 && qpasses.iter().any(|p| p.desc.hv_rot != 0));
         if &magic == b"INKWST02" {
             assert!(!has_k8v4,
                 "state snapshot uses legacy INKWST02 token-major K8V4 layout; re-capture or convert to INKWST03 with opt/kvq64/front4e/transpose_state.py");
+        } else if &magic == b"INKWST03" {
+            assert!(!has_k8v4_hv, "state snapshot uses INKWST03 unrotated K8V4; re-capture or run with INKWELL_KVQ_HV=0");
+        } else if &magic == b"INKWST04" {
+            assert!(has_k8v4_hv, "state snapshot uses INKWST04 H128-V4 rotated K8V4; run with INKWELL_KVQ_HV=1");
         } else {
-            assert_eq!(&magic, b"INKWST03", "state snapshot magic");
+            panic!("state snapshot magic");
         }
         let mut u64b = [0u8; 8];
         f.read_exact(&mut u64b).expect("read state count");

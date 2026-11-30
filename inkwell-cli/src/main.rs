@@ -29,6 +29,9 @@ SERVE OPTIONS:\n\
   --port <port>           Bind port (default: 8080)\n\
   --ctx <tokens>          Max context length (default: 4096)\n\
   --effort <level>        Default reasoning effort: none|minimal|low|medium|high|max (default: none)\n\
+  --loopcd <mode>         LoopCD correction: off|hidden|logits|adaptive\n\
+  --loopcd-omega <f32>    LoopCD omega override\n\
+  --loopcd-ref <n>        LoopCD reference pass index\n\
 \n\
 CHAT / RUN OPTIONS:\n\
   -p, --prompt <text>     Prompt text (required for `run`)\n\
@@ -39,6 +42,9 @@ CHAT / RUN OPTIONS:\n\
   --top-p <f32>           Nucleus sampling threshold (default: 0.95)\n\
   --top-k <n>             Top-k sampling cap (default: 40)\n\
   --effort <level>        Reasoning effort: none|minimal|low|medium|high|max (default: none)\n\
+  --loopcd <mode>         LoopCD correction: off|hidden|logits|adaptive\n\
+  --loopcd-omega <f32>    LoopCD omega override\n\
+  --loopcd-ref <n>        LoopCD reference pass index\n\
   --raw                   Skip chat template (`run` only)\n"
 );
 
@@ -57,6 +63,31 @@ where
 fn next_val(args: &mut std::vec::IntoIter<String>, flag: &str) -> Result<String, String> {
     args.next()
         .ok_or_else(|| format!("missing value for {flag}"))
+}
+
+fn set_loopcd_env(flag: &str, value: &str) -> Result<(), String> {
+    match flag {
+        "--loopcd" => {
+            let mode = value.trim().to_ascii_lowercase();
+            match mode.as_str() {
+                "off" | "hidden" | "logits" | "adaptive" => std::env::set_var("INKWELL_LOOPCD_MODE", mode),
+                _ => return Err(format!("invalid loopcd mode: {value}; expected off|hidden|logits|adaptive")),
+            }
+        }
+        "--loopcd-omega" => {
+            let omega: f32 = value.parse().map_err(|_| format!("invalid loopcd omega: {value}"))?;
+            if !omega.is_finite() {
+                return Err(format!("invalid loopcd omega: {value}; expected a finite float"));
+            }
+            std::env::set_var("INKWELL_LOOPCD_OMEGA", value);
+        }
+        "--loopcd-ref" => {
+            value.parse::<usize>().map_err(|_| format!("invalid loopcd ref: {value}"))?;
+            std::env::set_var("INKWELL_LOOPCD_REF", value);
+        }
+        _ => unreachable!("unknown loopcd flag"),
+    }
+    Ok(())
 }
 
 /// Profile-level developer diagnostics setting: reads `dev = true` from
@@ -263,6 +294,10 @@ fn parse_serve_and_run(
                 opts.ctx = v.parse().map_err(|_| format!("invalid ctx: {v}"))?;
             }
             "--effort" => opts.default_effort = next_val(&mut args, "--effort")?,
+            "--loopcd" | "--loopcd-omega" | "--loopcd-ref" => {
+                let v = next_val(&mut args, &arg)?;
+                set_loopcd_env(&arg, &v)?;
+            }
             "--dev" | "-v" | "--verbose" => verbose = true,
             "-h" | "--help" => {
                 print!("{HELP_TEXT}");
@@ -321,6 +356,10 @@ fn parse_cli_opts(
                 opts.top_k = v.parse().map_err(|_| format!("invalid top-k: {v}"))?;
             }
             "--effort" => opts.effort = next_val(&mut args, "--effort")?,
+            "--loopcd" | "--loopcd-omega" | "--loopcd-ref" => {
+                let v = next_val(&mut args, &arg)?;
+                set_loopcd_env(&arg, &v)?;
+            }
             "--raw" => opts.raw = true,
             "--dev" | "-v" | "--verbose" => verbose = true,
             "-h" | "--help" => {
