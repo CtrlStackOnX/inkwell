@@ -256,13 +256,14 @@ impl KvQ {
         let qbytes = cap as usize * (krow + vrow + mrow);
         let hp_one = 8 * hp_cap as usize * 128 * 2;
         let total = qbytes + 2 * hp_one + 512;
+        let mf_tau_default = if cap >= 16384 { 5.0f32 } else { 0.0f32 };
         let mf_enabled = std::env::var("INKWELL_KVQ_MF_TAU").ok()
-            .and_then(|v| v.parse::<f32>().ok()).unwrap_or(0.0) > 0.0
+            .and_then(|v| v.parse::<f32>().ok()).unwrap_or(mf_tau_default) > 0.0
             && !is_swa && fmt == KvFormat::K8V4 && cap >= 4096;
         let mf_pages = if mf_enabled { cap / 16 } else { 0 };
         let mf_bytes = if mf_enabled { mf_pages as usize * (1024 + 512 + 96) } else { 0 };
         let mf_off = if mf_enabled { (total + 255) & !255 } else { total };
-        let hv = std::env::var("INKWELL_KVQ_HV").is_ok_and(|v| v == "1");
+        let hv = !std::env::var("INKWELL_KVQ_HV").is_ok_and(|v| v == "0");
         let buf = inkwell_cuda::DevBuf::new_bytes(mf_off + mf_bytes);
         buf.zero();
         let base = buf.dev_ptr() as usize;
