@@ -140,6 +140,7 @@ extern "C" {
     fn ink_launch_conv_step(x_in: *const f32, state: *mut f32, region_off: i32, w: *const f32, dyn_p: *const f32, ch: i32, n_heads: i32, scale: f32, out: *mut f32, snap: *mut f32, stream: *mut c_void);
     fn ink_launch_conv_step_add(x_in: *const f32, state: *mut f32, region_off: i32, w: *const f32, dyn_p: *const f32, residual: *const f32, ch: i32, n_heads: i32, scale: f32, out: *mut f32, snap: *mut f32, stream: *mut c_void);
     fn ink_launch_ctrl_apply(g3: *const f32, cur: *const f32, msg: *const f32, y: *mut f32, n: i32, ng: i32, stream: *mut c_void);
+    fn ink_launch_loopcd_logits(z_r: *const f32, z_ref: *const f32, out: *mut f32, n: i32, omega: f32, adaptive: i32, softcap: f32, stream: *mut c_void);
     fn ink_launch_rms2cat(x0: *const f32, x1: *const f32, y: *mut f32, n: i32, eps: f32, stream: *mut c_void);
     fn ink_launch_gf_apply(x: *const c_void, x_is_bf16: i32, y: *const f32, cur: *const f32, msg: *const f32, dst: *mut f32, n: i32, fo: i32, stream: *mut c_void);
     fn ink_launch_rms2down(x0: *const f32, x1: *const f32, w: *const c_void, w_is_bf16: i32, dst: *mut f32, n: i32, nrows: i32, eps: f32, stream: *mut c_void);
@@ -1051,6 +1052,12 @@ extern "C" {
 /// Raw device pointers; launched on the current stream.
 pub unsafe fn argmax_async(x: *const c_void, n: usize, out: *mut u32, ctr: *mut u32) {
     unsafe { ink_launch_argmax(x.cast(), n as i32, out, ctr, stream()) };
+}
+#[expect(missing_docs, reason = "stream-ordered raw-device-pointer FFI wrapper")]
+#[expect(clippy::cast_possible_truncation, clippy::cast_possible_wrap, reason = "vocab < i32::MAX")]
+pub unsafe fn loopcd_logits_async(z_r: *const f32, z_ref: *const f32, out: *mut f32,
+    n: usize, omega: f32, adaptive: i32, softcap: f32) {
+    unsafe { ink_launch_loopcd_logits(z_r, z_ref, out, n as i32, omega, adaptive, softcap, stream()) };
 }
 /// Record `e` on stream `s`.
 ///

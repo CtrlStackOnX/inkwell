@@ -80,6 +80,87 @@ __global__ void inkwell_softcap(float* __restrict__ x, int n, float cap) {
     if (i < n) x[i] = cap * tanhf(x[i] / cap);
 }
 
+__global__ void inkwell_loopcd_logits_kernel(const float* __restrict__ z_r,
+                                             const float* __restrict__ z_ref,
+                                             float* __restrict__ out,
+                                             int n, float omega, float softcap) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) {
+        float z = z_r[i] + omega * (z_r[i] - z_ref[i]);
+        if (softcap != 0.f) z = softcap * tanhf(z / softcap);
+        out[i] = z;
+    }
+}
+
+__global__ void inkwell_loopcd_margin_stats(const float* __restrict__ z_r,
+                                            int n,
+                                            float* __restrict__ d_w_eff,
+                                            float omega) {
+    __shared__ float s_top1[256];
+    __shared__ float s_top2[256];
+    __shared__ float s_sum[256];
+    const int tid = threadIdx.x;
+    const float neg_inf = -3.4028234663852886e38f;
+    float top1 = neg_inf;
+    float top2 = neg_inf;
+    for (int i = tid; i < n; i += blockDim.x) {
+        const float z = z_r[i];
+        if (z > top1) {
+            top2 = top1;
+            top1 = z;
+        } else if (z > top2) {
+            top2 = z;
+        }
+    }
+    s_top1[tid] = top1;
+    s_top2[tid] = top2;
+    __syncthreads();
+    for (int stride = blockDim.x / 2; stride > 0; stride >>= 1) {
+        if (tid < stride) {
+            const float a1 = s_top1[tid];
+            const float a2 = s_top2[tid];
+            const float b1 = s_top1[tid + stride];
+            const float b2 = s_top2[tid + stride];
+            s_top1[tid] = fmaxf(a1, b1);
+            s_top2[tid] = fmaxf(fminf(a1, b1), fmaxf(a2, b2));
+        }
+        __syncthreads();
+    }
+    top1 = s_top1[0];
+    top2 = s_top2[0];
+
+    float sum_exp = 0.f;
+    for (int i = tid; i < n; i += blockDim.x) sum_exp += __expf(z_r[i] - top1);
+    s_sum[tid] = sum_exp;
+    __syncthreads();
+    for (int stride = blockDim.x / 2; stride > 0; stride >>= 1) {
+        if (tid < stride) s_sum[tid] += s_sum[tid + stride];
+        __syncthreads();
+    }
+    if (tid == 0) {
+        const float z = fmaxf(s_sum[0], 1e-12f);
+        const float p1 = 1.0f / z;
+        const float p2 = __expf(top2 - top1) / z;
+        const float margin = fmaxf(0.0f, fminf(1.0f, p1 - p2));
+        *d_w_eff = omega * (1.0f - margin);
+    }
+}
+
+__global__ void inkwell_loopcd_apply_kernel(const float* __restrict__ z_r,
+                                            const float* __restrict__ z_ref,
+                                            float* __restrict__ out,
+                                            int n,
+                                            const float* __restrict__ d_w_eff,
+                                            float softcap) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) {
+        const float w = *d_w_eff;
+        float z = z_r[i] + w * (z_r[i] - z_ref[i]);
+        if (softcap != 0.f) z = softcap * tanhf(z / softcap);
+        out[i] = z;
+    }
+}
+
 // SITU-ish elementwise: y = x * sigmoid(beta * x)  (silu family; beta=1 -> silu)
 __global__ void inkwell_silu(float* __restrict__ x, int n, float beta) {
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
@@ -111,6 +192,24 @@ void inkwell_gate_mul_launch(float* y, const float* a, const float* b, int n) {
 }
 void inkwell_softcap_launch(float* x, int n, float cap) {
     inkwell_softcap<<<(n + 255) / 256, 256>>>(x, n, cap);
+}
+void ink_launch_loopcd_logits(const float* z_r, const float* z_ref, float* out,
+                              int n, float omega, int adaptive, float softcap,
+                              void* stream) {
+    static float* g_loopcd_w_eff = nullptr;
+    cudaStream_t st = (cudaStream_t)stream;
+    int use_adaptive = adaptive;
+    if (use_adaptive && !g_loopcd_w_eff &&
+            cudaMalloc((void**)&g_loopcd_w_eff, sizeof(float)) != cudaSuccess) {
+        use_adaptive = 0;
+    }
+    const int grid = (n + 255) / 256;
+    if (use_adaptive) {
+        inkwell_loopcd_margin_stats<<<1, 256, 0, st>>>(z_r, n, g_loopcd_w_eff, omega);
+        inkwell_loopcd_apply_kernel<<<grid, 256, 0, st>>>(z_r, z_ref, out, n, g_loopcd_w_eff, softcap);
+    } else {
+        inkwell_loopcd_logits_kernel<<<grid, 256, 0, st>>>(z_r, z_ref, out, n, omega, softcap);
+    }
 }
 void inkwell_silu_launch(float* x, int n, float beta) {
     inkwell_silu<<<(n + 255) / 256, 256>>>(x, n, beta);

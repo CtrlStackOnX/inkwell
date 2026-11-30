@@ -96,6 +96,60 @@ fn attn_chunk_len(regime: u8) -> i32 {
     i32::try_from(v).expect("attention chunk length fits i32")
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LoopCdMode {
+    Off,
+    Hidden,
+    Logits,
+    Adaptive,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct LoopCdCfg {
+    mode: LoopCdMode,
+    omega: f32,
+    ref_pass: usize,
+}
+
+fn loopcd_cfg(np: usize) -> LoopCdCfg {
+    static CFG: std::sync::OnceLock<LoopCdCfg> = std::sync::OnceLock::new();
+    let mut cfg = *CFG.get_or_init(|| {
+        let mode_s = std::env::var("INKWELL_LOOPCD_MODE")
+            .unwrap_or_else(|_| "off".into())
+            .trim()
+            .to_ascii_lowercase();
+        let mode = match mode_s.as_str() {
+            "" | "off" => LoopCdMode::Off,
+            "hidden" => LoopCdMode::Hidden,
+            "logits" => LoopCdMode::Logits,
+            "adaptive" => LoopCdMode::Adaptive,
+            other => panic!("unknown INKWELL_LOOPCD_MODE={other}; expected off|hidden|logits|adaptive"),
+        };
+        let omega_default = match mode {
+            LoopCdMode::Hidden => 0.40,
+            LoopCdMode::Logits | LoopCdMode::Adaptive => 0.50,
+            LoopCdMode::Off => 0.0,
+        };
+        let omega = match std::env::var("INKWELL_LOOPCD_OMEGA") {
+            Ok(v) => v.parse::<f32>().unwrap_or(f32::NAN),
+            Err(_) => omega_default,
+        };
+        let ref_default = match mode {
+            LoopCdMode::Hidden => 1,
+            LoopCdMode::Logits | LoopCdMode::Adaptive | LoopCdMode::Off => 0,
+        };
+        let ref_pass = std::env::var("INKWELL_LOOPCD_REF").ok()
+            .and_then(|v| v.parse::<i128>().ok())
+            .unwrap_or(i128::from(ref_default))
+            .clamp(0, np.saturating_sub(1) as i128) as usize;
+        LoopCdCfg { mode, omega, ref_pass }
+    });
+    cfg.ref_pass = cfg.ref_pass.min(np.saturating_sub(1));
+    if cfg.omega == 0.0 || !cfg.omega.is_finite() {
+        cfg.mode = LoopCdMode::Off;
+    }
+    cfg
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum KvFormat {
@@ -330,6 +384,7 @@ pub struct Runner {
     /// unembed as EXL3 (REXL3)
     output_exl3: Option<usize>,
     cfg: InklingConfig,
+    loopcd_args: Option<Box<LoopCdArgs>>,
     layers: Vec<L>,
     // globals
     tok_embd: Ptr, embd_src: (*const u8, i32, usize), embd_dev: *mut std::ffi::c_void, embd_row: Ptr, tok_norm: Ptr, output: Ptr, output_norm: Ptr, output_res_query: Ptr,
@@ -545,6 +600,27 @@ unsafe extern "C" fn exl3_ntok_cb(dst: *mut std::ffi::c_void, _ith: i32, _nth: i
 #[must_use]
 pub fn exl3_ntok_cb_addr() -> usize {
     exl3_ntok_cb as usize
+}
+
+#[derive(Debug)]
+struct LoopCdArgs {
+    omega: f32,
+    adaptive: i32,
+    softcap: f32,
+}
+
+unsafe extern "C" fn loopcd_logits_cb(dst: *mut std::ffi::c_void, _ith: i32, _nth: i32, ud: *mut std::ffi::c_void) {
+    let a = unsafe { &*ud.cast::<LoopCdArgs>() };
+    unsafe { inkwell_cuda::set_stream(inkwell_ggml::cuda_stream()) };
+    let z_r = unsafe { inkwell_ggml::ink_tensor_data(inkwell_ggml::ink_tensor_src(dst, 0)) as *const f32 };
+    let z_ref = unsafe { inkwell_ggml::ink_tensor_data(inkwell_ggml::ink_tensor_src(dst, 1)) as *const f32 };
+    let out = unsafe { inkwell_ggml::ink_tensor_data(dst) as *mut f32 };
+    let n = unsafe { inkwell_ggml::ink_tensor_ne(dst, 0) } as usize;
+    unsafe { inkwell_cuda::loopcd_logits_async(z_r, z_ref, out, n, a.omega, a.adaptive, a.softcap) };
+}
+
+fn loopcd_logits_cb_addr() -> usize {
+    loopcd_logits_cb as *const () as usize
 }
 
 /// `ggml_custom_op_t`: device→device copy of src[0] into `*(ud as *mut *mut c_void)`.
@@ -1622,7 +1698,7 @@ impl Runner {
             in_buf: None,
             rt, sched, dev_buf, cpu_buf, w, pinned, expert_dev: Vec::new(), moe_args,
             exl3_w: Vec::new(), exl3_blk: Vec::new(), moe_args_exl3: Vec::new(), output_exl3: None,
-            cfg: cfg.clone(), layers,
+            cfg: cfg.clone(), loopcd_args: None, layers,
             tok_embd, embd_src, embd_dev, embd_row, tok_norm, output, output_norm, output_res_query,
             msg_query_packed: Ptr(std::ptr::null_mut()), out_head,
             k_arena, v_arena, conv_state, kvq, conv_snap: Vec::new(), block_feats: None, feat_ud: std::cell::RefCell::new(Vec::new()), feat_ops: std::cell::RefCell::new(Vec::new()), max_ctx, swa, swa_oracle, swa_legacy_min, visits,
@@ -2701,7 +2777,7 @@ impl Runner {
             rt, sched, dev_buf, cpu_buf,
             w: HashMap::new(), pinned, expert_dev,
             moe_args: Vec::new(), exl3_w, exl3_blk, moe_args_exl3, output_exl3,
-            cfg: cfg.clone(), layers,
+            cfg: cfg.clone(), loopcd_args: None, layers,
             tok_embd, embd_src, embd_dev, embd_row, tok_norm, output, output_norm, output_res_query,
             msg_query_packed, out_head,
             k_arena, v_arena, conv_state, kvq, conv_snap: Vec::new(), block_feats: None, feat_ud: std::cell::RefCell::new(Vec::new()), feat_ops: std::cell::RefCell::new(Vec::new()), max_ctx, swa, swa_oracle, swa_legacy_min, visits, n_full,
@@ -2769,6 +2845,18 @@ impl Runner {
                     exl3_cb_addr(), (e as *const Exl3W).cast_mut().cast()) })
             }
             None => t::mmq(c, w.expect(key), x),
+        }
+    }
+
+    fn decode_lm_head(&self, x: Ptr) -> Ptr {
+        let c = self.cur_ctx;
+        if let Some(oi) = self.output_exl3 {
+            let e = &*self.exl3_w[oi];
+            let mut args = [x.0];
+            Ptr(unsafe { inkwell_ggml::custom_4d(c.0, F32, [e.n as i64, 1, 1, 1], &mut args,
+                exl3_cb_addr(), (e as *const Exl3W).cast_mut().cast()) })
+        } else {
+            t::mmq(c, self.output, x)
         }
     }
 
@@ -4025,6 +4113,11 @@ impl Runner {
 
         // driver: prelude, n_passes loop, tail
         let (start, end, np) = (6usize, 18usize, 3usize);
+        let loopcd = loopcd_cfg(np);
+        let own_head = self.out_head.is_some();
+        let loopcd_on = loopcd.mode != LoopCdMode::Off && !skip_head && !own_head;
+        let mut loopcd_ref_cur: Option<Ptr> = None;
+        let mut loopcd_ref_blocks: Option<Vec<Ptr>> = None;
         let mut blocks: Vec<Ptr> = Vec::new();
         let mut stores: Vec<Ptr> = Vec::new();
         let mut vi = 0usize;
@@ -4067,6 +4160,15 @@ impl Runner {
                 }
                 vi += 1;
             }
+            if loopcd_on && pass == loopcd.ref_pass {
+                loopcd_ref_cur = Some(cur);
+                loopcd_ref_blocks = Some(blocks.clone());
+            }
+        }
+        if loopcd_on && loopcd.mode == LoopCdMode::Hidden {
+            let omega = loopcd.omega;
+            let ref_cur = loopcd_ref_cur.expect("loopcd hidden reference pass");
+            cur = t::add(c, t::scale(c, cur, 1.0 + omega), t::scale(c, ref_cur, -omega));
         }
         for il in end..24 {
             let (_il_v, slot) = self.visits[vi];
@@ -4080,19 +4182,30 @@ impl Runner {
         cur = self.norm(cur, self.output_norm);
         self.dump("result_norm", cur);
         let head_in = cur;
-        let own_head = self.out_head.is_some();
         if !skip_head && !own_head {
-            cur = if let Some(oi) = self.output_exl3 {
-                let e = &*self.exl3_w[oi];
-                let mut args = [cur.0];
-                Ptr(unsafe { inkwell_ggml::custom_4d(c.0, F32, [e.n as i64, 1, 1, 1], &mut args,
-                    exl3_cb_addr(), (e as *const Exl3W).cast_mut().cast()) })
+            let z_r = self.decode_lm_head(cur);
+            if loopcd_on && matches!(loopcd.mode, LoopCdMode::Logits | LoopCdMode::Adaptive) {
+                let ref_cur = loopcd_ref_cur.expect("loopcd logits reference pass");
+                let ref_blocks = loopcd_ref_blocks.as_ref().expect("loopcd logits reference blocks");
+                let ref_h = t::reshape2(c, self.mix(ref_blocks, ref_cur, self.output_res_query), n_embd, 1);
+                let ref_h = self.norm(ref_h, self.output_norm);
+                let z_ref = self.decode_lm_head(ref_h);
+                let n = t::ne(z_r, 0);
+                let adaptive = i32::from(loopcd.mode == LoopCdMode::Adaptive);
+                let ud = self.loopcd_args.get_or_insert_with(|| Box::new(LoopCdArgs {
+                    omega: loopcd.omega,
+                    adaptive,
+                    softcap: self.cfg.softcap,
+                })).as_ref() as *const LoopCdArgs;
+                let mut args = [z_r.0, z_ref.0];
+                cur = Ptr(unsafe { inkwell_ggml::custom_4d(c.0, F32, [n, 1, 1, 1], &mut args,
+                    loopcd_logits_cb_addr(), (ud as *mut LoopCdArgs).cast()) });
             } else {
-                t::mmq(c, self.output, cur)
-            };
-            if self.cfg.softcap != 0.0 {
-                let cap = self.cfg.softcap;
-                cur = t::scale(c, t::tanh(c, t::scale(c, cur, 1.0 / cap)), cap);
+                cur = z_r;
+                if self.cfg.softcap != 0.0 {
+                    let cap = self.cfg.softcap;
+                    cur = t::scale(c, t::tanh(c, t::scale(c, cur, 1.0 / cap)), cap);
+                }
             }
         }
         t::output(cur);
