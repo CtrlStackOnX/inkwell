@@ -263,8 +263,10 @@ impl KvQ {
         let mf_pages = if mf_enabled { cap / 16 } else { 0 };
         let mf_bytes = if mf_enabled { mf_pages as usize * (1024 + 512 + 96) } else { 0 };
         let mf_off = if mf_enabled { (total + 255) & !255 } else { total };
-        let hv = !std::env::var("INKWELL_KVQ_HV").is_ok_and(|v| v == "0");
+        let hv_env = std::env::var("INKWELL_KVQ_HV").ok();
+        let hv = if fmt == KvFormat::K8V4 { hv_env.as_deref() != Some("0") } else { hv_env.as_deref() == Some("1") };
         let hk = std::env::var("INKWELL_KVQ_HK").is_ok_and(|v| v == "1");
+        let rot_fmt = matches!(fmt, KvFormat::K8V4 | KvFormat::K8V4G32 | KvFormat::K8V6 | KvFormat::Int8);
         let buf = inkwell_cuda::DevBuf::new_bytes(mf_off + mf_bytes);
         buf.zero();
         let base = buf.dev_ptr() as usize;
@@ -284,8 +286,8 @@ impl KvQ {
             khp: if hp_cap == 0 { std::ptr::null_mut() } else { khp as *mut u8 }, vhp: if hp_cap == 0 { std::ptr::null_mut() } else { vhp as *mut u8 },
             cap: cap as i32, hp_cap, swa: swa as i32, sinks, local, is_swa: i32::from(is_swa), fmt: fmt.code(),
             krow: krow as i32, vrow: vrow as i32, mrow: mrow as i32,
-            hv_rot: i32::from(fmt == KvFormat::K8V4 && hp_cap == 0 && hv),
-            hk_rot: i32::from(fmt == KvFormat::K8V4 && hp_cap == 0 && hk),
+            hv_rot: i32::from(rot_fmt && hp_cap == 0 && hv),
+            hk_rot: i32::from(rot_fmt && hp_cap == 0 && hk),
             mf_k: if mf_enabled { mf_k as *mut u8 } else { std::ptr::null_mut() },
             mf_v: if mf_enabled { mf_v as *mut u8 } else { std::ptr::null_mut() },
             mf_m: if mf_enabled { mf_m as *mut u8 } else { std::ptr::null_mut() },

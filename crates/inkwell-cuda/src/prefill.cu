@@ -3857,8 +3857,8 @@ extern "C" void ink_launch_flash_prefill_gqa3_snap_kvq(const PfKvQSlot* qslot, c
         const void* KS, const void* VS, int snap_start, int snap_len, void* stream) {
     dim3 g(8, (C + 31) / 32);
     const bool raw_snap = snap_len > 0 && pf_k8v4_raw_snap_ok(qslot, kv_cap, swa_win, snap_len, KS, VS);
-    const int hv_rot = qslot != nullptr && qslot->fmt == INK_KVQ_K8V4 ? qslot->hv_rot : 0;
-    const int hk_rot = qslot != nullptr && qslot->fmt == INK_KVQ_K8V4 ? qslot->hk_rot : 0;
+    const int hv_rot = qslot != nullptr ? qslot->hv_rot : 0;
+    const int hk_rot = qslot != nullptr ? qslot->hk_rot : 0;
     const bool fast = qslot != nullptr && qslot->fmt == INK_KVQ_K8V4 && qslot->hp_cap == 0 &&
         pf_k8v4_fast_enabled() && (snap_len <= 0 || raw_snap);
     if (fast) {

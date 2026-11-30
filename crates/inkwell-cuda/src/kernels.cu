@@ -2667,6 +2667,8 @@ static float* g_mf_mxrec = nullptr;
 
 template<int FMT> __host__ __device__ constexpr bool ink_kvq_k8v4fam() { return FMT == INK_KVQ_K8V4 || FMT == INK_KVQ_K8V4G32; }
 template<int FMT> __host__ __device__ constexpr bool ink_kvq_k8v6() { return FMT == INK_KVQ_K8V6; }
+template<int FMT> __host__ __device__ constexpr bool ink_kvq_hadamard() { return FMT == INK_KVQ_INT8 || FMT == INK_KVQ_K8V4 || FMT == INK_KVQ_K8V4G32 || FMT == INK_KVQ_K8V6; }
+__host__ __device__ constexpr bool ink_kvq_hadamard_fmt(int fmt) { return fmt == INK_KVQ_INT8 || fmt == INK_KVQ_K8V4 || fmt == INK_KVQ_K8V4G32 || fmt == INK_KVQ_K8V6; }
 template<int FMT> __host__ __device__ constexpr bool ink_kvq_k10v6() { return FMT == INK_KVQ_K10V6; }
 template<int FMT> __host__ __device__ constexpr bool ink_kvq_v6() { return ink_kvq_k8v6<FMT>() || ink_kvq_k10v6<FMT>(); }
 
@@ -2993,7 +2995,7 @@ __device__ void ink_kvq_store_quant(InkKvQSlot slot, int qrow, int hk, int d,
     ek[d] = ekv;
     ev[d] = evv;
     __syncthreads();
-    if (slot.fmt == INK_KVQ_K8V4) {
+    if (ink_kvq_hadamard_fmt(slot.fmt)) {
         if (slot.hk_rot != 0) ink_had128_smem(ek, d, true);
         if (slot.hv_rot != 0) ink_had128_smem(ev, d, true);
     }
@@ -3819,7 +3821,7 @@ __global__ void inkwell_attn_kvq_splitw(InkKvQSlot slot, const int* __restrict__
         const float* qp = Q + (size_t)qbase * q_s2 + d0;
         #pragma unroll
         for (int f = 0; f < 8; ++f) qr[f] = qp[f];
-        if (slot.hk_rot != 0 && FMT == INK_KVQ_K8V4) ink_had128_lane8(qr, sl);
+        if (slot.hk_rot != 0 && ink_kvq_hadamard<FMT>()) ink_had128_lane8(qr, sl);
     }
 
     InkKvqRaw8 qcur{}, qnext{};
@@ -4029,7 +4031,7 @@ __global__ void inkwell_attn_kvq_qg3(InkKvQSlot slot, const int* __restrict__ po
             const float* qptr = Q + (size_t)(qbase + g) * q_s2 + d0;
             #pragma unroll
             for (int f = 0; f < 4; ++f) qr[g][f] = qptr[f];
-            if (slot.hk_rot != 0 && FMT == INK_KVQ_K8V4) ink_had128_lane4(qr[g], lane);
+            if (slot.hk_rot != 0 && ink_kvq_hadamard<FMT>()) ink_had128_lane4(qr[g], lane);
         }
     }
 
@@ -4237,7 +4239,7 @@ extern "C" int ink_launch_attn_kvq_dyn(const InkKvQSlot* slot, const int* pos, c
         qscales = (float*)(qbuf + (use_dp4a == 3 ? 3072 : (use_dp4a == 4 ? 4096 : 7168)));
         inkwell_kvq_quantq<<<dim3((unsigned)nh), 32, 0, (cudaStream_t)stream>>>(
             (const float*)Q, (int)q_s2, (int)nh, qbuf, use_dp4a,
-            slot->fmt == INK_KVQ_K8V4 ? slot->hk_rot : 0);
+            ink_kvq_hadamard_fmt(slot->fmt) ? slot->hk_rot : 0);
     }
     const dim3 gp((unsigned)(max_chunks * ((use_qg3 || use_gqa3) ? 1 : nsub)), 8);
     const size_t smw = (INKWELL_ATTN_MAX_QG * 128 + 2 * INKWELL_ATTN_MAX_QG) * 4;
@@ -4356,7 +4358,8 @@ extern "C" int ink_launch_attn_kvq_dyn(const InkKvQSlot* slot, const int* pos, c
     }
     #undef INK_LAUNCH_KVQ_SPLIT
     inkwell_attn_decode_reduce_dyn<<<dim3((unsigned)nh), 128, 0, (cudaStream_t)stream>>>(
-        part, (const float*)mask, (float*)out, (int)nh, d_nkv, 128, chunk_len, use_mf ? 1 : 0, slot->hv_rot);
+        part, (const float*)mask, (float*)out, (int)nh, d_nkv, 128, chunk_len, use_mf ? 1 : 0,
+        ink_kvq_hadamard_fmt(slot->fmt) ? slot->hv_rot : 0);
     return 1;
 }
 
