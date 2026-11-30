@@ -4351,6 +4351,28 @@ __global__ void inkwell_attn_mf_mxrec_reduce(const float* __restrict__ part, con
 
 #include "attn_kvq_gqa3.cuh"
 
+template<int FMTV>
+static inline void ink_launch_gqa3_v2_row_kernel(const InkKvQSlot* slot, const int* pos,
+        const void* Q, const void* bias, const void* mask, float* part, int nh, const int* d_nkv,
+        int q_s2, int b_s2, float scale, int chunk_len, int mask_zero, int bias_mode, int swa,
+        int rel_extent, const unsigned char* qbuf, const float* qscales, dim3 gp, bool use_pkv,
+        void* stream) {
+    const size_t smg0 = (size_t)(4 * 3 * 128 + 4 * 3 * 2 + 4 * 3 * 16) * 4;
+    if constexpr (FMTV == INK_KVQ_K8V4) {
+        if (use_pkv) {
+            inkwell_attn_kvq_gqa3_v2_row<FMTV, 8, true><<<gp, dim3(128), smg0 + (size_t)4 * 3 * 16 * 4,
+                (cudaStream_t)stream>>>(*slot, pos, (const float*)Q, (const float*)bias, (const float*)mask,
+                part, nh, d_nkv, q_s2, b_s2, scale, chunk_len, mask_zero, bias_mode, swa, rel_extent,
+                qbuf, qscales);
+            return;
+        }
+    }
+    inkwell_attn_kvq_gqa3_v2_row<FMTV, 8, false><<<gp, dim3(128), smg0, (cudaStream_t)stream>>>(
+        *slot, pos, (const float*)Q, (const float*)bias, (const float*)mask, part,
+        nh, d_nkv, q_s2, b_s2, scale, chunk_len, mask_zero, bias_mode, swa, rel_extent,
+        qbuf, qscales);
+}
+
 extern "C" int ink_launch_attn_kvq_dyn(const InkKvQSlot* slot, const int* pos, const int* d_nkv,
                                        const void* Q, const void* bias, const void* mask, void* out,
                                        long long nh, long long cap, long long q_s2, long long b_s2,
@@ -4367,7 +4389,8 @@ extern "C" int ink_launch_attn_kvq_dyn(const InkKvQSlot* slot, const int* pos, c
     const int use_dp4a = ink_kvq_dp4a_mode(fmt_dp4a);
     bool use_gqa3 = slot->hp_cap == 0 && nh / 8 == 3 && use_dp4a == 2 &&
         (slot->fmt == INK_KVQ_K8V4 || slot->fmt == INK_KVQ_K8V4G32) && getenv("INKWELL_NO_KVQ_GQA3") == nullptr &&
-        (slot->fmt != INK_KVQ_K8V4 || (slot->cap & 15) == 0) && slot->pkv_pat == nullptr;
+        (slot->fmt != INK_KVQ_K8V4 || (slot->cap & 15) == 0) &&
+        (slot->pkv_pat == nullptr || (slot->fmt == INK_KVQ_K8V4 && slot->pkv_idx != nullptr));
     const char* gqa3_chunk_env = getenv("INKWELL_KVQ_GQA3_CHUNK");
     if (use_gqa3 && gqa3_chunk_env) {
         const int gc = atoi(gqa3_chunk_env);
@@ -4403,11 +4426,9 @@ extern "C" int ink_launch_attn_kvq_dyn(const InkKvQSlot* slot, const int* pos, c
     const size_t smw = (INKWELL_ATTN_MAX_QG * 128 + 2 * INKWELL_ATTN_MAX_QG) * 4;
     #define INK_LAUNCH_KVQ_SPLIT(FMTV) \
         if (use_gqa3) { \
-            const size_t smg = (size_t)(4 * 3 * 128 + 4 * 3 * 2 + 4 * 3 * 16) * 4; \
-            inkwell_attn_kvq_gqa3_v2_row<FMTV, 8><<<gp, dim3(128), smg, (cudaStream_t)stream>>>( \
-                *slot, pos, (const float*)Q, (const float*)bias, (const float*)mask, part, \
-                (int)nh, d_nkv, (int)q_s2, (int)b_s2, scale, chunk_len, mask_zero, \
-                bias_mode, swa, rel_extent, qbuf, qscales); \
+            ink_launch_gqa3_v2_row_kernel<FMTV>(slot, pos, Q, bias, mask, part, (int)nh, d_nkv, \
+                (int)q_s2, (int)b_s2, scale, chunk_len, mask_zero, bias_mode, swa, rel_extent, \
+                qbuf, qscales, gp, slot->pkv_pat != nullptr && slot->pkv_idx != nullptr, stream); \
         } else if (slot->hp_cap > 0) { \
             if (use_dp4a == 2) { \
                 inkwell_attn_kvq_splitw<FMTV, true, 2><<<gp, dim3(64), smw, (cudaStream_t)stream>>>( \

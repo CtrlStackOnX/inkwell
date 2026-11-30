@@ -128,12 +128,13 @@ struct InkGqaVecPtr {
     const unsigned char* mp;
 };
 
-template<bool LOW, bool CONST_BIAS>
+template<bool LOW, bool CONST_BIAS, bool USE_PKV = false>
 __device__ __forceinline__ void ink_gqa_process_token(
         const InkF3dRawKV& qcur, const bool valid,
         const float bcur[3], const float mcur,
         const uint2 qpack[3], const uint2 qpackl[3], const float qscale_s[3],
-        float acc[3][8], float bacc[3], float mst[3], float lst[3]) {
+        float acc[3][8], float bacc[3], float mst[3], float lst[3],
+        const unsigned int pid = 255u, const int sl = 0, float* wpat = nullptr) {
     const float kscv = ink_kvq_half_as_float(qcur.kscw);
     int isum[3];
     #pragma unroll
@@ -184,12 +185,19 @@ __device__ __forceinline__ void ink_gqa_process_token(
                 mst[g] = sc[g];
                 lst[g] = fmaf(lst[g], c, 1.f);
                 bacc[g] = fmaf(bacc[g], c, vmn);
+                if constexpr (USE_PKV) {
+                    wpat[g] *= c;
+                    if (pid == (unsigned int)sl) wpat[g] += 1.f;
+                }
                 #pragma unroll
                 for (int f = 0; f < 8; ++f) acc[g][f] = fmaf(vsc, qf[f], acc[g][f] * c);
             } else {
                 const float p = __expf(sc[g] - mold);
                 lst[g] += p;
                 bacc[g] = fmaf(p, vmn, bacc[g]);
+                if constexpr (USE_PKV) {
+                    if (pid == (unsigned int)sl) wpat[g] += p;
+                }
                 const float wv = p * vsc;
                 #pragma unroll
                 for (int f = 0; f < 8; ++f) acc[g][f] = fmaf(wv, qf[f], acc[g][f]);
@@ -285,20 +293,26 @@ __device__ __forceinline__ InkGqaPairRaw ink_gqa_load_pair(const InkGqaVecPtr& p
     return r;
 }
 
-template<bool CONST_BIAS>
+template<bool CONST_BIAS, bool USE_PKV = false>
 __device__ __forceinline__ void ink_gqa_rows_vec2(
         InkGqaVecPtr qp, const int j0, const int j1, const int stream, const int sl,
         const float* __restrict__ bias, const float* __restrict__ mask,
         const int hq0, const int b_s2, const int pos, const int n_kv,
         const int bias_mode, const int swa, const int rel_extent, const int mask_zero,
         const uint2 qpack[3], const uint2 qpackl[3], const float qscale_s[3],
-        float acc[3][8], float bacc[3], float mst[3], float lst[3]) {
+        float acc[3][8], float bacc[3], float mst[3], float lst[3],
+        const uint8_t* __restrict__ pkv_idx = nullptr, const int hk = 0, float* wpat = nullptr) {
     constexpr int NST = 8;
     InkGqaPairRaw qcur{}, qnext{};
     float bcur[2][3] = {}, bnext[2][3] = {}, mcur[2] = {}, mnext[2] = {};
+    unsigned int pidcur[2] = {255u, 255u}, pidnext[2] = {255u, 255u};
     const int first = j0 + stream;
     if (first < j1) {
         qcur = ink_gqa_load_pair(qp, sl);
+        if constexpr (USE_PKV) {
+            pidcur[0] = (unsigned int)__ldg(pkv_idx + (size_t)first * 8 + hk);
+            if (first + NST < j1) pidcur[1] = (unsigned int)__ldg(pkv_idx + (size_t)(first + NST) * 8 + hk);
+        }
         if constexpr (!CONST_BIAS) {
             #pragma unroll
             for (int t = 0; t < 2; ++t) {
@@ -320,6 +334,10 @@ __device__ __forceinline__ void ink_gqa_rows_vec2(
         qp.mp += 192;
         if (jn < j1) {
             qnext = ink_gqa_load_pair(qp, sl);
+            if constexpr (USE_PKV) {
+                pidnext[0] = (unsigned int)__ldg(pkv_idx + (size_t)jn * 8 + hk);
+                if (jn + NST < j1) pidnext[1] = (unsigned int)__ldg(pkv_idx + (size_t)(jn + NST) * 8 + hk);
+            }
             if constexpr (!CONST_BIAS) {
                 #pragma unroll
                 for (int t = 0; t < 2; ++t) {
@@ -332,11 +350,15 @@ __device__ __forceinline__ void ink_gqa_rows_vec2(
                 }
             }
         }
-        ink_gqa_process_token<true, CONST_BIAS>(qcur.a, ja < j1, bcur[0], mcur[0], qpack, qpackl, qscale_s,
-                                                acc, bacc, mst, lst);
-        ink_gqa_process_token<true, CONST_BIAS>(qcur.b, jbv < j1, bcur[1], mcur[1], qpack, qpackl, qscale_s,
-                                                acc, bacc, mst, lst);
+        ink_gqa_process_token<true, CONST_BIAS, USE_PKV>(qcur.a, ja < j1, bcur[0], mcur[0], qpack, qpackl, qscale_s,
+                                                acc, bacc, mst, lst, pidcur[0], sl, wpat);
+        ink_gqa_process_token<true, CONST_BIAS, USE_PKV>(qcur.b, jbv < j1, bcur[1], mcur[1], qpack, qpackl, qscale_s,
+                                                acc, bacc, mst, lst, pidcur[1], sl, wpat);
         qcur = qnext;
+        if constexpr (USE_PKV) {
+            pidcur[0] = pidnext[0];
+            pidcur[1] = pidnext[1];
+        }
         if constexpr (!CONST_BIAS) {
             #pragma unroll
             for (int t = 0; t < 2; ++t) {
@@ -349,7 +371,7 @@ __device__ __forceinline__ void ink_gqa_rows_vec2(
 }
 
 
-template<int FMT, int NST>
+template<int FMT, int NST, bool USE_PKV = false>
 __global__ void inkwell_attn_kvq_gqa3_v2_row(InkKvQSlot slot, const int* __restrict__ posp,
         const float* __restrict__ Q, const float* __restrict__ bias,
         const float* __restrict__ mask, float* __restrict__ part,
@@ -362,6 +384,7 @@ __global__ void inkwell_attn_kvq_gqa3_v2_row(InkKvQSlot slot, const int* __restr
     float* smm = sacc + NW * 3 * 128;
     float* sml = smm + NW * 3;
     float* smb = sml + NW * 3;
+    float* swp = smb + NW * 3 * 16;
 
     const int tid = threadIdx.x;
     const int lane = tid & 31;
@@ -393,6 +416,7 @@ __global__ void inkwell_attn_kvq_gqa3_v2_row(InkKvQSlot slot, const int* __restr
 
     float acc[3][8] = {};
     float bacc[3] = {}, mst[3], lst[3] = {};
+    float wpat[3] = {};
     #pragma unroll
     for (int g = 0; g < 3; ++g) mst[g] = -1e30f;
 
@@ -407,11 +431,13 @@ __global__ void inkwell_attn_kvq_gqa3_v2_row(InkKvQSlot slot, const int* __restr
         qp.vp = slot.vq + ((size_t)hk * ntiles + tile) * 1024 + rs * 128 + sl * 8;
         qp.mp = slot.meta + ((size_t)hk * ntiles + tile) * 192 + rs * 24;
         if (const_bias) {
-            ink_gqa_rows_vec2<true>(qp, j0, j1, stream, sl, bias, mask, hq0, b_s2, pos, n_kv,
-                bias_mode, swa, rel_extent, mask_zero, qpack, qpackl, qscale_s, acc, bacc, mst, lst);
+            ink_gqa_rows_vec2<true, USE_PKV>(qp, j0, j1, stream, sl, bias, mask, hq0, b_s2, pos, n_kv,
+                bias_mode, swa, rel_extent, mask_zero, qpack, qpackl, qscale_s, acc, bacc, mst, lst,
+                slot.pkv_idx, hk, wpat);
         } else {
-            ink_gqa_rows_vec2<false>(qp, j0, j1, stream, sl, bias, mask, hq0, b_s2, pos, n_kv,
-                bias_mode, swa, rel_extent, mask_zero, qpack, qpackl, qscale_s, acc, bacc, mst, lst);
+            ink_gqa_rows_vec2<false, USE_PKV>(qp, j0, j1, stream, sl, bias, mask, hq0, b_s2, pos, n_kv,
+                bias_mode, swa, rel_extent, mask_zero, qpack, qpackl, qscale_s, acc, bacc, mst, lst,
+                slot.pkv_idx, hk, wpat);
         }
     } else {
         InkKvqPtr8<FMT> qp = ink_kvq_ptr8<FMT>(slot, j0 + stream, hk, sl);
@@ -431,12 +457,14 @@ __global__ void inkwell_attn_kvq_gqa3_v2_row(InkKvQSlot slot, const int* __restr
         const float mo = __shfl_xor_sync(0xffffffffu, mst[g], 16);
         const float lo = __shfl_xor_sync(0xffffffffu, lst[g], 16);
         const float bo = __shfl_xor_sync(0xffffffffu, bacc[g], 16);
+        const float wo_pat = USE_PKV ? __shfl_xor_sync(0xffffffffu, wpat[g], 16) : 0.f;
         const float mx = fmaxf(mst[g], mo);
         const float wc = __expf(mst[g] - mx);
         const float wo = __expf(mo - mx);
         mst[g] = mx;
         lst[g] = lst[g] * wc + lo * wo;
         bacc[g] = bacc[g] * wc + bo * wo;
+        if constexpr (USE_PKV) wpat[g] = wpat[g] * wc + wo_pat * wo;
         #pragma unroll
         for (int f = 0; f < 8; ++f) {
             const float ao = __shfl_xor_sync(0xffffffffu, acc[g][f], 16);
@@ -452,6 +480,7 @@ __global__ void inkwell_attn_kvq_gqa3_v2_row(InkKvQSlot slot, const int* __restr
                 sml[w * 3 + g] = lst[g];
             }
             smb[(w * 3 + g) * 16 + sl] = bacc[g];
+            if constexpr (USE_PKV) swp[(w * 3 + g) * 16 + sl] = wpat[g];
             #pragma unroll
             for (int f = 0; f < 8; ++f) sacc[(w * 3 + g) * 128 + d0 + f] = acc[g][f];
         }
@@ -460,12 +489,13 @@ __global__ void inkwell_attn_kvq_gqa3_v2_row(InkKvQSlot slot, const int* __restr
 
     if (stream < 3) {
         const int g = stream;
-        float mx = -1e30f, ls = 0.f, bs = 0.f, xv[8] = {};
+        float mx = -1e30f, ls = 0.f, bs = 0.f, xv[8] = {}, wp = 0.f;
         #pragma unroll
         for (int ws = 0; ws < NW; ++ws) {
             const float mm = smm[ws * 3 + g];
             const float ll = sml[ws * 3 + g];
             const float bb = smb[(ws * 3 + g) * 16 + sl];
+            const float ww = USE_PKV ? swp[(ws * 3 + g) * 16 + sl] : 0.f;
             float av[8];
             #pragma unroll
             for (int f = 0; f < 8; ++f) av[f] = sacc[(ws * 3 + g) * 128 + d0 + f];
@@ -474,12 +504,14 @@ __global__ void inkwell_attn_kvq_gqa3_v2_row(InkKvQSlot slot, const int* __restr
                 mx = mm;
                 ls = ls * c + ll;
                 bs = bs * c + bb;
+                if constexpr (USE_PKV) wp = wp * c + ww;
                 #pragma unroll
                 for (int f = 0; f < 8; ++f) xv[f] = xv[f] * c + av[f];
             } else {
                 const float c = __expf(mm - mx);
                 ls = fmaf(ll, c, ls);
                 bs = fmaf(bb, c, bs);
+                if constexpr (USE_PKV) wp = fmaf(ww, c, wp);
                 #pragma unroll
                 for (int f = 0; f < 8; ++f) xv[f] = fmaf(av[f], c, xv[f]);
             }
@@ -487,8 +519,28 @@ __global__ void inkwell_attn_kvq_gqa3_v2_row(InkKvQSlot slot, const int* __restr
         float* pb = part + ((size_t)chunk * nh + hq0 + g) * (128 + 2);
         if (const_bias && sl == 0) mx += __ldg(bias + rel_extent + (hq0 + g) * b_s2);
         if (sl == 0) { pb[0] = mx; pb[1] = ls; }
+        float padd[8] = {};
+        if constexpr (USE_PKV) {
+            const unsigned int rmask = 0xffffu << (lane & 16);
+            const int rbase = lane & 16;
+            const float* pbase = slot.pkv_pat + (size_t)hk * 16 * 128 + d0;
+#pragma unroll
+            for (int p = 0; p < 16; ++p) {
+                const float wpp = __shfl_sync(rmask, wp, rbase + p);
+                const float4 pa = __ldg((const float4*)(pbase + p * 128));
+                const float4 pbv = __ldg((const float4*)(pbase + p * 128 + 4));
+                padd[0] = fmaf(wpp, pa.x, padd[0]);
+                padd[1] = fmaf(wpp, pa.y, padd[1]);
+                padd[2] = fmaf(wpp, pa.z, padd[2]);
+                padd[3] = fmaf(wpp, pa.w, padd[3]);
+                padd[4] = fmaf(wpp, pbv.x, padd[4]);
+                padd[5] = fmaf(wpp, pbv.y, padd[5]);
+                padd[6] = fmaf(wpp, pbv.z, padd[6]);
+                padd[7] = fmaf(wpp, pbv.w, padd[7]);
+            }
+        }
         #pragma unroll
-        for (int f = 0; f < 8; ++f) pb[2 + d0 + f] = xv[f] + bs;
+        for (int f = 0; f < 8; ++f) pb[2 + d0 + f] = xv[f] + bs + padd[f];
     }
 }
 
