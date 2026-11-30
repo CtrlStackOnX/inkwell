@@ -715,7 +715,7 @@ __global__ void __launch_bounds__(128) inkwell_exl3_gemm_dp4a_wide_core(
     const float KOFF_C = 1024.f * KINV + __half2float(__ushort_as_half(0xc931)) + 512.f * KINV;
     const int kb = tk >> 3;
 
-    __shared__ __align__(16) uint32_t Ws[2][4][BN + 4];
+    __shared__ __align__(16) uint32_t Ws[2][4][BN + 16];
     __shared__ __align__(16) int32_t Xs[2][4][BM + 4];
 
     const int dtile = tid >> 5;
@@ -744,25 +744,28 @@ __global__ void __launch_bounds__(128) inkwell_exl3_gemm_dp4a_wide_core(
 
     uint4 xreg = make_uint4(0u, 0u, 0u, 0u);
     uint32_t rw[2][2];
-    auto load_tile = [&](int tk_i) {
-        const int tn_i = tn0 + dtile;
+    const int tn_i = tn0 + dtile;
+    const size_t trel_stride = (size_t)tn * (size_t)w;
+    const uint32_t* trel_p = trel + (size_t)tn_i * (size_t)w;
+    const bool xq_valid = tid < BM && m0 + tid < M;
+    const int32_t* xq_p = xq + (size_t)(m0 + tid) * (size_t)(tk * 4);
+    auto load_tile = [&]() {
         if (tid < BM) {
-            const int gm = m0 + tid;
-            xreg = (gm < M)
-                ? *(const uint4*)(xq + (size_t)gm * (tk * 4) + tk_i * 4)
+            xreg = xq_valid
+                ? *(const uint4*)xq_p
                 : make_uint4(0u, 0u, 0u, 0u);
         }
+        xq_p += 4;
         if (tn_i < tn) {
-            const uint32_t* tile_ring = trel + ((size_t)tk_i * tn + tn_i) * (size_t)w;
 #pragma unroll
             for (int z = 0; z < 2; ++z) {
-                rw[z][0] = __ldg(tile_ring + plan[z].m0w);
-                rw[z][1] = __ldg(tile_ring + plan[z].m1w);
+                rw[z][0] = __ldg(trel_p + plan[z].m0w);
+                rw[z][1] = __ldg(trel_p + plan[z].m1w);
             }
         }
+        trel_p += trel_stride;
     };
     auto store_tile = [&](int buf) {
-        const int tn_i = tn0 + dtile;
         if (tid < BM) {
             const int mm = tid;
             Xs[buf][0][mm] = (int32_t)xreg.x;
@@ -781,13 +784,17 @@ __global__ void __launch_bounds__(128) inkwell_exl3_gemm_dp4a_wide_core(
         }
     };
 
-    load_tile(0);
+    const float* xscale_p[RM];
+#pragma unroll
+    for (int im = 0; im < RM; ++im)
+        xscale_p[im] = xscale + (size_t)(m0 + ty * RM + im) * (size_t)kb;
+    load_tile();
     store_tile(0);
     __syncthreads();
     for (int tk_i = 0; tk_i < tk; ++tk_i) {
         const int cur = tk_i & 1;
         const bool have_next = tk_i + 1 < tk;
-        if (have_next) load_tile(tk_i + 1);
+        if (have_next) load_tile();
 #pragma unroll
         for (int k4 = 0; k4 < 4; ++k4) {
             const int4 xv4 = *(const int4*)&Xs[cur][k4][ty * RM];
@@ -805,11 +812,11 @@ __global__ void __launch_bounds__(128) inkwell_exl3_gemm_dp4a_wide_core(
                     iacc[im][in] = pf_dp4a_s32_s32(xv[im], wv[in], iacc[im][in]);
         }
         if ((tk_i & 7) == 7) {
-            const int b128 = tk_i >> 3;
 #pragma unroll
             for (int im = 0; im < RM; ++im) {
                 const int gm = m0 + ty * RM + im;
-                const float sc = (gm < M) ? xscale[(size_t)gm * kb + b128] : 0.f;
+                const float sc = (gm < M) ? *xscale_p[im] : 0.f;
+                ++xscale_p[im];
 #pragma unroll
                 for (int in = 0; in < RN; ++in) {
                     acc[im][in] = fmaf((float)iacc[im][in], sc, acc[im][in]);
@@ -858,7 +865,7 @@ __global__ void __launch_bounds__(256) inkwell_exl3_gemm_dp4a_wide128_core(
     const float KOFF_C = 1024.f * KINV + __half2float(__ushort_as_half(0xc931)) + 512.f * KINV;
     const int kb = tk >> 3;
 
-    __shared__ __align__(16) uint32_t Ws[2][8][BN + 4];
+    __shared__ __align__(16) uint32_t Ws[2][8][BN + 16];
     __shared__ __align__(16) int32_t Xs[2][8][BM + 4];
 
     const int wid = tid >> 5;
@@ -889,25 +896,28 @@ __global__ void __launch_bounds__(256) inkwell_exl3_gemm_dp4a_wide128_core(
 
     uint4 xreg[2] = {make_uint4(0u, 0u, 0u, 0u), make_uint4(0u, 0u, 0u, 0u)};
     uint32_t ringv = 0u;
+    const int tn_i = tn0 + dtile;
+    const size_t trel_stride = (size_t)tn * (size_t)w;
+    const uint32_t* trel_p = trel + ((size_t)dh * (size_t)tn + (size_t)tn_i) * (size_t)w + du;
+    const bool xq_valid = tid < BM && m0 + tid < M;
+    const int32_t* xq_p = xq + (size_t)(m0 + tid) * (size_t)(tk * 4);
     auto load_tile = [&](int tk0) {
-        const int tn_i = tn0 + dtile;
-#pragma unroll
-        for (int h = 0; h < 2; ++h) {
-            const int tk_i = tk0 + h;
-            if (tid < BM) {
-                const int gm = m0 + tid;
-                xreg[h] = (tk_i < tk && gm < M)
-                    ? *(const uint4*)(xq + (size_t)gm * (tk * 4) + tk_i * 4)
-                    : make_uint4(0u, 0u, 0u, 0u);
-            }
+        if (tid < BM) {
+            xreg[0] = (tk0 < tk && xq_valid)
+                ? *(const uint4*)xq_p
+                : make_uint4(0u, 0u, 0u, 0u);
+            xreg[1] = (tk0 + 1 < tk && xq_valid)
+                ? *(const uint4*)(xq_p + 4)
+                : make_uint4(0u, 0u, 0u, 0u);
         }
+        xq_p += 8;
         ringv = 0u;
         const int tk_w = tk0 + dh;
         if (tk_w < tk && tn_i < tn && du < w)
-            ringv = __ldg(trel + ((size_t)tk_w * tn + tn_i) * (size_t)w + du);
+            ringv = __ldg(trel_p);
+        trel_p += 2 * trel_stride;
     };
     auto store_tile = [&](int buf) {
-        const int tn_i = tn0 + dtile;
         if (tid < BM) {
             const int mm = tid;
 #pragma unroll
@@ -931,6 +941,10 @@ __global__ void __launch_bounds__(256) inkwell_exl3_gemm_dp4a_wide128_core(
         }
     };
 
+    const int lane = tid & 31;
+    const int scale_lr = (wid * 4 + (lane >> 2)) * RM + (lane & 3);
+    const bool xscale_valid = lane < 16 && m0 + scale_lr < M;
+    const float* xscale_p = xscale + (size_t)(m0 + scale_lr) * (size_t)kb;
     load_tile(0);
     store_tile(0);
     __syncthreads();
@@ -955,11 +969,15 @@ __global__ void __launch_bounds__(256) inkwell_exl3_gemm_dp4a_wide128_core(
                     iacc[im][in] = pf_dp4a_s32_s32(xv[im], wv[in], iacc[im][in]);
         }
         if (((tk_i + 1) & 7) == 7) {
-            const int b128 = (tk_i + 1) >> 3;
+            float xscale_v = xscale_valid ? *xscale_p : 0.f;
+            ++xscale_p;
+            float scs[RM];
+#pragma unroll
+            for (int im = 0; im < RM; ++im)
+                scs[im] = __shfl_sync(0xffffffffu, xscale_v, (ty & 3) * RM + im);
 #pragma unroll
             for (int im = 0; im < RM; ++im) {
-                const int gm = m0 + ty * RM + im;
-                const float sc = (gm < M) ? xscale[(size_t)gm * kb + b128] : 0.f;
+                const float sc = scs[im];
 #pragma unroll
                 for (int in = 0; in < RN; ++in) {
                     acc[im][in] = fmaf((float)iacc[im][in], sc, acc[im][in]);
@@ -1005,7 +1023,7 @@ __global__ void __launch_bounds__(128) inkwell_exl3_gemm_dp4a_narrow_core(
     const float KOFF_C = 1024.f * KINV + __half2float(__ushort_as_half(0xc931)) + 512.f * KINV;
     const int kb = tk >> 3;
 
-    __shared__ __align__(16) uint32_t Ws[2][8][BN + 4];
+    __shared__ __align__(16) uint32_t Ws[2][8][BN + 16];
     __shared__ __align__(16) int32_t Xs[2][8][BM + 4];
 
     const int dtile = tid >> 5;
@@ -1034,19 +1052,26 @@ __global__ void __launch_bounds__(128) inkwell_exl3_gemm_dp4a_narrow_core(
 
     uint4 xreg[2] = {make_uint4(0u, 0u, 0u, 0u), make_uint4(0u, 0u, 0u, 0u)};
     uint32_t rw[2][2][2];
+    const int tn_i = tn0 + dtile;
+    const size_t trel_stride = (size_t)tn * (size_t)w;
+    const uint32_t* trel_p = trel + (size_t)tn_i * (size_t)w;
+    const bool xq_valid = tid < BM && m0 + tid < M;
+    const int32_t* xq_p = xq + (size_t)(m0 + tid) * (size_t)(tk * 4);
     auto load_tile = [&](int tk0) {
-        const int tn_i = tn0 + dtile;
+        if (tid < BM) {
+            xreg[0] = (tk0 < tk && xq_valid)
+                ? *(const uint4*)xq_p
+                : make_uint4(0u, 0u, 0u, 0u);
+            xreg[1] = (tk0 + 1 < tk && xq_valid)
+                ? *(const uint4*)(xq_p + 4)
+                : make_uint4(0u, 0u, 0u, 0u);
+        }
+        xq_p += 8;
 #pragma unroll
         for (int h = 0; h < 2; ++h) {
             const int tk_i = tk0 + h;
-            if (tid < BM) {
-                const int gm = m0 + tid;
-                xreg[h] = (tk_i < tk && gm < M)
-                    ? *(const uint4*)(xq + (size_t)gm * (tk * 4) + tk_i * 4)
-                    : make_uint4(0u, 0u, 0u, 0u);
-            }
             if (tk_i < tk && tn_i < tn) {
-                const uint32_t* tile_ring = trel + ((size_t)tk_i * tn + tn_i) * (size_t)w;
+                const uint32_t* tile_ring = trel_p + h * trel_stride;
 #pragma unroll
                 for (int z = 0; z < 2; ++z) {
                     rw[h][z][0] = __ldg(tile_ring + plan[z].m0w);
@@ -1054,9 +1079,9 @@ __global__ void __launch_bounds__(128) inkwell_exl3_gemm_dp4a_narrow_core(
                 }
             }
         }
+        trel_p += 2 * trel_stride;
     };
     auto store_tile = [&](int buf) {
-        const int tn_i = tn0 + dtile;
         if (tid < BM) {
             const int mm = tid;
 #pragma unroll
@@ -1079,6 +1104,10 @@ __global__ void __launch_bounds__(128) inkwell_exl3_gemm_dp4a_narrow_core(
         }
     };
 
+    const float* xscale_p[RM];
+#pragma unroll
+    for (int im = 0; im < RM; ++im)
+        xscale_p[im] = xscale + (size_t)(m0 + ty * RM + im) * (size_t)kb;
     load_tile(0);
     store_tile(0);
     __syncthreads();
@@ -1099,11 +1128,11 @@ __global__ void __launch_bounds__(128) inkwell_exl3_gemm_dp4a_narrow_core(
                     iacc[im][in] = pf_dp4a_s32_s32(xv[im], wv[in], iacc[im][in]);
         }
         if (((tk_i + 1) & 7) == 7) {
-            const int b128 = (tk_i + 1) >> 3;
 #pragma unroll
             for (int im = 0; im < RM; ++im) {
                 const int gm = m0 + ty * RM + im;
-                const float sc = (gm < M) ? xscale[(size_t)gm * kb + b128] : 0.f;
+                const float sc = (gm < M) ? *xscale_p[im] : 0.f;
+                ++xscale_p[im];
 #pragma unroll
                 for (int in = 0; in < RN; ++in) {
                     acc[im][in] = fmaf((float)iacc[im][in], sc, acc[im][in]);
@@ -1800,7 +1829,7 @@ __global__ void __launch_bounds__(256) inkwell_exl3_moe_grouped_gemm_dp4a_kernel
     const int K = tk * 16;
     const int N = tn * 16;
     const int kb = tk >> 3;
-    __shared__ __align__(16) uint32_t Ws[2][8][BN + 4];
+    __shared__ __align__(16) uint32_t Ws[2][8][BN + 16];
     __shared__ __align__(16) int32_t Xs[2][8][BM + 4];
 
     const int dtile = tid >> 5;
@@ -1817,34 +1846,35 @@ __global__ void __launch_bounds__(256) inkwell_exl3_moe_grouped_gemm_dp4a_kernel
 
     const int ty = tid >> 5;
     const int tx = tid & 31;
+    const int tn_i = tn0 + dtile;
+    const size_t trel_stride = (size_t)tn * (size_t)w;
+    const uint32_t* trel_tile0 = trel + (size_t)tn_i * (size_t)w + du;
     for (int rbase = 0; rbase < rows; rbase += BM) {
         const int rcnt = min(BM, rows - rbase);
         uint4 xreg = make_uint4(0u, 0u, 0u, 0u);
         uint32_t ringv[2] = {0u, 0u};
+        const uint32_t* trel_p = trel_tile0;
+        const int xmm = (tid < BM) ? tid : tid - BM;
+        const bool xq_valid = tid < 2 * BM && xmm < rcnt;
+        const int32_t* xq_p = xq + (size_t)(row0 + rbase + xmm) * (size_t)(tk * 4);
         auto load_tile = [&](int tk0) {
-            const int tn_i = tn0 + dtile;
-#pragma unroll
-            for (int h = 0; h < 2; ++h) {
-                const int tk_i = tk0 + h;
-                ringv[h] = 0;
-                if (tk_i < tk && tn_i < tn && du < w)
-                    ringv[h] = __ldg(trel + ((size_t)tk_i * tn + tn_i) * (size_t)w + du);
-            }
+            ringv[0] = (tk0 < tk && tn_i < tn && du < w)
+                ? __ldg(trel_p) : 0u;
+            ringv[1] = (tk0 + 1 < tk && tn_i < tn && du < w)
+                ? __ldg(trel_p + trel_stride) : 0u;
+            trel_p += 2 * trel_stride;
             if (tid < BM) {
-                const int mm = tid;
-                xreg = (tk0 < tk && mm < rcnt)
-                    ? *(const uint4*)(xq + (size_t)(row0 + rbase + mm) * (tk * 4) + tk0 * 4)
+                xreg = (tk0 < tk && xq_valid)
+                    ? *(const uint4*)xq_p
                     : make_uint4(0u, 0u, 0u, 0u);
             } else if (tid < 2 * BM) {
-                const int mm = tid - BM;
-                const int tk_i = tk0 + 1;
-                xreg = (tk_i < tk && mm < rcnt)
-                    ? *(const uint4*)(xq + (size_t)(row0 + rbase + mm) * (tk * 4) + tk_i * 4)
+                xreg = (tk0 + 1 < tk && xq_valid)
+                    ? *(const uint4*)(xq_p + 4)
                     : make_uint4(0u, 0u, 0u, 0u);
             }
+            xq_p += 8;
         };
         auto store_tile = [&](int buf) {
-            const int tn_i = tn0 + dtile;
             if (tid < BM) {
                 const int mm = tid;
                 Xs[buf][0][mm] = (int32_t)xreg.x;
@@ -1880,6 +1910,10 @@ __global__ void __launch_bounds__(256) inkwell_exl3_moe_grouped_gemm_dp4a_kernel
                 acc[im][in] = 0.f;
                 iacc[im][in] = 0;
             }
+        const float* xscale_p[RM];
+#pragma unroll
+        for (int im = 0; im < RM; ++im)
+            xscale_p[im] = xscale + (size_t)(row0 + rbase + ty * RM + im) * (size_t)kb;
         load_tile(0);
         store_tile(0);
         __syncthreads();
@@ -1904,12 +1938,11 @@ __global__ void __launch_bounds__(256) inkwell_exl3_moe_grouped_gemm_dp4a_kernel
                 }
             }
             if (((tk_i + 1) & 7) == 7) {
-                const int b128 = (tk_i + 1) >> 3;
 #pragma unroll
                 for (int im = 0; im < RM; ++im) {
                     const int lr = rbase + ty * RM + im;
-                    const float sc = (lr < rows)
-                        ? xscale[(size_t)(row0 + lr) * kb + b128] : 0.f;
+                    const float sc = (lr < rows) ? *xscale_p[im] : 0.f;
+                    ++xscale_p[im];
 #pragma unroll
                     for (int in = 0; in < RN; ++in) {
                         acc[im][in] = fmaf((float)iacc[im][in], sc, acc[im][in]);
@@ -1966,7 +1999,7 @@ __global__ void __launch_bounds__(256) inkwell_exl3_moe_grouped_gemm64_dp4a_kern
     const float KOFF_C = 1024.f * KINV + __half2float(__ushort_as_half(0xc931)) + 512.f * KINV;
     const int N = tn * 16;
     const int kb = tk >> 3;
-    __shared__ __align__(16) uint32_t Ws[2][8][BN + 4];
+    __shared__ __align__(16) uint32_t Ws[2][8][BN + 16];
     __shared__ __align__(16) int32_t Xs[2][8][BM + 4];
 
     const int dtile = tid >> 5;
@@ -1982,34 +2015,36 @@ __global__ void __launch_bounds__(256) inkwell_exl3_moe_grouped_gemm64_dp4a_kern
     }
     const int ty = tid >> 5;
     const int tx = tid & 31;
-    for (int rbase = 0; rbase < rows; rbase += BM) {
-        const int rcnt = min(BM, rows - rbase);
+    const int tn_i = tn0 + dtile;
+    const size_t trel_stride = (size_t)tn * (size_t)w;
+    const uint32_t* trel_tile0 = trel + (size_t)tn_i * (size_t)w + du;
+    {
+        const int rbase = 0;
+        const int rcnt = rows;
         uint4 xreg = make_uint4(0u, 0u, 0u, 0u);
         uint32_t ringv[2] = {0u, 0u};
+        const uint32_t* trel_p = trel_tile0;
+        const int xmm = (tid < BM) ? tid : tid - BM;
+        const bool xq_valid = tid < 2 * BM && xmm < rcnt;
+        const int32_t* xq_p = xq + (size_t)(row0 + xmm) * (size_t)(tk * 4);
         auto load_tile = [&](int tk0) {
-            const int tn_i = tn0 + dtile;
-#pragma unroll
-            for (int h = 0; h < 2; ++h) {
-                const int tk_i = tk0 + h;
-                ringv[h] = 0;
-                if (tk_i < tk && tn_i < tn && du < w)
-                    ringv[h] = __ldg(trel + ((size_t)tk_i * tn + tn_i) * (size_t)w + du);
-            }
+            ringv[0] = (tk0 < tk && tn_i < tn && du < w)
+                ? __ldg(trel_p) : 0u;
+            ringv[1] = (tk0 + 1 < tk && tn_i < tn && du < w)
+                ? __ldg(trel_p + trel_stride) : 0u;
+            trel_p += 2 * trel_stride;
             if (tid < BM) {
-                const int mm = tid;
-                xreg = (tk0 < tk && mm < rcnt)
-                    ? *(const uint4*)(xq + (size_t)(row0 + rbase + mm) * (tk * 4) + tk0 * 4)
+                xreg = (tk0 < tk && xq_valid)
+                    ? *(const uint4*)xq_p
                     : make_uint4(0u, 0u, 0u, 0u);
             } else if (tid < 2 * BM) {
-                const int mm = tid - BM;
-                const int tk_i = tk0 + 1;
-                xreg = (tk_i < tk && mm < rcnt)
-                    ? *(const uint4*)(xq + (size_t)(row0 + rbase + mm) * (tk * 4) + tk_i * 4)
+                xreg = (tk0 + 1 < tk && xq_valid)
+                    ? *(const uint4*)(xq_p + 4)
                     : make_uint4(0u, 0u, 0u, 0u);
             }
+            xq_p += 8;
         };
         auto store_tile = [&](int buf) {
-            const int tn_i = tn0 + dtile;
             if (tid < BM) {
                 const int mm = tid;
                 Xs[buf][0][mm] = (int32_t)xreg.x;
@@ -2047,6 +2082,10 @@ __global__ void __launch_bounds__(256) inkwell_exl3_moe_grouped_gemm64_dp4a_kern
                     acc[h][im][in] = 0.f;
                     iacc[h][im][in] = 0;
                 }
+        const int lane = tid & 31;
+        const int scale_lr = (lane >> 2) * 32 + ty * RM + (lane & 3);
+        const bool xscale_valid = lane < 8 && scale_lr < rows;
+        const float* xscale_p = xscale + (size_t)(row0 + scale_lr) * (size_t)kb;
         load_tile(0);
         store_tile(0);
         __syncthreads();
@@ -2090,14 +2129,19 @@ __global__ void __launch_bounds__(256) inkwell_exl3_moe_grouped_gemm64_dp4a_kern
                 }
             }
             if (((tk_i + 1) & 7) == 7) {
-                const int b128 = (tk_i + 1) >> 3;
+                float xscale_v = xscale_valid ? *xscale_p : 0.f;
+                ++xscale_p;
+                float scs[2][RM];
+#pragma unroll
+                for (int h = 0; h < 2; ++h)
+#pragma unroll
+                    for (int im = 0; im < RM; ++im)
+                        scs[h][im] = __shfl_sync(0xffffffffu, xscale_v, h * RM + im);
 #pragma unroll
                 for (int h = 0; h < 2; ++h)
 #pragma unroll
                     for (int im = 0; im < RM; ++im) {
-                        const int lr = rbase + h * 32 + ty * RM + im;
-                        const float sc = (lr < rows)
-                            ? xscale[(size_t)(row0 + lr) * kb + b128] : 0.f;
+                        const float sc = scs[h][im];
 #pragma unroll
                         for (int in = 0; in < RN; ++in) {
                             acc[h][im][in] = fmaf((float)iacc[h][im][in], sc, acc[h][im][in]);
