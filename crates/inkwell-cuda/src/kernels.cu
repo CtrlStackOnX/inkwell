@@ -83,10 +83,12 @@ __global__ void inkwell_softcap(float* __restrict__ x, int n, float cap) {
 __global__ void inkwell_loopcd_logits_kernel(const float* __restrict__ z_r,
                                              const float* __restrict__ z_ref,
                                              float* __restrict__ out,
-                                             int n, float omega, float softcap) {
+                                             int n, float omega, float softcap,
+                                             const unsigned int* __restrict__ ctrl_mask) {
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i < n) {
-        float z = z_r[i] + omega * (z_r[i] - z_ref[i]);
+        const bool is_ctrl = ctrl_mask && ((ctrl_mask[i >> 5] >> (i & 31)) & 1u);
+        float z = is_ctrl ? z_r[i] : (z_r[i] + omega * (z_r[i] - z_ref[i]));
         if (softcap != 0.f) z = softcap * tanhf(z / softcap);
         out[i] = z;
     }
@@ -151,11 +153,13 @@ __global__ void inkwell_loopcd_apply_kernel(const float* __restrict__ z_r,
                                             float* __restrict__ out,
                                             int n,
                                             const float* __restrict__ d_w_eff,
-                                            float softcap) {
+                                            float softcap,
+                                            const unsigned int* __restrict__ ctrl_mask) {
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i < n) {
         const float w = *d_w_eff;
-        float z = z_r[i] + w * (z_r[i] - z_ref[i]);
+        const bool is_ctrl = ctrl_mask && ((ctrl_mask[i >> 5] >> (i & 31)) & 1u);
+        float z = is_ctrl ? z_r[i] : (z_r[i] + w * (z_r[i] - z_ref[i]));
         if (softcap != 0.f) z = softcap * tanhf(z / softcap);
         out[i] = z;
     }
@@ -195,7 +199,7 @@ void inkwell_softcap_launch(float* x, int n, float cap) {
 }
 void ink_launch_loopcd_logits(const float* z_r, const float* z_ref, float* out,
                               int n, float omega, int adaptive, float softcap,
-                              void* stream) {
+                              const unsigned int* ctrl_mask, void* stream) {
     static float* g_loopcd_w_eff = nullptr;
     cudaStream_t st = (cudaStream_t)stream;
     int use_adaptive = adaptive;
@@ -206,9 +210,9 @@ void ink_launch_loopcd_logits(const float* z_r, const float* z_ref, float* out,
     const int grid = (n + 255) / 256;
     if (use_adaptive) {
         inkwell_loopcd_margin_stats<<<1, 256, 0, st>>>(z_r, n, g_loopcd_w_eff, omega);
-        inkwell_loopcd_apply_kernel<<<grid, 256, 0, st>>>(z_r, z_ref, out, n, g_loopcd_w_eff, softcap);
+        inkwell_loopcd_apply_kernel<<<grid, 256, 0, st>>>(z_r, z_ref, out, n, g_loopcd_w_eff, softcap, ctrl_mask);
     } else {
-        inkwell_loopcd_logits_kernel<<<grid, 256, 0, st>>>(z_r, z_ref, out, n, omega, softcap);
+        inkwell_loopcd_logits_kernel<<<grid, 256, 0, st>>>(z_r, z_ref, out, n, omega, softcap, ctrl_mask);
     }
 }
 void inkwell_silu_launch(float* x, int n, float beta) {

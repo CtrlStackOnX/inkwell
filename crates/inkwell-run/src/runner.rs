@@ -386,6 +386,8 @@ pub struct Runner {
     output_exl3: Option<usize>,
     cfg: InklingConfig,
     loopcd_args: Option<Box<LoopCdArgs>>,
+    /// control/special-token bitmask for LoopCD logits protection (None = off)
+    loopcd_ctrl_mask: Option<inkwell_cuda::DevBuf>,
     layers: Vec<L>,
     // globals
     tok_embd: Ptr, embd_src: (*const u8, i32, usize), embd_dev: *mut std::ffi::c_void, embd_row: Ptr, tok_norm: Ptr, output: Ptr, output_norm: Ptr, output_res_query: Ptr,
@@ -630,6 +632,7 @@ struct LoopCdArgs {
     omega: f32,
     adaptive: i32,
     softcap: f32,
+    ctrl_mask: *const u32,
 }
 
 unsafe extern "C" fn loopcd_logits_cb(dst: *mut std::ffi::c_void, _ith: i32, _nth: i32, ud: *mut std::ffi::c_void) {
@@ -639,7 +642,7 @@ unsafe extern "C" fn loopcd_logits_cb(dst: *mut std::ffi::c_void, _ith: i32, _nt
     let z_ref = unsafe { inkwell_ggml::ink_tensor_data(inkwell_ggml::ink_tensor_src(dst, 1)) as *const f32 };
     let out = unsafe { inkwell_ggml::ink_tensor_data(dst) as *mut f32 };
     let n = unsafe { inkwell_ggml::ink_tensor_ne(dst, 0) } as usize;
-    unsafe { inkwell_cuda::loopcd_logits_async(z_r, z_ref, out, n, a.omega, a.adaptive, a.softcap) };
+    unsafe { inkwell_cuda::loopcd_logits_async(z_r, z_ref, out, n, a.omega, a.adaptive, a.softcap, a.ctrl_mask) };
 }
 
 fn loopcd_logits_cb_addr() -> usize {
@@ -1397,6 +1400,58 @@ fn process_vram_bytes(baseline_free: usize) -> (usize, &'static str) {
     (base + baseline_free.saturating_sub(free_now), "meminfo-baseline")
 }
 
+/// Build the control/special-token protection bitmask for LoopCD-Logits/Adaptive:
+/// one bit per vocab id, set for GGUF CONTROL/USER_DEFINED token types, `<|...|>`
+/// special tokens, and the bos/eos ids. Returns `None` when protection is disabled
+/// (`INKWELL_LOOPCD_PROTECT_CTRL=0`), the loopcd mode is not logits-space, or the
+/// tokenizer metadata is absent.
+fn build_loopcd_ctrl_mask(gg: &GgufFile) -> Option<inkwell_cuda::DevBuf> {
+    if std::env::var("INKWELL_LOOPCD_PROTECT_CTRL").is_ok_and(|v| v == "0") {
+        return None;
+    }
+    if !matches!(loopcd_cfg(1).mode, LoopCdMode::Logits | LoopCdMode::Adaptive) {
+        return None;
+    }
+    let inkwell_gguf::MetaValue::Arr(toks) = gg.meta.get("tokenizer.ggml.tokens")? else {
+        return None;
+    };
+    let vocab = toks.len();
+    let mut bits = vec![0u32; vocab.div_ceil(32)];
+    let types = match gg.meta.get("tokenizer.ggml.token_type") {
+        Some(inkwell_gguf::MetaValue::Arr(a)) => Some(a),
+        _ => None,
+    };
+    for (i, t) in toks.iter().enumerate() {
+        let mut ctrl = false;
+        if let Some(tt) = types {
+            // GGUF token_type: 3 = CONTROL, 4 = USER_DEFINED
+            if matches!(tt.get(i), Some(inkwell_gguf::MetaValue::I32(v)) if *v == 3 || *v == 4) {
+                ctrl = true;
+            }
+        }
+        if let inkwell_gguf::MetaValue::Str(st) = t {
+            if st.starts_with("<|") && st.ends_with("|>") {
+                ctrl = true;
+            }
+        }
+        if ctrl {
+            bits[i >> 5] |= 1u32 << (i & 31);
+        }
+    }
+    for key in ["tokenizer.ggml.eos_token_id", "tokenizer.ggml.bos_token_id"] {
+        if let Some(inkwell_gguf::MetaValue::U32(id)) = gg.meta.get(key) {
+            let id = *id as usize;
+            if id < vocab {
+                bits[id >> 5] |= 1u32 << (id & 31);
+            }
+        }
+    }
+    let mut dev = inkwell_cuda::DevBuf::new_bytes(bits.len() * 4);
+    let bytes = unsafe { std::slice::from_raw_parts(bits.as_ptr().cast::<u8>(), bits.len() * 4) };
+    dev.write_bytes(bytes);
+    Some(dev)
+}
+
 impl Runner {
     /// Load the model: tensors → device buffer (dense) / cpu buffer (experts).
     ///
@@ -1711,6 +1766,8 @@ impl Runner {
         }
         std::mem::forget(kv_buf); // keep alive — TODO: store in struct
 
+        let loopcd_ctrl_mask = build_loopcd_ctrl_mask(gg);
+
         Self {
             sched_cpu: Some((sched, cpu)),
             conv_args: std::cell::UnsafeCell::new(Vec::new()),
@@ -1721,7 +1778,7 @@ impl Runner {
             in_buf: None,
             rt, sched, dev_buf, cpu_buf, w, pinned, expert_dev: Vec::new(), moe_args,
             exl3_w: Vec::new(), exl3_blk: Vec::new(), moe_args_exl3: Vec::new(), output_exl3: None,
-            cfg: cfg.clone(), loopcd_args: None, layers,
+            cfg: cfg.clone(), loopcd_args: None, loopcd_ctrl_mask, layers,
             tok_embd, embd_src, embd_dev, embd_row, tok_norm, output, output_norm, output_res_query,
             msg_query_packed: Ptr(std::ptr::null_mut()), out_head,
             k_arena, v_arena, conv_state, kvq, conv_snap: Vec::new(), block_feats: None, feat_ud: std::cell::RefCell::new(Vec::new()), feat_ops: std::cell::RefCell::new(Vec::new()), max_ctx, swa, swa_oracle, swa_legacy_min, visits,
@@ -2800,7 +2857,7 @@ impl Runner {
             rt, sched, dev_buf, cpu_buf,
             w: HashMap::new(), pinned, expert_dev,
             moe_args: Vec::new(), exl3_w, exl3_blk, moe_args_exl3, output_exl3,
-            cfg: cfg.clone(), loopcd_args: None, layers,
+            cfg: cfg.clone(), loopcd_args: None, loopcd_ctrl_mask: None, layers,
             tok_embd, embd_src, embd_dev, embd_row, tok_norm, output, output_norm, output_res_query,
             msg_query_packed, out_head,
             k_arena, v_arena, conv_state, kvq, conv_snap: Vec::new(), block_feats: None, feat_ud: std::cell::RefCell::new(Vec::new()), feat_ops: std::cell::RefCell::new(Vec::new()), max_ctx, swa, swa_oracle, swa_legacy_min, visits, n_full,
@@ -4229,10 +4286,13 @@ impl Runner {
                 let (z_r, z_ref) = self.decode_lm_head_x2(cur, ref_h);
                 let n = t::ne(z_r, 0);
                 let adaptive = i32::from(loopcd.mode == LoopCdMode::Adaptive);
+                let ctrl_mask = self.loopcd_ctrl_mask.as_ref()
+                    .map_or(std::ptr::null(), |b| b.dev_ptr().cast::<u32>().cast_const());
                 let ud = self.loopcd_args.get_or_insert_with(|| Box::new(LoopCdArgs {
                     omega: loopcd.omega,
                     adaptive,
                     softcap: self.cfg.softcap,
+                    ctrl_mask,
                 })).as_ref() as *const LoopCdArgs;
                 let mut args = [z_r.0, z_ref.0];
                 cur = Ptr(unsafe { inkwell_ggml::custom_4d(c.0, F32, [n, 1, 1, 1], &mut args,
