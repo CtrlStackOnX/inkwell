@@ -4945,6 +4945,13 @@ template <int KA, int H>
 __device__ __forceinline__ void sgemv_run(const uint32_t* __restrict__ tb, int tn, int tn_i,
                                           int tk_lo, int tk_hi, const float* __restrict__ xs,
                                           float& a0, float& a1);
+template <int KA, int H>
+__device__ __forceinline__ void sgemv_run_x2(const uint32_t* __restrict__ tb, int tn, int tn_i,
+                                             int tk_lo, int tk_hi,
+                                             const float* __restrict__ xs0,
+                                             const float* __restrict__ xs1,
+                                             float& a00, float& a01,
+                                             float& a10, float& a11);
 
 // ---- M=16-paired "C0c" core (port of opt/kbench/exl3_math2 r2::gemv_m16 MODE 0) ----
 // 16 lanes per tile (sub = threadIdx.x & 15), 2-way in-block tk split
@@ -5405,6 +5412,149 @@ __global__ void __launch_bounds__(256) inkwell_exl3_gemv_sf(
     }
 }
 
+__global__ void __launch_bounds__(256) inkwell_exl3_gemv_sf_x2(
+                                       const uint32_t* __restrict__ trel,
+                                       const float* __restrict__ xh0,
+                                       const float* __restrict__ xh1,
+                                       const uint16_t* __restrict__ svh,
+                                       float* __restrict__ y0,
+                                       float* __restrict__ y1,
+                                       float* __restrict__ t0,
+                                       float* __restrict__ t1,
+                                       int* __restrict__ ctr,
+                                       int tk, int tn, int ka, int halfk) {
+    const int n = tn * 16;
+    const int tkc = (tk + gridDim.y - 1) / gridDim.y;
+    const int tk_lo = blockIdx.y * tkc;
+    const int tk_hi = min(tk_lo + tkc, tk);
+    const int kk = ka * 2 + halfk;
+    extern __shared__ float4 xsm16[];
+    float* xs0 = (float*)xsm16;
+    float* xs1 = xs0 + tk * 16;
+    float* strip0 = xs1 + tk * 16;
+    float* strip1 = strip0 + 128;
+    float* red = strip1 + 128;
+    __shared__ unsigned int ticket;
+    const int e_lo = tk_lo * 16, e_hi = tk_hi * 16;
+    float sx0l = 0.f, sx1l = 0.f;
+    for (int e = e_lo + threadIdx.x; e < e_hi; e += 256) {
+        const float v0 = xh0[e];
+        const float v1 = xh1[e];
+        sx0l += v0;
+        sx1l += v1;
+        xs0[e] = v0;
+        xs1[e] = v1;
+    }
+#pragma unroll
+    for (int s = 16; s; s >>= 1) {
+        sx0l += __shfl_xor_sync(0xffffffffu, sx0l, s);
+        sx1l += __shfl_xor_sync(0xffffffffu, sx1l, s);
+    }
+    if ((threadIdx.x & 31) == 0) {
+        red[threadIdx.x >> 5] = sx0l;
+        red[8 + (threadIdx.x >> 5)] = sx1l;
+    }
+    __syncthreads();
+    float sx0 = 0.f, sx1 = 0.f;
+#pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        sx0 += red[i];
+        sx1 += red[8 + i];
+    }
+    const int tn_i = blockIdx.x * 8 + (threadIdx.x >> 5);
+    const bool live = tn_i < tn;
+    float a00 = 0.f, a01 = 0.f, a10 = 0.f, a11 = 0.f;
+    if (tk_hi > tk_lo && live) {
+        switch (kk) {
+            case 3:  sgemv_run_x2<1, 1>(trel, tn, tn_i, tk_lo, tk_hi, xs0, xs1, a00, a01, a10, a11); break;
+            case 4:  sgemv_run_x2<2, 0>(trel, tn, tn_i, tk_lo, tk_hi, xs0, xs1, a00, a01, a10, a11); break;
+            case 5:  sgemv_run_x2<2, 1>(trel, tn, tn_i, tk_lo, tk_hi, xs0, xs1, a00, a01, a10, a11); break;
+            case 6:  sgemv_run_x2<3, 0>(trel, tn, tn_i, tk_lo, tk_hi, xs0, xs1, a00, a01, a10, a11); break;
+            case 7:  sgemv_run_x2<3, 1>(trel, tn, tn_i, tk_lo, tk_hi, xs0, xs1, a00, a01, a10, a11); break;
+            case 8:  sgemv_run_x2<4, 0>(trel, tn, tn_i, tk_lo, tk_hi, xs0, xs1, a00, a01, a10, a11); break;
+            case 10: sgemv_run_x2<5, 0>(trel, tn, tn_i, tk_lo, tk_hi, xs0, xs1, a00, a01, a10, a11); break;
+            default: __trap();
+        }
+    }
+    a00 += __shfl_xor_sync(0xffffffffu, a00, 1); a01 += __shfl_xor_sync(0xffffffffu, a01, 1);
+    a10 += __shfl_xor_sync(0xffffffffu, a10, 1); a11 += __shfl_xor_sync(0xffffffffu, a11, 1);
+    a00 += __shfl_xor_sync(0xffffffffu, a00, 2); a01 += __shfl_xor_sync(0xffffffffu, a01, 2);
+    a10 += __shfl_xor_sync(0xffffffffu, a10, 2); a11 += __shfl_xor_sync(0xffffffffu, a11, 2);
+    const int lane = threadIdx.x & 31;
+    const float KINV = __half2float(__ushort_as_half(0x1eee));
+    const float KOFF = 1024.f * KINV + __half2float(__ushort_as_half(0xc931));
+    const float off0 = KOFF * sx0;
+    const float off1 = KOFF * sx1;
+    const bool wr = live && ((lane & 3) == 0);
+    const int scol = (threadIdx.x >> 5) * 16 + (lane >> 2);
+    if (gridDim.y == 1) {
+        if (threadIdx.x < 128) {
+            strip0[threadIdx.x] = 0.f;
+            strip1[threadIdx.x] = 0.f;
+        }
+        __syncthreads();
+        if (wr) {
+            strip0[scol]     = fmaf(KINV, a00, off0);
+            strip0[scol + 8] = fmaf(KINV, a01, off0);
+            strip1[scol]     = fmaf(KINV, a10, off1);
+            strip1[scol + 8] = fmaf(KINV, a11, off1);
+        }
+        __syncthreads();
+    } else {
+        if (wr) {
+            const int col = blockIdx.x * 128 + scol;
+            float* d0 = &t0[(size_t)blockIdx.y * n + col];
+            float* d1 = &t1[(size_t)blockIdx.y * n + col];
+            d0[0] = fmaf(KINV, a00, off0); d0[8] = fmaf(KINV, a01, off0);
+            d1[0] = fmaf(KINV, a10, off1); d1[8] = fmaf(KINV, a11, off1);
+        }
+        __threadfence();
+        __syncthreads();
+        if (threadIdx.x == 0) ticket = atomicAdd(&ctr[blockIdx.x], 1u);
+        __syncthreads();
+        if (ticket != gridDim.y - 1) return;
+        __threadfence();
+        if (threadIdx.x == 0) ctr[blockIdx.x] = 0;
+        const int c = blockIdx.x * 128 + threadIdx.x;
+        if (threadIdx.x < 128) {
+            float v0 = 0.f, v1 = 0.f;
+            if (c < n) {
+                for (int z = 0; z < (int)gridDim.y; ++z) {
+                    v0 += __ldcg(&t0[(size_t)z * n + c]);
+                    v1 += __ldcg(&t1[(size_t)z * n + c]);
+                }
+            }
+            strip0[threadIdx.x] = v0;
+            strip1[threadIdx.x] = v1;
+        }
+        __syncthreads();
+    }
+    {
+        const int c = blockIdx.x * 128 + threadIdx.x;
+        const bool live128 = threadIdx.x < 128;
+        for (int s = 1; s < 128; s <<= 1) {
+            const float u0 = !live128 ? 0.f
+                          : (threadIdx.x & s) ? strip0[threadIdx.x - s] - strip0[threadIdx.x]
+                                              : strip0[threadIdx.x] + strip0[threadIdx.x + s];
+            const float u1 = !live128 ? 0.f
+                          : (threadIdx.x & s) ? strip1[threadIdx.x - s] - strip1[threadIdx.x]
+                                              : strip1[threadIdx.x] + strip1[threadIdx.x + s];
+            __syncthreads();
+            if (live128) {
+                strip0[threadIdx.x] = u0;
+                strip1[threadIdx.x] = u1;
+            }
+            __syncthreads();
+        }
+        if (live128 && c < n) {
+            y0[c] = strip0[threadIdx.x] * 0.08838834764831845f
+                  * __half2float(__ushort_as_half(svh[c]));
+            y1[c] = strip1[threadIdx.x] * 0.08838834764831845f
+                  * __half2float(__ushort_as_half(svh[c]));
+        }
+    }
+}
+
 // Batched-token GEMV (spec-decode verify): one weight stream feeds NTOK=8
 // activation sets. t layout: [nky][ntok][n]; xh: [ntok][tk*16].
 __global__ void inkwell_exl3_gemv_dp4a_ntok(const uint32_t* __restrict__ trel,
@@ -5663,6 +5813,73 @@ extern "C" void ink_launch_exl3_gemv(const void* trel, const void* suh, const vo
     inkwell_exl3_had_in<<<(unsigned)(k / 128), 128, 512, (cudaStream_t)stream>>>(
         x, (const uint16_t*)suh, scratch /* xh */, (int)k);
     exl3_gemv_tail(trel, svh, y, k, n, ka, halfk, scratch, stream);
+}
+
+extern "C" void ink_launch_exl3_gemv_x2(const void* trel, const void* suh, const void* svh,
+                                        const float* x0, const float* x1,
+                                        float* y0, float* y1,
+                                        long long k, long long n, long long ka, long long halfk,
+                                        float* scratch, void* stream) {
+    auto fallback = [&]() {
+        ink_launch_exl3_gemv(trel, suh, svh, x0, y0, k, n, ka, halfk, scratch, stream);
+        ink_launch_exl3_gemv(trel, suh, svh, x1, y1, k, n, ka, halfk, scratch, stream);
+    };
+    const int tk = (int)(k / 16), tn = (int)(n / 16);
+    const int nb = (tn + 7) / 8;
+    int nky = 1;
+    { static int tgt = -1; if (tgt < 0) { const char* e = getenv("INKWELL_SGEMV_DENSE_TGT"); tgt = e ? atoi(e) : 32; }
+      while (nb * nky < tgt && nky < 8 && nky * 2 <= tk) nky *= 2; }
+    const int kk = (int)(ka * 2 + halfk);
+    static int no_s = -1, no_f = -1;
+    if (no_s < 0) { const char* e = getenv("INKWELL_NO_SGEMV_DENSE"); no_s = e ? atoi(e) : 0; }
+    if (no_f < 0) { const char* e = getenv("INKWELL_NO_SGEMV_FUSE"); no_f = e ? atoi(e) : 0; }
+    if (no_s || no_f || k > SGEMV_DENSE_MAXK || (n % 16) != 0 ||
+            ((ink_pw16_mask() >> kk) & 1) || (nky > 1 && nb > 512)) {
+        fallback();
+        return;
+    }
+    const size_t need = 512 + (size_t)2 * k + (size_t)2 * nky * n;
+    static float* g_x2_scratch = nullptr;
+    static size_t g_x2_cap = 0;
+    if (!g_x2_scratch) {
+        if (cudaMalloc((void**)&g_x2_scratch, need * sizeof(float)) != cudaSuccess) {
+            g_x2_scratch = nullptr;
+            fallback();
+            return;
+        }
+        g_x2_cap = need;
+        if (cudaMemset(g_x2_scratch, 0, 512 * sizeof(float)) != cudaSuccess) {
+            fallback();
+            return;
+        }
+    }
+    if (g_x2_cap < need) {
+        fallback();
+        return;
+    }
+    float* xh0 = g_x2_scratch + 512;
+    float* xh1 = xh0 + k;
+    float* t0 = xh1 + k;
+    float* t1 = t0 + (size_t)nky * n;
+    int* ctr = (int*)g_x2_scratch;
+    { static int hm = -1; if (hm < 0) { hm = getenv("INKWELL_NO_HADMERGE") ? 0 : 1; }
+      if (hm) {
+          HadNArgs a; a.n = 2; a.k = (int)k;
+          a.x[0] = x0; a.x[1] = x1;
+          a.suh[0] = (const uint16_t*)suh; a.suh[1] = (const uint16_t*)suh;
+          a.xh[0] = xh0; a.xh[1] = xh1;
+          inkwell_exl3_had_in_n<<<dim3((unsigned)(k / 128), 2), 128, 512, (cudaStream_t)stream>>>(a);
+      } else {
+          inkwell_exl3_had_in<<<(unsigned)(k / 128), 128, 512, (cudaStream_t)stream>>>(
+              x0, (const uint16_t*)suh, xh0, (int)k);
+          inkwell_exl3_had_in<<<(unsigned)(k / 128), 128, 512, (cudaStream_t)stream>>>(
+              x1, (const uint16_t*)suh, xh1, (int)k);
+      } }
+    dim3 gsz((unsigned)nb, (unsigned)nky, 1);
+    const size_t shmem = (size_t)(2 * tk * 16 + 256 + 16) * sizeof(float);
+    inkwell_exl3_gemv_sf_x2<<<gsz, 256, shmem, (cudaStream_t)stream>>>(
+        (const uint32_t*)trel, xh0, xh1, (const uint16_t*)svh,
+        y0, y1, t0, t1, ctr, tk, tn, (int)ka, (int)halfk);
 }
 
 extern "C" void ink_launch_exl3_gemv_gated(const void* trel, const void* suh, const void* svh,
@@ -6369,6 +6586,53 @@ __device__ __forceinline__ void sgemv_run(const uint32_t* __restrict__ tb, int t
         for (int j = 0; j < 8; ++j) f[j] = (float)(int)ink_bytesum_u32(pp[j], 0u);
         a0 = fmaf(xa.x, f[0], a0); a0 = fmaf(xa.y, f[1], a0); a0 = fmaf(xc.x, f[2], a0); a0 = fmaf(xc.y, f[3], a0);
         a1 = fmaf(xa.x, f[4], a1); a1 = fmaf(xa.y, f[5], a1); a1 = fmaf(xc.x, f[6], a1); a1 = fmaf(xc.y, f[7], a1);
+    }
+}
+
+template <int KA, int H>
+__device__ __forceinline__ void sgemv_run_x2(const uint32_t* __restrict__ tb, int tn, int tn_i,
+                                             int tk_lo, int tk_hi,
+                                             const float* __restrict__ xs0,
+                                             const float* __restrict__ xs1,
+                                             float& a00, float& a01,
+                                             float& a10, float& a11) {
+    constexpr int NW = 8 * KA + 4 * H;
+    const int t = threadIdx.x & 31;
+    const int R = 32 * NW;
+    int B = (H ? (8 * t + 1) * KA + ((8 * t + 1) >> 1) : (8 * t + 1) * KA) - 16;
+    if (B < 0) B += R;
+    const int w0 = B >> 5, o = B & 31;
+    const int w1 = (w0 + 1 == NW) ? 0 : w0 + 1;
+    const int w2 = (w1 + 1 == NW) ? 0 : w1 + 1;
+    const int r0 = 2 * (t & 3);
+    const size_t stride = (size_t)tn * NW;
+    const uint32_t* p = tb + (size_t)tn_i * NW;
+#pragma unroll 4
+    for (int a = tk_lo; a < tk_hi; ++a) {
+        const uint32_t* q = p + (size_t)a * stride;
+        const int kb = a * 16 + r0;
+        const uint32_t W0 = __ldg(q + w0), W1 = __ldg(q + w1), W2 = __ldg(q + w2);
+        const uint32_t hi = __funnelshift_l(W1, W0, o), lo = __funnelshift_l(W2, W1, o);
+        uint32_t pp[8];
+#define SG_D(j) ((j) * KA + H * (((j) + 1) >> 1))
+        pp[0] = sgemv_mul16(sgemv_win<SG_D(0)>(hi, lo)); pp[1] = sgemv_mul16(sgemv_win<SG_D(1)>(hi, lo));
+        pp[2] = sgemv_mul16(sgemv_win<SG_D(2)>(hi, lo)); pp[3] = sgemv_mul16(sgemv_win<SG_D(3)>(hi, lo));
+        pp[4] = sgemv_mul16(sgemv_win<SG_D(4)>(hi, lo)); pp[5] = sgemv_mul16(sgemv_win<SG_D(5)>(hi, lo));
+        pp[6] = sgemv_mul16(sgemv_win<SG_D(6)>(hi, lo)); pp[7] = sgemv_mul16(sgemv_win<SG_D(7)>(hi, lo));
+#undef SG_D
+        const float2 xa0 = *(const float2*)&xs0[kb], xc0 = *(const float2*)&xs0[kb + 8];
+        const float2 xa1 = *(const float2*)&xs1[kb], xc1 = *(const float2*)&xs1[kb + 8];
+        float f[8];
+#pragma unroll
+        for (int j = 0; j < 8; ++j) f[j] = (float)(int)ink_bytesum_u32(pp[j], 0u);
+        a00 = fmaf(xa0.x, f[0], a00); a10 = fmaf(xa1.x, f[0], a10);
+        a00 = fmaf(xa0.y, f[1], a00); a10 = fmaf(xa1.y, f[1], a10);
+        a00 = fmaf(xc0.x, f[2], a00); a10 = fmaf(xc1.x, f[2], a10);
+        a00 = fmaf(xc0.y, f[3], a00); a10 = fmaf(xc1.y, f[3], a10);
+        a01 = fmaf(xa0.x, f[4], a01); a11 = fmaf(xa1.x, f[4], a11);
+        a01 = fmaf(xa0.y, f[5], a01); a11 = fmaf(xa1.y, f[5], a11);
+        a01 = fmaf(xc0.x, f[6], a01); a11 = fmaf(xc1.x, f[6], a11);
+        a01 = fmaf(xc0.y, f[7], a01); a11 = fmaf(xc1.y, f[7], a11);
     }
 }
 

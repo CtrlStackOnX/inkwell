@@ -539,6 +539,28 @@ pub fn exl3_cb_addr() -> usize {
     exl3_cb as usize
 }
 
+/// `ggml_custom_op_t`: two EXL3 trellis GEMVs fused over one weight read.
+///
+/// # Safety
+/// `userdata` = `&Exl3W`; `dst->src[0..2]` are f32 device vectors. `dst` is
+/// `[n, 2]`, with row 0 for src0 and row 1 for src1.
+unsafe extern "C" fn exl3_x2_cb(dst: *mut std::ffi::c_void, _ith: i32, _nth: i32, ud: *mut std::ffi::c_void) {
+    let w = unsafe { &*ud.cast::<Exl3W>() };
+    unsafe { inkwell_cuda::set_stream(inkwell_ggml::cuda_stream()) };
+    let x0 = unsafe { inkwell_ggml::ink_tensor_data(inkwell_ggml::ink_tensor_src(dst, 0)) } as *const f32;
+    let x1 = unsafe { inkwell_ggml::ink_tensor_data(inkwell_ggml::ink_tensor_src(dst, 1)) } as *const f32;
+    let y0 = unsafe { inkwell_ggml::ink_tensor_data(dst) } as *mut f32;
+    let y1 = unsafe { y0.add(w.n) };
+    unsafe {
+        inkwell_cuda::exl3_gemv_x2_async(w.trel.dev_ptr(), w.suh.dev_ptr(), w.svh.dev_ptr(),
+            x0, x1, y0, y1, w.k, w.n, w.ka, w.halfk, w.scratch.dev_ptr().cast());
+    }
+}
+
+fn exl3_x2_cb_addr() -> usize {
+    exl3_x2_cb as usize
+}
+
 /// `ggml_custom_op_t`: EXL3 GEMV fed by `src0 * sigmoid(src1)` without a
 /// materialized gated intermediate.
 ///
@@ -2861,6 +2883,21 @@ impl Runner {
         }
     }
 
+    fn decode_lm_head_x2(&self, x0: Ptr, x1: Ptr) -> (Ptr, Ptr) {
+        let c = self.cur_ctx;
+        if let Some(oi) = self.output_exl3 {
+            let e = &*self.exl3_w[oi];
+            let n = e.n as i64;
+            let mut args = [x0.0, x1.0];
+            let pair = Ptr(unsafe { inkwell_ggml::custom_4d(c.0, F32, [n, 2, 1, 1], &mut args,
+                exl3_x2_cb_addr(), (e as *const Exl3W).cast_mut().cast()) });
+            let stride = t::nb(pair, 1);
+            (t::view2(c, pair, n, 1, stride, 0), t::view2(c, pair, n, 1, stride, stride))
+        } else {
+            (t::mmq(c, self.output, x0), t::mmq(c, self.output, x1))
+        }
+    }
+
     fn norm(&self, x: Ptr, w: Ptr) -> Ptr {
         let c = self.cur_ctx;
         t::mul(c, t::rms_norm(c, x, 1e-6), w)
@@ -4184,13 +4221,12 @@ impl Runner {
         self.dump("result_norm", cur);
         let head_in = cur;
         if !skip_head && !own_head {
-            let z_r = self.decode_lm_head(cur);
             if loopcd_on && matches!(loopcd.mode, LoopCdMode::Logits | LoopCdMode::Adaptive) {
                 let ref_cur = loopcd_ref_cur.expect("loopcd logits reference pass");
                 let ref_blocks = loopcd_ref_blocks.as_ref().expect("loopcd logits reference blocks");
                 let ref_h = t::reshape2(c, self.mix(ref_blocks, ref_cur, self.output_res_query), n_embd, 1);
                 let ref_h = self.norm(ref_h, self.output_norm);
-                let z_ref = self.decode_lm_head(ref_h);
+                let (z_r, z_ref) = self.decode_lm_head_x2(cur, ref_h);
                 let n = t::ne(z_r, 0);
                 let adaptive = i32::from(loopcd.mode == LoopCdMode::Adaptive);
                 let ud = self.loopcd_args.get_or_insert_with(|| Box::new(LoopCdArgs {
@@ -4202,7 +4238,7 @@ impl Runner {
                 cur = Ptr(unsafe { inkwell_ggml::custom_4d(c.0, F32, [n, 1, 1, 1], &mut args,
                     loopcd_logits_cb_addr(), (ud as *mut LoopCdArgs).cast()) });
             } else {
-                cur = z_r;
+                cur = self.decode_lm_head(cur);
                 if self.cfg.softcap != 0.0 {
                     let cap = self.cfg.softcap;
                     cur = t::scale(c, t::tanh(c, t::scale(c, cur, 1.0 / cap)), cap);
