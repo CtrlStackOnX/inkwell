@@ -2687,11 +2687,36 @@ struct InkKvQSlot {
     int vrow;
     int mrow;
     int hv_rot;
+    int hk_rot;
     unsigned char* mf_k;
     unsigned char* mf_v;
     unsigned char* mf_m;
     int mf_pages;
 };
+
+// 128-dim Hadamard via 4 in-register elems/lane + 5 warp-shuffle levels.
+// Element e = lane*4+i inside the warp's 128-block; same butterfly order as
+// the old smem version but with zero __syncthreads and no smem traffic.
+__device__ __forceinline__ void had128_warp(float* __restrict__ v, int ebase) {
+#pragma unroll
+    for (int s = 1; s < 4; s <<= 1) {
+        float u[4];
+#pragma unroll
+        for (int i = 0; i < 4; ++i)
+            u[i] = (i & s) ? v[i ^ s] - v[i] : v[i] + v[i ^ s];
+#pragma unroll
+        for (int i = 0; i < 4; ++i) v[i] = u[i];
+    }
+#pragma unroll
+    for (int s = 4; s < 128; s <<= 1) {
+        const int mask = s >> 2;
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            const float o = __shfl_xor_sync(0xffffffffu, v[i], mask);
+            v[i] = ((ebase + i) & s) ? o - v[i] : v[i] + o;
+        }
+    }
+}
 
 #define INK_KVQ_H128_SCALE 0.08838834764831845f
 
@@ -2704,6 +2729,34 @@ __device__ __forceinline__ void ink_had128_smem(float* v, int t, bool active) {
         __syncthreads();
     }
     if (active) v[t] *= INK_KVQ_H128_SCALE;
+}
+
+__device__ __forceinline__ void ink_had128_lane4(float* __restrict__ v, int lane) {
+    had128_warp(v, lane * 4);
+#pragma unroll
+    for (int i = 0; i < 4; ++i) v[i] *= INK_KVQ_H128_SCALE;
+}
+
+__device__ __forceinline__ void ink_had128_lane8(float* __restrict__ v, int sl) {
+#pragma unroll
+    for (int s = 1; s < 8; s <<= 1) {
+        float u[8];
+#pragma unroll
+        for (int i = 0; i < 8; ++i)
+            u[i] = (i & s) ? v[i ^ s] - v[i] : v[i] + v[i ^ s];
+#pragma unroll
+        for (int i = 0; i < 8; ++i) v[i] = u[i];
+    }
+#pragma unroll
+    for (int x = 1; x < 16; x <<= 1) {
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            const float o = __shfl_xor_sync(0xffffffffu, v[i], x);
+            v[i] = (sl & x) ? o - v[i] : v[i] + o;
+        }
+    }
+#pragma unroll
+    for (int i = 0; i < 8; ++i) v[i] *= INK_KVQ_H128_SCALE;
 }
 
 __device__ __forceinline__ float ink_kvq_half_as_float(unsigned int x) {
@@ -2940,8 +2993,9 @@ __device__ void ink_kvq_store_quant(InkKvQSlot slot, int qrow, int hk, int d,
     ek[d] = ekv;
     ev[d] = evv;
     __syncthreads();
-    if (slot.hv_rot != 0 && slot.fmt == INK_KVQ_K8V4) {
-        ink_had128_smem(ev, d, true);
+    if (slot.fmt == INK_KVQ_K8V4) {
+        if (slot.hk_rot != 0) ink_had128_smem(ek, d, true);
+        if (slot.hv_rot != 0) ink_had128_smem(ev, d, true);
     }
     mx[d] = fabsf(ek[d]);
     __syncthreads();
@@ -3630,12 +3684,17 @@ __device__ __forceinline__ float ink_attn_bias_value(const float* __restrict__ b
 // Quantize decode queries to signed int8, one warp per head.  The first
 // 4096 bytes of qbuf are 32 packed heads x 128 bytes; fp32 scales follow.
 __global__ void inkwell_kvq_quantq(const float* __restrict__ Q, int q_s2, int nh,
-                                   unsigned char* __restrict__ qbuf, int mode) {
+                                   unsigned char* __restrict__ qbuf, int mode, int hk_rot) {
     const int h = blockIdx.x;
     const int lane = threadIdx.x;
     if (h >= nh || lane >= 32) return;
     const float* qp = Q + (size_t)h * q_s2 + lane * 4;
     float x0 = qp[0], x1 = qp[1], x2 = qp[2], x3 = qp[3];
+    if (hk_rot) {
+        float qx[4] = {x0, x1, x2, x3};
+        ink_had128_lane4(qx, lane);
+        x0 = qx[0]; x1 = qx[1]; x2 = qx[2]; x3 = qx[3];
+    }
     float mx = fmaxf(fmaxf(fabsf(x0), fabsf(x1)), fmaxf(fabsf(x2), fabsf(x3)));
     if (mode == 3) {
         mx = fmaxf(mx, __shfl_xor_sync(0xffffffffu, mx, 1));
@@ -3760,6 +3819,7 @@ __global__ void inkwell_attn_kvq_splitw(InkKvQSlot slot, const int* __restrict__
         const float* qp = Q + (size_t)qbase * q_s2 + d0;
         #pragma unroll
         for (int f = 0; f < 8; ++f) qr[f] = qp[f];
+        if (slot.hk_rot != 0 && FMT == INK_KVQ_K8V4) ink_had128_lane8(qr, sl);
     }
 
     InkKvqRaw8 qcur{}, qnext{};
@@ -3969,6 +4029,7 @@ __global__ void inkwell_attn_kvq_qg3(InkKvQSlot slot, const int* __restrict__ po
             const float* qptr = Q + (size_t)(qbase + g) * q_s2 + d0;
             #pragma unroll
             for (int f = 0; f < 4; ++f) qr[g][f] = qptr[f];
+            if (slot.hk_rot != 0 && FMT == INK_KVQ_K8V4) ink_had128_lane4(qr[g], lane);
         }
     }
 
@@ -4175,7 +4236,8 @@ extern "C" int ink_launch_attn_kvq_dyn(const InkKvQSlot* slot, const int* pos, c
         if (!qbuf) return 0;
         qscales = (float*)(qbuf + (use_dp4a == 3 ? 3072 : (use_dp4a == 4 ? 4096 : 7168)));
         inkwell_kvq_quantq<<<dim3((unsigned)nh), 32, 0, (cudaStream_t)stream>>>(
-            (const float*)Q, (int)q_s2, (int)nh, qbuf, use_dp4a);
+            (const float*)Q, (int)q_s2, (int)nh, qbuf, use_dp4a,
+            slot->fmt == INK_KVQ_K8V4 ? slot->hk_rot : 0);
     }
     const dim3 gp((unsigned)(max_chunks * ((use_qg3 || use_gqa3) ? 1 : nsub)), 8);
     const size_t smw = (INKWELL_ATTN_MAX_QG * 128 + 2 * INKWELL_ATTN_MAX_QG) * 4;
@@ -5911,30 +5973,6 @@ extern "C" void ink_launch_exl3_dbg_had(const float* x, const void* suh, float* 
 // ===================== EXL3 MoE (per-slot expert descriptors) =====================
 // desc[expert] = 4 u64: {trellis ptr, suh ptr, svh ptr, ka | halfk<<8}
 // All pointers are pinned host-mapped (zero-copy readable on sm_61).
-
-// 128-dim Hadamard via 4 in-register elems/lane + 5 warp-shuffle levels.
-// Element e = lane*4+i inside the warp's 128-block; same butterfly order as
-// the old smem version but with zero __syncthreads and no smem traffic.
-__device__ __forceinline__ void had128_warp(float* __restrict__ v, int ebase) {
-#pragma unroll
-    for (int s = 1; s < 4; s <<= 1) {
-        float u[4];
-#pragma unroll
-        for (int i = 0; i < 4; ++i)
-            u[i] = (i & s) ? v[i ^ s] - v[i] : v[i] + v[i ^ s];
-#pragma unroll
-        for (int i = 0; i < 4; ++i) v[i] = u[i];
-    }
-#pragma unroll
-    for (int s = 4; s < 128; s <<= 1) {
-        const int mask = s >> 2;
-#pragma unroll
-        for (int i = 0; i < 4; ++i) {
-            const float o = __shfl_xor_sync(0xffffffffu, v[i], mask);
-            v[i] = ((ebase + i) & s) ? o - v[i] : v[i] + o;
-        }
-    }
-}
 
 __global__ void inkwell_exl3_had_in_moe(const uint64_t* __restrict__ descs,
                                         const uint64_t* __restrict__ descs2,
