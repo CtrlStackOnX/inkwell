@@ -12,9 +12,9 @@ __device__ __forceinline__ void pf_decode4_words_f16(uint32_t r0, uint32_t r1, P
         __half& h0, __half& h1, __half& h2, __half& h3) {
     const uint32_t x = __funnelshift_l(r1, r0, p.shd);
     h0 = pf_bs_f16_scaled(x >> 16);
-    h1 = pf_bs_f16_scaled((x >> (16 - p.s1)) & 0xffffu);
-    h2 = pf_bs_f16_scaled((x >> (16 - p.s2)) & 0xffffu);
-    h3 = pf_bs_f16_scaled((x >> (16 - p.s3)) & 0xffffu);
+    h1 = pf_bs_f16_scaled((x >> p.r1) & 0xffffu);
+    h2 = pf_bs_f16_scaled((x >> p.r2) & 0xffffu);
+    h3 = pf_bs_f16_scaled((x >> p.r3) & 0xffffu);
 }
 
 __device__ __forceinline__ __half2 pf_h2_from_u32(uint32_t u) {

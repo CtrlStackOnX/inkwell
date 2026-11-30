@@ -225,7 +225,7 @@ extern "C" __global__ void inkwell_exl3_had_out_prefill(
 // contiguous and small so Challenge 4 can replace it with an IDP.4A core.
 
 struct PfDecodePlan {
-    int m0w, m1w, shd, s1, s2, s3;
+    int m0w, m1w, shd, r1, r2, r3;
 };
 
 __device__ __forceinline__ int pf_exl3_bstart(int i, int ka, int hk, int r_bits) {
@@ -239,9 +239,9 @@ __device__ __forceinline__ PfDecodePlan pf_decode_plan(int i0, int ka, int hk, i
     p.m0w = b >> 5;
     p.m1w = (p.m0w + 1 == nw) ? 0 : p.m0w + 1;
     p.shd = b & 31;
-    p.s1 = (pf_exl3_bstart(i0 + 1, ka, hk, r_bits) - b + r_bits) % r_bits;
-    p.s2 = (pf_exl3_bstart(i0 + 2, ka, hk, r_bits) - b + r_bits) % r_bits;
-    p.s3 = (pf_exl3_bstart(i0 + 3, ka, hk, r_bits) - b + r_bits) % r_bits;
+    p.r1 = 16 - (pf_exl3_bstart(i0 + 1, ka, hk, r_bits) - b + r_bits) % r_bits;
+    p.r2 = 16 - (pf_exl3_bstart(i0 + 2, ka, hk, r_bits) - b + r_bits) % r_bits;
+    p.r3 = 16 - (pf_exl3_bstart(i0 + 3, ka, hk, r_bits) - b + r_bits) % r_bits;
     return p;
 }
 
@@ -249,9 +249,9 @@ __device__ __forceinline__ void pf_decode4(const uint32_t* __restrict__ rg, PfDe
         float& f0, float& f1, float& f2, float& f3) {
     const uint32_t x = __funnelshift_l(rg[p.m1w], rg[p.m0w], p.shd);
     f0 = pf_bs_f32(x >> 16);
-    f1 = pf_bs_f32((x >> (16 - p.s1)) & 0xffffu);
-    f2 = pf_bs_f32((x >> (16 - p.s2)) & 0xffffu);
-    f3 = pf_bs_f32((x >> (16 - p.s3)) & 0xffffu);
+    f1 = pf_bs_f32((x >> p.r1) & 0xffffu);
+    f2 = pf_bs_f32((x >> p.r2) & 0xffffu);
+    f3 = pf_bs_f32((x >> p.r3) & 0xffffu);
 }
 
 // Two-word form used by tiled GEMM kernels.  Each decode lane needs only the
@@ -261,9 +261,9 @@ __device__ __forceinline__ void pf_decode4_words(uint32_t r0, uint32_t r1, PfDec
         float& f0, float& f1, float& f2, float& f3) {
     const uint32_t x = __funnelshift_l(r1, r0, p.shd);
     f0 = pf_bs_f32(x >> 16);
-    f1 = pf_bs_f32((x >> (16 - p.s1)) & 0xffffu);
-    f2 = pf_bs_f32((x >> (16 - p.s2)) & 0xffffu);
-    f3 = pf_bs_f32((x >> (16 - p.s3)) & 0xffffu);
+    f1 = pf_bs_f32((x >> p.r1) & 0xffffu);
+    f2 = pf_bs_f32((x >> p.r2) & 0xffffu);
+    f3 = pf_bs_f32((x >> p.r3) & 0xffffu);
 }
 
 
@@ -272,10 +272,12 @@ __device__ __forceinline__ void pf_decode4_words(uint32_t r0, uint32_t r1, PfDec
 __device__ __forceinline__ uint32_t pf_decode4_words_q8(uint32_t r0, uint32_t r1, PfDecodePlan p) {
     const uint32_t x = __funnelshift_l(r1, r0, p.shd);
     const uint32_t b0 = pf_bs_u8_hi(x);
-    const uint32_t b1 = pf_bs_u8(x >> (16 - p.s1));
-    const uint32_t b2 = pf_bs_u8(x >> (16 - p.s2));
-    const uint32_t b3 = pf_bs_u8(x >> (16 - p.s3));
-    return (b0 | (b1 << 8) | (b2 << 16) | (b3 << 24)) ^ 0x80808080u;
+    const uint32_t b1 = pf_bs_u8(x >> p.r1);
+    const uint32_t b2 = pf_bs_u8(x >> p.r2);
+    const uint32_t b3 = pf_bs_u8(x >> p.r3);
+    const uint32_t b01 = __byte_perm(b0, b1, 0x0040u);
+    const uint32_t b23 = __byte_perm(b2, b3, 0x0040u);
+    return __byte_perm(b01, b23, 0x5410u) ^ 0x80808080u;
 }
 
 #include "prefill_fp16.cuh"
@@ -1817,7 +1819,7 @@ __global__ void __launch_bounds__(256) inkwell_exl3_moe_grouped_gemm_dp4a_kernel
     const int tx = tid & 31;
     for (int rbase = 0; rbase < rows; rbase += BM) {
         const int rcnt = min(BM, rows - rbase);
-        uint4 xreg[2] = {make_uint4(0u, 0u, 0u, 0u), make_uint4(0u, 0u, 0u, 0u)};
+        uint4 xreg = make_uint4(0u, 0u, 0u, 0u);
         uint32_t ringv[2] = {0u, 0u};
         auto load_tile = [&](int tk0) {
             const int tn_i = tn0 + dtile;
@@ -1827,25 +1829,34 @@ __global__ void __launch_bounds__(256) inkwell_exl3_moe_grouped_gemm_dp4a_kernel
                 ringv[h] = 0;
                 if (tk_i < tk && tn_i < tn && du < w)
                     ringv[h] = __ldg(trel + ((size_t)tk_i * tn + tn_i) * (size_t)w + du);
-                if (tid < BM) {
-                    const int mm = tid;
-                    xreg[h] = (tk_i < tk && mm < rcnt)
-                        ? *(const uint4*)(xq + (size_t)(row0 + rbase + mm) * (tk * 4) + tk_i * 4)
-                        : make_uint4(0u, 0u, 0u, 0u);
-                }
+            }
+            if (tid < BM) {
+                const int mm = tid;
+                xreg = (tk0 < tk && mm < rcnt)
+                    ? *(const uint4*)(xq + (size_t)(row0 + rbase + mm) * (tk * 4) + tk0 * 4)
+                    : make_uint4(0u, 0u, 0u, 0u);
+            } else if (tid < 2 * BM) {
+                const int mm = tid - BM;
+                const int tk_i = tk0 + 1;
+                xreg = (tk_i < tk && mm < rcnt)
+                    ? *(const uint4*)(xq + (size_t)(row0 + rbase + mm) * (tk * 4) + tk_i * 4)
+                    : make_uint4(0u, 0u, 0u, 0u);
             }
         };
         auto store_tile = [&](int buf) {
             const int tn_i = tn0 + dtile;
             if (tid < BM) {
                 const int mm = tid;
-#pragma unroll
-                for (int h = 0; h < 2; ++h) {
-                    Xs[buf][4 * h][mm] = (int32_t)xreg[h].x;
-                    Xs[buf][4 * h + 1][mm] = (int32_t)xreg[h].y;
-                    Xs[buf][4 * h + 2][mm] = (int32_t)xreg[h].z;
-                    Xs[buf][4 * h + 3][mm] = (int32_t)xreg[h].w;
-                }
+                Xs[buf][0][mm] = (int32_t)xreg.x;
+                Xs[buf][1][mm] = (int32_t)xreg.y;
+                Xs[buf][2][mm] = (int32_t)xreg.z;
+                Xs[buf][3][mm] = (int32_t)xreg.w;
+            } else if (tid < 2 * BM) {
+                const int mm = tid - BM;
+                Xs[buf][4][mm] = (int32_t)xreg.x;
+                Xs[buf][5][mm] = (int32_t)xreg.y;
+                Xs[buf][6][mm] = (int32_t)xreg.z;
+                Xs[buf][7][mm] = (int32_t)xreg.w;
             }
             if (tn_i < tn) {
                 const int col = dtile * 16 + dc;
@@ -1973,7 +1984,7 @@ __global__ void __launch_bounds__(256) inkwell_exl3_moe_grouped_gemm64_dp4a_kern
     const int tx = tid & 31;
     for (int rbase = 0; rbase < rows; rbase += BM) {
         const int rcnt = min(BM, rows - rbase);
-        uint4 xreg[2] = {make_uint4(0u, 0u, 0u, 0u), make_uint4(0u, 0u, 0u, 0u)};
+        uint4 xreg = make_uint4(0u, 0u, 0u, 0u);
         uint32_t ringv[2] = {0u, 0u};
         auto load_tile = [&](int tk0) {
             const int tn_i = tn0 + dtile;
@@ -1983,25 +1994,34 @@ __global__ void __launch_bounds__(256) inkwell_exl3_moe_grouped_gemm64_dp4a_kern
                 ringv[h] = 0;
                 if (tk_i < tk && tn_i < tn && du < w)
                     ringv[h] = __ldg(trel + ((size_t)tk_i * tn + tn_i) * (size_t)w + du);
-                if (tid < BM) {
-                    const int mm = tid;
-                    xreg[h] = (tk_i < tk && mm < rcnt)
-                        ? *(const uint4*)(xq + (size_t)(row0 + rbase + mm) * (tk * 4) + tk_i * 4)
-                        : make_uint4(0u, 0u, 0u, 0u);
-                }
+            }
+            if (tid < BM) {
+                const int mm = tid;
+                xreg = (tk0 < tk && mm < rcnt)
+                    ? *(const uint4*)(xq + (size_t)(row0 + rbase + mm) * (tk * 4) + tk0 * 4)
+                    : make_uint4(0u, 0u, 0u, 0u);
+            } else if (tid < 2 * BM) {
+                const int mm = tid - BM;
+                const int tk_i = tk0 + 1;
+                xreg = (tk_i < tk && mm < rcnt)
+                    ? *(const uint4*)(xq + (size_t)(row0 + rbase + mm) * (tk * 4) + tk_i * 4)
+                    : make_uint4(0u, 0u, 0u, 0u);
             }
         };
         auto store_tile = [&](int buf) {
             const int tn_i = tn0 + dtile;
             if (tid < BM) {
                 const int mm = tid;
-#pragma unroll
-                for (int h = 0; h < 2; ++h) {
-                    Xs[buf][4 * h][mm] = (int32_t)xreg[h].x;
-                    Xs[buf][4 * h + 1][mm] = (int32_t)xreg[h].y;
-                    Xs[buf][4 * h + 2][mm] = (int32_t)xreg[h].z;
-                    Xs[buf][4 * h + 3][mm] = (int32_t)xreg[h].w;
-                }
+                Xs[buf][0][mm] = (int32_t)xreg.x;
+                Xs[buf][1][mm] = (int32_t)xreg.y;
+                Xs[buf][2][mm] = (int32_t)xreg.z;
+                Xs[buf][3][mm] = (int32_t)xreg.w;
+            } else if (tid < 2 * BM) {
+                const int mm = tid - BM;
+                Xs[buf][4][mm] = (int32_t)xreg.x;
+                Xs[buf][5][mm] = (int32_t)xreg.y;
+                Xs[buf][6][mm] = (int32_t)xreg.z;
+                Xs[buf][7][mm] = (int32_t)xreg.w;
             }
             if (tn_i < tn) {
                 const int col = dtile * 16 + dc;
@@ -2030,12 +2050,12 @@ __global__ void __launch_bounds__(256) inkwell_exl3_moe_grouped_gemm64_dp4a_kern
         load_tile(0);
         store_tile(0);
         __syncthreads();
+        const bool valid1 = 32 + ty * RM < rcnt;
         for (int tk_i = 0; tk_i < tk; tk_i += 2) {
             const int cur = (tk_i >> 1) & 1;
             const bool have_next = tk_i + 2 < tk;
             if (have_next) load_tile(tk_i + 2);
-            if (rcnt > 32) {
-                const bool valid1 = 32 + ty * RM < rcnt;
+            if (valid1) {
 #pragma unroll
                 for (int k4 = 0; k4 < 8; ++k4) {
                     const int4 x0v = *(const int4*)&Xs[cur][k4][ty * RM];
@@ -2048,12 +2068,10 @@ __global__ void __launch_bounds__(256) inkwell_exl3_moe_grouped_gemm64_dp4a_kern
                         iacc[0][1][in] = pf_dp4a_s32_s32(x0v.y, wv[in], iacc[0][1][in]);
                         iacc[0][2][in] = pf_dp4a_s32_s32(x0v.z, wv[in], iacc[0][2][in]);
                         iacc[0][3][in] = pf_dp4a_s32_s32(x0v.w, wv[in], iacc[0][3][in]);
-                        if (valid1) {
-                            iacc[1][0][in] = pf_dp4a_s32_s32(x1v.x, wv[in], iacc[1][0][in]);
-                            iacc[1][1][in] = pf_dp4a_s32_s32(x1v.y, wv[in], iacc[1][1][in]);
-                            iacc[1][2][in] = pf_dp4a_s32_s32(x1v.z, wv[in], iacc[1][2][in]);
-                            iacc[1][3][in] = pf_dp4a_s32_s32(x1v.w, wv[in], iacc[1][3][in]);
-                        }
+                        iacc[1][0][in] = pf_dp4a_s32_s32(x1v.x, wv[in], iacc[1][0][in]);
+                        iacc[1][1][in] = pf_dp4a_s32_s32(x1v.y, wv[in], iacc[1][1][in]);
+                        iacc[1][2][in] = pf_dp4a_s32_s32(x1v.z, wv[in], iacc[1][2][in]);
+                        iacc[1][3][in] = pf_dp4a_s32_s32(x1v.w, wv[in], iacc[1][3][in]);
                     }
                 }
             } else if (ty * RM < rcnt) {
