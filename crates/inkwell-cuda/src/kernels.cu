@@ -2694,6 +2694,9 @@ struct InkKvQSlot {
     unsigned char* mf_v;
     unsigned char* mf_m;
     int mf_pages;
+    float* pkv_pat;
+    uint8_t* pkv_idx;
+    int* pkv_npat;
 };
 
 // 128-dim Hadamard via 4 in-register elems/lane + 5 warp-shuffle levels.
@@ -2984,6 +2987,89 @@ __global__ void inkwell_kvq_build_mf_tail(InkKvQSlot slot, const int* __restrict
     if (page < slot.mf_pages) ink_kvq_build_mf_page(slot, page, blockIdx.y, threadIdx.x);
 }
 
+// Online PatternKV-V pattern mining.  One block owns one KV head and one
+// thread owns one Value dimension; centroids and assignment partial sums stay
+// in shared memory.  The sampling and iteration counts are fixed by design so
+// the mined bank is deterministic for a fixed input chunk.
+__global__ void inkwell_pkv_mine_v(const float* __restrict__ v, InkKvQSlot slot, int C) {
+    constexpr int M = 16;
+    constexpr int D = 128;
+    __shared__ float pat[M][D];
+    __shared__ float sum[M][D];
+    __shared__ float dsq[M][D];
+    __shared__ float xsh[D];
+    __shared__ int cnt[M];
+    __shared__ int bestsh;
+    const int hk = blockIdx.x;
+    const int d = threadIdx.x;
+    const int S = min(C, 256);
+    const size_t hbase = (size_t)hk * 128 + d;
+
+#pragma unroll
+    for (int p = 0; p < M; ++p) {
+        const int t = (p * C) / M;
+        pat[p][d] = v[(size_t)t * 1024 + hbase];
+    }
+    __syncthreads();
+
+    for (int iter = 0; iter < 4; ++iter) {
+#pragma unroll
+        for (int p = 0; p < M; ++p) sum[p][d] = 0.f;
+        if (d < M) cnt[d] = 0;
+        __syncthreads();
+
+        for (int s = 0; s < S; ++s) {
+            const int t = (s * C) / S;
+            xsh[d] = v[(size_t)t * 1024 + hbase];
+            __syncthreads();
+            const float xv = xsh[d];
+#pragma unroll
+            for (int p = 0; p < M; ++p) {
+                const float diff = xv - pat[p][d];
+                dsq[p][d] = diff * diff;
+            }
+            __syncthreads();
+            for (int stride = 64; stride > 0; stride >>= 1) {
+                const int nwork = M * stride;
+                for (int idx = d; idx < nwork; idx += D) {
+                    const int p = idx / stride;
+                    const int dd = idx - p * stride;
+                    dsq[p][dd] += dsq[p][dd + stride];
+                }
+                __syncthreads();
+            }
+            if (d == 0) {
+                int best = 0;
+                float bestd = dsq[0][0];
+#pragma unroll
+                for (int p = 1; p < M; ++p) {
+                    if (dsq[p][0] < bestd) {
+                        bestd = dsq[p][0];
+                        best = p;
+                    }
+                }
+                bestsh = best;
+            }
+            __syncthreads();
+            const int best = bestsh;
+            sum[best][d] += xsh[d];
+            if (d == 0) cnt[best] += 1;
+            __syncthreads();
+        }
+
+#pragma unroll
+        for (int p = 0; p < M; ++p) {
+            if (cnt[p] > 0) pat[p][d] = sum[p][d] / (float)cnt[p];
+        }
+        __syncthreads();
+    }
+
+#pragma unroll
+    for (int p = 0; p < M; ++p)
+        slot.pkv_pat[((size_t)hk * M + p) * 128 + d] = pat[p][d];
+    if (d == 0) slot.pkv_npat[hk] = M;
+}
+
 // Quantize one 128-dim K/V pair for head hk.  The block must have exactly
 // 128 threads.  Grouping is two 64-dim groups per head; fp16 scales/mins use
 // the first six fp16 slots of the 12-slot metadata row for compatibility with K4V2.
@@ -2998,6 +3084,51 @@ __device__ void ink_kvq_store_quant(InkKvQSlot slot, int qrow, int hk, int d,
     if (ink_kvq_hadamard_fmt(slot.fmt)) {
         if (slot.hk_rot != 0) ink_had128_smem(ek, d, true);
         if (slot.hv_rot != 0) ink_had128_smem(ev, d, true);
+    }
+    if (slot.pkv_pat != nullptr && slot.pkv_idx != nullptr &&
+            slot.pkv_npat != nullptr && slot.pkv_npat[hk] > 0) {
+        mn[d] = ev[d];
+        mx[d] = ev[d];
+        __syncthreads();
+        for (int st = 64; st > 0; st >>= 1) {
+            if (d < st) {
+                mn[d] = fminf(mn[d], mn[d + st]);
+                mx[d] = fmaxf(mx[d], mx[d + st]);
+            }
+            __syncthreads();
+        }
+        const float raw_range = mx[0] - mn[0];
+        __syncthreads();
+
+        const float* pbase = slot.pkv_pat + (size_t)hk * 16 * 128;
+        int best_p = 0;
+        float best_range = 1e30f;
+        for (int p = 0; p < 16; ++p) {
+            const float diff = ev[d] - pbase[p * 128 + d];
+            mn[d] = diff;
+            mx[d] = diff;
+            __syncthreads();
+            for (int st = 64; st > 0; st >>= 1) {
+                if (d < st) {
+                    mn[d] = fminf(mn[d], mn[d + st]);
+                    mx[d] = fmaxf(mx[d], mx[d + st]);
+                }
+                __syncthreads();
+            }
+            const float d_mm = mx[0] - mn[0];
+            if (d_mm < best_range) {
+                best_range = d_mm;
+                best_p = p;
+            }
+            __syncthreads();
+        }
+        if (best_range <= 0.90f * raw_range) {
+            ev[d] -= pbase[best_p * 128 + d];
+            if (d == 0) slot.pkv_idx[(size_t)qrow * 8 + hk] = (uint8_t)best_p;
+        } else {
+            if (d == 0) slot.pkv_idx[(size_t)qrow * 8 + hk] = 255u;
+        }
+        __syncthreads();
     }
     mx[d] = fabsf(ek[d]);
     __syncthreads();
@@ -3770,6 +3901,28 @@ __device__ __forceinline__ void ink_kvq_decode8_v(const InkKvqRaw8& r, float vva
     }
 }
 
+__device__ __forceinline__ void ink_kvq_add_pkv8(const InkKvQSlot& slot, int qrow, int hk, int d0,
+        float vval[8]) {
+    if (slot.pkv_pat == nullptr || slot.pkv_idx == nullptr) return;
+    const unsigned int pid = __ldg(slot.pkv_idx + (size_t)qrow * 8 + hk);
+    if (pid < 16u) {
+        const float* pp = slot.pkv_pat + ((size_t)hk * 16 + pid) * 128 + d0;
+#pragma unroll
+        for (int f = 0; f < 8; ++f) vval[f] += __ldg(pp + f);
+    }
+}
+
+__device__ __forceinline__ void ink_kvq_add_pkv4(const InkKvQSlot& slot, int qrow, int hk, int d0,
+        float vval[4]) {
+    if (slot.pkv_pat == nullptr || slot.pkv_idx == nullptr) return;
+    const unsigned int pid = __ldg(slot.pkv_idx + (size_t)qrow * 8 + hk);
+    if (pid < 16u) {
+        const float* pp = slot.pkv_pat + ((size_t)hk * 16 + pid) * 128 + d0;
+#pragma unroll
+        for (int f = 0; f < 4; ++f) vval[f] += __ldg(pp + f);
+    }
+}
+
 template<int FMT, bool HP, int DP4A>
 __global__ void inkwell_attn_kvq_splitw(InkKvQSlot slot, const int* __restrict__ posp,
                                         const float* __restrict__ Q, const float* __restrict__ bias,
@@ -3883,6 +4036,7 @@ __global__ void inkwell_attn_kvq_splitw(InkKvQSlot slot, const int* __restrict__
             }
         }
 
+        if (valid && !hp_row) ink_kvq_add_pkv8(slot, j, hk, d0, vval);
         {
             float a;
             if constexpr (DP4A) {
@@ -4052,6 +4206,7 @@ __global__ void inkwell_attn_kvq_qg3(InkKvQSlot slot, const int* __restrict__ po
             if constexpr (DK) kscale = ink_kvq_decode4_impl<FMT, false, true>(qcur, kval, vval);
             else ink_kvq_decode4<FMT>(qcur, kval, vval);
         }
+        ink_kvq_add_pkv4(slot, j, hk, d0, vval);
         const float qkscale = scale;
 
         float a[3];
@@ -4155,6 +4310,9 @@ extern "C" void ink_launch_kvq_append(const float* kcur, const float* vcur, cons
 
 extern "C" void ink_launch_kvq_write_batch(const float* k, const float* v, const InkKvQSlot* slot,
                                            int C, int pos0, void* stream) {
+    if (pos0 == 0 && C >= 16 && slot->pkv_pat != nullptr) {
+        inkwell_pkv_mine_v<<<dim3(8), dim3(128), 0, (cudaStream_t)stream>>>(v, *slot, C);
+    }
     int gy = 1;
     if (slot->hp_cap == 0 && (!slot->is_swa || C <= slot->cap)) {
         gy = C < 128 ? (C > 0 ? C : 1) : 128;
@@ -4209,7 +4367,7 @@ extern "C" int ink_launch_attn_kvq_dyn(const InkKvQSlot* slot, const int* pos, c
     const int use_dp4a = ink_kvq_dp4a_mode(fmt_dp4a);
     bool use_gqa3 = slot->hp_cap == 0 && nh / 8 == 3 && use_dp4a == 2 &&
         (slot->fmt == INK_KVQ_K8V4 || slot->fmt == INK_KVQ_K8V4G32) && getenv("INKWELL_NO_KVQ_GQA3") == nullptr &&
-        (slot->fmt != INK_KVQ_K8V4 || (slot->cap & 15) == 0);
+        (slot->fmt != INK_KVQ_K8V4 || (slot->cap & 15) == 0) && slot->pkv_pat == nullptr;
     const char* gqa3_chunk_env = getenv("INKWELL_KVQ_GQA3_CHUNK");
     if (use_gqa3 && gqa3_chunk_env) {
         const int gc = atoi(gqa3_chunk_env);

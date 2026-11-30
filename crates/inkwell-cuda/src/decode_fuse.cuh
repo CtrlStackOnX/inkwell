@@ -313,6 +313,7 @@ __global__ void __launch_bounds__(256) inkwell_attn_qkvr_prep(
         float* __restrict__ out,
         const int* __restrict__ kvpos, __half* __restrict__ kdst, __half* __restrict__ vdst,
         unsigned char* kvq_kq, unsigned char* kvq_vq, unsigned char* kvq_meta,
+        float* kvq_pkv_pat, uint8_t* kvq_pkv_idx, int* kvq_pkv_npat,
         int kvq_cap, int kvq_is_swa, int kvq_hv_rot, int kvq_hk_rot,
         int kvcap, int hd, int nh, int hkv, int nrel,
         float conv_scale, float qk_thr, float rel_thr,
@@ -436,6 +437,56 @@ __global__ void __launch_bounds__(256) inkwell_attn_qkvr_prep(
         if (kvq_vq) {
             __syncthreads();
             if (kvq_hv_rot) ink_had128_smem(s_conv, i, i < 128);
+            const int pos = kvpos[0];
+            const int qrow = kvq_is_swa ? pos % kvq_cap : pos;
+            if (kvq_pkv_pat != nullptr && kvq_pkv_idx != nullptr &&
+                    kvq_pkv_npat != nullptr && kvq_pkv_npat[h] > 0) {
+                if (i < 128) {
+                    s_vmin[i] = s_conv[i];
+                    s_vmax[i] = s_conv[i];
+                }
+                __syncthreads();
+                for (int st = 64; st > 0; st >>= 1) {
+                    if (i < st) {
+                        s_vmin[i] = fminf(s_vmin[i], s_vmin[i + st]);
+                        s_vmax[i] = fmaxf(s_vmax[i], s_vmax[i + st]);
+                    }
+                    __syncthreads();
+                }
+                const float raw_range = s_vmax[0] - s_vmin[0];
+                __syncthreads();
+                const float* pbase = kvq_pkv_pat + (size_t)h * 16 * 128;
+                int best_p = 0;
+                float best_range = 1e30f;
+                for (int p = 0; p < 16; ++p) {
+                    if (i < 128) {
+                        const float diff = s_conv[i] - pbase[p * 128 + i];
+                        s_vmin[i] = diff;
+                        s_vmax[i] = diff;
+                    }
+                    __syncthreads();
+                    for (int st = 64; st > 0; st >>= 1) {
+                        if (i < st) {
+                            s_vmin[i] = fminf(s_vmin[i], s_vmin[i + st]);
+                            s_vmax[i] = fmaxf(s_vmax[i], s_vmax[i + st]);
+                        }
+                        __syncthreads();
+                    }
+                    const float d_mm = s_vmax[0] - s_vmin[0];
+                    if (d_mm < best_range) {
+                        best_range = d_mm;
+                        best_p = p;
+                    }
+                    __syncthreads();
+                }
+                if (best_range <= 0.90f * raw_range) {
+                    if (i < 128) s_conv[i] -= pbase[best_p * 128 + i];
+                    if (i == 0) kvq_pkv_idx[(size_t)qrow * 8 + h] = (uint8_t)best_p;
+                } else {
+                    if (i == 0) kvq_pkv_idx[(size_t)qrow * 8 + h] = 255u;
+                }
+                __syncthreads();
+            }
             if (i < 128) {
                 const float v = s_conv[i];
                 s_vmin[i] = v;
@@ -466,8 +517,6 @@ __global__ void __launch_bounds__(256) inkwell_attn_qkvr_prep(
                 s_qv[i] = (unsigned char)q;
             }
             __syncthreads();
-            const int pos = kvpos[0];
-            const int qrow = kvq_is_swa ? pos % kvq_cap : pos;
             if (i < 64) {
                 df_k8v4_vptr_mut(kvq_vq, kvq_cap, qrow, h, i)[0] =
                     (unsigned char)(s_qv[2 * i] | (s_qv[2 * i + 1] << 4));
@@ -589,6 +638,7 @@ extern "C" void ink_launch_attn_qkvr_prep(
         const float* tau, float* state, int k_region_off, int v_region_off,
         float* out, const int* kvpos, void* kdst, void* vdst,
         unsigned char* kvq_kq, unsigned char* kvq_vq, unsigned char* kvq_meta,
+        float* kvq_pkv_pat, uint8_t* kvq_pkv_idx, int* kvq_pkv_npat,
         int kvq_cap, int kvq_is_swa, int kvq_hv_rot, int kvq_hk_rot, int kvcap,
         int hd, int nh, int hkv, int nrel,
         float conv_scale, float qk_thr, float rel_thr,
@@ -599,6 +649,7 @@ extern "C" void ink_launch_attn_qkvr_prep(
     inkwell_attn_qkvr_prep<<<2 * nh + 2 * hkv, 256, 0, (cudaStream_t)stream>>>(
         proj, nmax, dynkv, kw, vw, qw, rw, tau, state, k_region_off, v_region_off,
         out, kvpos, (__half*)kdst, (__half*)vdst, kvq_kq, kvq_vq, kvq_meta,
+        kvq_pkv_pat, kvq_pkv_idx, kvq_pkv_npat,
         kvq_cap, kvq_is_swa, kvq_hv_rot, kvq_hk_rot, kvcap, hd, nh, hkv, nrel,
         conv_scale, qk_thr, rel_thr,
         (const __nv_bfloat16*)sink_w, sink_inp, (const __nv_bfloat16*)sink_rel_bias,

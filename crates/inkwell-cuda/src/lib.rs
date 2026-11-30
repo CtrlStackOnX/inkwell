@@ -74,6 +74,9 @@ pub struct KvQSlot {
     pub mf_v: *mut u8,
     pub mf_m: *mut u8,
     pub mf_pages: i32,
+    pub pkv_pat: *mut f32,
+    pub pkv_idx: *mut u8,
+    pub pkv_npat: *mut i32,
 }
 
 #[repr(C)]
@@ -159,7 +162,8 @@ extern "C" {
         kw: *const f32, vw: *const f32, qw: *const f32, rw: *const f32,
         tau: *const f32, state: *mut f32, k_region_off: i32, v_region_off: i32,
         out: *mut f32, kvpos: *const i32, kdst: *mut c_void, vdst: *mut c_void,
-        kvq_kq: *mut u8, kvq_vq: *mut u8, kvq_meta: *mut u8, kvq_cap: i32, kvq_is_swa: i32, kvq_hv_rot: i32, kvq_hk_rot: i32,
+        kvq_kq: *mut u8, kvq_vq: *mut u8, kvq_meta: *mut u8,
+        kvq_pkv_pat: *mut f32, kvq_pkv_idx: *mut u8, kvq_pkv_npat: *mut i32, kvq_cap: i32, kvq_is_swa: i32, kvq_hv_rot: i32, kvq_hk_rot: i32,
         kvcap: i32, hd: i32, nh: i32, hkv: i32, nrel: i32,
         conv_scale: f32, qk_thr: f32, rel_thr: f32,
         sink_w: *const c_void, sink_inp: *const f32, sink_rel_bias: *const c_void,
@@ -1122,7 +1126,8 @@ pub unsafe fn attn_qkvr_prep_async(proj: *const f32, nmax: i32, dynkv: *const f3
     kw: *const f32, vw: *const f32, qw: *const f32, rw: *const f32,
     tau: *const f32, state: *mut f32, k_region_off: i32, v_region_off: i32,
     out: *mut f32, kvpos: *const i32, kdst: *mut c_void, vdst: *mut c_void,
-    kvq_kq: *mut u8, kvq_vq: *mut u8, kvq_meta: *mut u8, kvq_cap: i32, kvq_is_swa: i32, kvq_hv_rot: i32, kvq_hk_rot: i32,
+    kvq_kq: *mut u8, kvq_vq: *mut u8, kvq_meta: *mut u8,
+        kvq_pkv_pat: *mut f32, kvq_pkv_idx: *mut u8, kvq_pkv_npat: *mut i32, kvq_cap: i32, kvq_is_swa: i32, kvq_hv_rot: i32, kvq_hk_rot: i32,
     kvcap: i32, hd: i32, nh: i32, hkv: i32, nrel: i32,
     conv_scale: f32, qk_thr: f32, rel_thr: f32,
     sink_w: *const c_void, sink_inp: *const f32, sink_rel_bias: *const c_void,
@@ -1131,7 +1136,7 @@ pub unsafe fn attn_qkvr_prep_async(proj: *const f32, nmax: i32, dynkv: *const f3
     sink_mode: i32, sink_swa: i32, sink_rel_extent: i32) {
     unsafe { ink_launch_attn_qkvr_prep(proj, nmax, dynkv, kw, vw, qw, rw, tau, state,
         k_region_off, v_region_off, out, kvpos, kdst, vdst, kvq_kq, kvq_vq, kvq_meta,
-        kvq_cap, kvq_is_swa, kvq_hv_rot, kvq_hk_rot, kvcap, hd, nh, hkv, nrel,
+        kvq_pkv_pat, kvq_pkv_idx, kvq_pkv_npat, kvq_cap, kvq_is_swa, kvq_hv_rot, kvq_hk_rot, kvcap, hd, nh, hkv, nrel,
         conv_scale, qk_thr, rel_thr, sink_w, sink_inp, sink_rel_bias, sink_pos, sink_dnkv,
         sink_bias_off, sink_ystride, sink_nkv_static, sink_ncols2,
         sink_mode, sink_swa, sink_rel_extent, stream()) };

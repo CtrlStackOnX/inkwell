@@ -2754,6 +2754,13 @@ struct PfKvQSlot {
     int mrow;
     int hv_rot;
     int hk_rot;
+    unsigned char* mf_k;
+    unsigned char* mf_v;
+    unsigned char* mf_m;
+    int mf_pages;
+    float* pkv_pat;
+    uint8_t* pkv_idx;
+    int* pkv_npat;
 };
 
 static inline bool pf_k8v4_fast_enabled() {
@@ -2764,7 +2771,7 @@ static inline bool pf_k8v4_fast_enabled() {
 static inline bool pf_k8v4_raw_snap_ok(const PfKvQSlot* qslot, int cap, int swa, int snap_len,
         const void* ks, const void* vs) {
     return qslot != nullptr && qslot->fmt == INK_KVQ_K8V4 && qslot->hp_cap == 0 &&
-        qslot->cap == cap && pf_k8v4_fast_enabled() && swa > 0 && cap == swa &&
+        qslot->pkv_pat == nullptr && qslot->cap == cap && pf_k8v4_fast_enabled() && swa > 0 && cap == swa &&
         snap_len > 0 && snap_len <= cap && (size_t)snap_len * 2 >= (size_t)cap &&
         ks != nullptr && vs != nullptr;
 }
@@ -2867,6 +2874,14 @@ __device__ __forceinline__ float pf_kvq_read_k(const PfKvQSlot& q, int logical, 
     }
     return pf_fp8_dequant(q.kq[(size_t)qrow * q.krow + hk * 128 + d], q.fmt);
 }
+__device__ __forceinline__ float pf_kvq_add_pkv(const PfKvQSlot& q, int qrow, int hk, int d, float val) {
+    if (q.pkv_pat != nullptr && q.pkv_idx != nullptr) {
+        const uint8_t pid = q.pkv_idx[(size_t)qrow * 8 + hk];
+        if (pid < 16u) val += __ldg(q.pkv_pat + ((size_t)hk * 16 + pid) * 128 + d);
+    }
+    return val;
+}
+
 __device__ __forceinline__ float pf_kvq_read_v(const PfKvQSlot& q, int logical, int qrow, int hk, int d, int posref) {
     if (pf_kvq_is_hp(q, logical, posref)) {
         const int hi = pf_kvq_hp_idx(q, logical);
@@ -2882,7 +2897,8 @@ __device__ __forceinline__ float pf_kvq_read_v(const PfKvQSlot& q, int logical, 
         const unsigned char b = q.vq[off];
         const int x = (b >> ((d & 1) * 4)) & 15;
         const int vgrp = q.fmt == INK_KVQ_K8V4G32 ? d >> 5 : grp;
-        return (float)x * pf_kvq_meta_h(q, qrow, hk, 2 + vgrp * 2) + pf_kvq_meta_h(q, qrow, hk, 3 + vgrp * 2);
+        const float val = (float)x * pf_kvq_meta_h(q, qrow, hk, 2 + vgrp * 2) + pf_kvq_meta_h(q, qrow, hk, 3 + vgrp * 2);
+        return pf_kvq_add_pkv(q, qrow, hk, d, val);
     }
     if (q.fmt == INK_KVQ_K8V6 || q.fmt == INK_KVQ_K10V6) {
         const unsigned char* vp = q.vq + (size_t)qrow * q.vrow + hk * 96;
@@ -2894,7 +2910,8 @@ __device__ __forceinline__ float pf_kvq_read_v(const PfKvQSlot& q, int logical, 
     if (q.fmt == INK_KVQ_K4V2) {
         const unsigned char b = q.vq[(size_t)qrow * q.vrow + hk * 32 + (d >> 2)];
         const int x = (b >> ((d & 3) * 2)) & 3;
-        return (float)x * pf_kvq_meta_h(q, qrow, hk, 2 + grp * 2) + pf_kvq_meta_h(q, qrow, hk, 3 + grp * 2);
+        const float val = (float)x * pf_kvq_meta_h(q, qrow, hk, 2 + grp * 2) + pf_kvq_meta_h(q, qrow, hk, 3 + grp * 2);
+        return pf_kvq_add_pkv(q, qrow, hk, d, val);
     }
     return pf_fp8_dequant(q.vq[(size_t)qrow * q.vrow + hk * 128 + d], q.fmt);
 }
@@ -2960,7 +2977,7 @@ __global__ void __launch_bounds__(128) inkwell_flash_prefill_gqa3(
 
     const __half* Kh = K + (size_t)hk * kv_cap * 128;
     const __half* Vh = V + (size_t)hk * kv_cap * 128;
-    const bool fast_k8v4 = (USE_Q != 0) && (qslot.fmt == INK_KVQ_K8V4) && (qslot.hp_cap == 0);
+    const bool fast_k8v4 = (USE_Q != 0) && (qslot.fmt == INK_KVQ_K8V4) && (qslot.hp_cap == 0) && (qslot.pkv_pat == nullptr);
     const size_t k8_kbase = fast_k8v4 ? (size_t)hk * qslot.cap * 128 : 0;
     const size_t k8_vbase = fast_k8v4 ? (size_t)hk * qslot.cap * 64 : 0;
     const size_t k8_mbase = fast_k8v4 ? (size_t)hk * qslot.cap * 12 : 0;
@@ -3860,7 +3877,7 @@ extern "C" void ink_launch_flash_prefill_gqa3_snap_kvq(const PfKvQSlot* qslot, c
     const int hv_rot = qslot != nullptr ? qslot->hv_rot : 0;
     const int hk_rot = qslot != nullptr ? qslot->hk_rot : 0;
     const bool fast = qslot != nullptr && qslot->fmt == INK_KVQ_K8V4 && qslot->hp_cap == 0 &&
-        pf_k8v4_fast_enabled() && (snap_len <= 0 || raw_snap);
+        qslot->pkv_pat == nullptr && pf_k8v4_fast_enabled() && (snap_len <= 0 || raw_snap);
     if (fast) {
         const unsigned char* snap_kq = raw_snap ? (const unsigned char*)KS : nullptr;
         const unsigned char* snap_vq = raw_snap ? (const unsigned char*)VS : nullptr;
