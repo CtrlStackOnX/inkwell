@@ -5603,6 +5603,13 @@ struct PfExpertStageBuf {
     layer: i32,
 }
 
+impl Drop for PfExpertStageBuf {
+    fn drop(&mut self) {
+        inkwell_cuda::destroy_event(self.reuse_event);
+        inkwell_cuda::destroy_event(self.done_event);
+    }
+}
+
 struct PfExpertStage {
     bufs: Vec<PfExpertStageBuf>,
     next: usize,
@@ -5656,6 +5663,13 @@ struct PfMicroSlot {
     batch: i32,
 }
 
+impl Drop for PfMicroSlot {
+    fn drop(&mut self) {
+        inkwell_cuda::destroy_event(self.reuse_event);
+        inkwell_cuda::destroy_event(self.done_event);
+    }
+}
+
 #[derive(Debug)]
 struct PfCacheUse {
     base: u64,
@@ -5677,6 +5691,12 @@ struct PfMicroStage {
     copy_bytes: usize,
     cache_hit_bytes: usize,
     skipped_bytes: usize,
+}
+
+impl Drop for PfMicroStage {
+    fn drop(&mut self) {
+        inkwell_cuda::destroy_event(self.meta_event);
+    }
 }
 
 impl PfMicroStage {
@@ -6794,6 +6814,7 @@ impl Runner {
         if !released_caches.is_empty() {
             drop(a);
             drop(expert_stage);
+            drop(micro_stage);
             for (layer, bytes) in released_caches {
                 if let Some(m) = self.moe_args_exl3.iter_mut().find(|m| m.layer == layer) {
                     if let Some(c) = &mut m.cache {
