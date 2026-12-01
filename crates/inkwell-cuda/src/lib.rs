@@ -28,6 +28,7 @@ extern "C" {
     fn cudaStreamCreateWithFlags(s: *mut *mut c_void, flags: u32) -> i32;
     fn cudaStreamSynchronize(s: *mut c_void) -> i32;
     fn cudaEventCreateWithFlags(e: *mut *mut c_void, flags: u32) -> i32;
+    fn cudaEventDestroy(e: *mut c_void) -> i32;
     fn cudaEventSynchronize(e: *mut c_void) -> i32;
     fn cudaEventRecord(e: *mut c_void, s: *mut c_void) -> i32;
     fn cudaStreamWaitEvent(s: *mut c_void, e: *mut c_void, flags: u32) -> i32;
@@ -1238,6 +1239,11 @@ pub fn new_event() -> *mut c_void {
     let mut e = std::ptr::null_mut();
     assert_eq!(unsafe { cudaEventCreateWithFlags(&raw mut e, 2) }, 0, "cudaEventCreate");
     e
+}
+
+/// Destroy an event created by [`new_event`].
+pub fn destroy_event(e: *mut c_void) {
+    assert_eq!(unsafe { cudaEventDestroy(e) }, 0, "cudaEventDestroy");
 }
 
 /// Clear a prefetch bank's ready flag on the side stream.
