@@ -3489,7 +3489,7 @@ __device__ __forceinline__ void pf_k8v4_store_v4_tile(const uint2 (&vpf)[2], uns
 // an FP16 V tile.  Q is quantized once per GQA query head with one absmax
 // scale for each 64-dimensional K scale group.
 template<bool USE_PKV>
-__global__ void __launch_bounds__(128, 3) inkwell_flash_prefill_gqa3_k8v4_fast(
+__global__ void __launch_bounds__(128, USE_PKV ? 4 : 3) inkwell_flash_prefill_gqa3_k8v4_fast(
         const float* __restrict__ Q, const float* __restrict__ r,
         const float* __restrict__ rel_w, const float* __restrict__ sinks,
         float* __restrict__ out, int C, int pos0, int swa_win, float scale,
@@ -3502,14 +3502,17 @@ __global__ void __launch_bounds__(128, 3) inkwell_flash_prefill_gqa3_k8v4_fast(
     const int tid = threadIdx.x;
     __shared__ int32_t Qs8[32][33];
     __shared__ float Qsc[32][2];
-    __shared__ PfK8V4FastTile kv;
+    __shared__ __align__(16) PfK8V4FastTile kv;
     __shared__ float S[32][33];
     __shared__ float Mstate[32], Lstate[32], Alpha[32], Sinks[32];
     __shared__ __align__(16) float Rs[32][16];
     float (*Wpat)[16] = nullptr;
+    unsigned* PatMask = nullptr;
     if constexpr (USE_PKV) {
         __shared__ float WpatStorage[32][16];
+        __shared__ unsigned PatMaskStorage[16];
         Wpat = WpatStorage;
+        PatMask = PatMaskStorage;
     }
 
     const size_t k8_kbase = (size_t)hk * qslot.cap * 128;
@@ -3529,7 +3532,6 @@ __global__ void __launch_bounds__(128, 3) inkwell_flash_prefill_gqa3_k8v4_fast(
         if constexpr (USE_PKV) {
             for (int z = tid; z < 32 * 16; z += 128) ((float*)Wpat)[z] = 0.f;
         }
-
         // Quantize Q in two independent 64-dimensional scale groups.  The
         // rotated path holds four contiguous dimensions per lane, applies H128
         // once, and reuses the same packed word ownership without extra smem.
@@ -3621,6 +3623,9 @@ __global__ void __launch_bounds__(128, 3) inkwell_flash_prefill_gqa3_k8v4_fast(
 
         for (int k0 = k_start; k0 < k_end; k0 += BK) {
             const int kcnt = min(BK, k_end - k0);
+            if constexpr (USE_PKV) {
+                if (tid < 16) PatMask[tid] = 0;
+            }
 
             // Stage packed K bytes and their two scales.  Rows past kcnt keep
             // stale integer data, but zero scales make their QK products zero.
@@ -3636,15 +3641,15 @@ __global__ void __launch_bounds__(128, 3) inkwell_flash_prefill_gqa3_k8v4_fast(
                 swa_win, k0, kcnt, k8_vbase, k8_mbase, tid);
             if constexpr (USE_PKV) {
                 if (tid < 32) {
-                    float pidf = 255.f;
                     if (tid < kcnt) {
                         const int logical = k0 + tid;
                         const int slot = (swa_win > 0) ? (logical % swa_win) : logical;
                         const bool osnap = snap_vq != nullptr && logical >= snap_start && logical < snap_start + snap_len;
                         const unsigned char* psrc = osnap ? snap_meta + (size_t)8 * qslot.cap * 12 : qslot.pkv_idx;
-                        pidf = (float)__ldg(psrc + (size_t)slot * 8 + hk);
+                        const int pidi = (int)__ldg(psrc + (size_t)slot * 8 + hk);
+                        S[tid][32] = __int_as_float(pidi);
+                        if (pidi < 16) atomicOr(&PatMask[pidi], 1u << tid);
                     }
-                    S[tid][32] = pidf;
                 }
             }
 
@@ -3787,10 +3792,6 @@ __global__ void __launch_bounds__(128, 3) inkwell_flash_prefill_gqa3_k8v4_fast(
                 mx = fmaxf(mx, __shfl_xor_sync(0xffffffffu, mx, 2));
                 const float mn = fmaxf(Mstate[qr], mx);
                 const float alpha = __expf(Mstate[qr] - mn);
-                if constexpr (USE_PKV) {
-#pragma unroll
-                    for (int z = 0; z < 4; ++z) Wpat[qr][lane4 * 4 + z] *= alpha;
-                }
                 float sum = 0.f;
 #pragma unroll
                 for (int jj = 0; jj < 8; ++jj) {
@@ -3803,23 +3804,36 @@ __global__ void __launch_bounds__(128, 3) inkwell_flash_prefill_gqa3_k8v4_fast(
                     }
                 }
                 if constexpr (USE_PKV) {
-                    __syncwarp(0xffffffffu);
-                    float wl0 = 0.f, wl1 = 0.f, wl2 = 0.f, wl3 = 0.f;
-                    for (int kk = 0; kk < kcnt; ++kk) {
-                        const int pid = (int)S[kk][32];
-                        if ((pid >> 2) == lane4) {
-                            const float pv = S[qr][kk];
-                            const int z = pid & 3;
-                            if (z == 0) wl0 += pv;
-                            else if (z == 1) wl1 += pv;
-                            else if (z == 2) wl2 += pv;
-                            else wl3 += pv;
-                        }
+                    float w0 = 0.f, w1 = 0.f, w2 = 0.f, w3 = 0.f;
+                    const int p0 = lane4 * 4, p1 = p0 + 1, p2 = p0 + 2, p3 = p0 + 3;
+                    unsigned keys = PatMask[p0];
+                    while (keys) {
+                        const int kk = __ffs(keys) - 1;
+                        keys &= keys - 1;
+                        w0 += S[qr][kk];
                     }
-                    Wpat[qr][lane4 * 4 + 0] += wl0;
-                    Wpat[qr][lane4 * 4 + 1] += wl1;
-                    Wpat[qr][lane4 * 4 + 2] += wl2;
-                    Wpat[qr][lane4 * 4 + 3] += wl3;
+                    keys = PatMask[p1];
+                    while (keys) {
+                        const int kk = __ffs(keys) - 1;
+                        keys &= keys - 1;
+                        w1 += S[qr][kk];
+                    }
+                    keys = PatMask[p2];
+                    while (keys) {
+                        const int kk = __ffs(keys) - 1;
+                        keys &= keys - 1;
+                        w2 += S[qr][kk];
+                    }
+                    keys = PatMask[p3];
+                    while (keys) {
+                        const int kk = __ffs(keys) - 1;
+                        keys &= keys - 1;
+                        w3 += S[qr][kk];
+                    }
+                    Wpat[qr][p0] = Wpat[qr][p0] * alpha + w0;
+                    Wpat[qr][p1] = Wpat[qr][p1] * alpha + w1;
+                    Wpat[qr][p2] = Wpat[qr][p2] * alpha + w2;
+                    Wpat[qr][p3] = Wpat[qr][p3] * alpha + w3;
                 }
                 sum += __shfl_xor_sync(0xffffffffu, sum, 1);
                 sum += __shfl_xor_sync(0xffffffffu, sum, 2);

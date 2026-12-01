@@ -2996,10 +2996,9 @@ __global__ void inkwell_pkv_mine_v(const float* __restrict__ v, InkKvQSlot slot,
     constexpr int D = 128;
     __shared__ float pat[M][D];
     __shared__ float sum[M][D];
-    __shared__ float dsq[M][D];
-    __shared__ float xsh[D];
+    __shared__ float distd[2][4];
+    __shared__ int distp[2][4];
     __shared__ int cnt[M];
-    __shared__ int bestsh;
     const int hk = blockIdx.x;
     const int d = threadIdx.x;
     const int S = min(C, 256);
@@ -3018,44 +3017,63 @@ __global__ void inkwell_pkv_mine_v(const float* __restrict__ v, InkKvQSlot slot,
         if (d < M) cnt[d] = 0;
         __syncthreads();
 
+        const int warp = d >> 5;
+        const int lane = d & 31;
+        const int tstep = C / S;
+        const int tmod = C % S;
+        int t = 0;
+        int tfrac = 0;
         for (int s = 0; s < S; ++s) {
-            const int t = (s * C) / S;
-            xsh[d] = v[(size_t)t * 1024 + hbase];
-            __syncthreads();
-            const float xv = xsh[d];
+            const float* xrow = v + (size_t)t * 1024 + (size_t)hk * 128;
+            const float x0 = __ldg(xrow + lane);
+            const float x1 = __ldg(xrow + lane + 32);
+            const float x2 = __ldg(xrow + lane + 64);
+            const float x3 = __ldg(xrow + lane + 96);
+            const int parity = s & 1;
+            int warp_best = warp * 4;
+            float warp_bestd = 1e30f;
 #pragma unroll
-            for (int p = 0; p < M; ++p) {
-                const float diff = xv - pat[p][d];
-                dsq[p][d] = diff * diff;
-            }
-            __syncthreads();
-            for (int stride = 64; stride > 0; stride >>= 1) {
-                const int nwork = M * stride;
-                for (int idx = d; idx < nwork; idx += D) {
-                    const int p = idx / stride;
-                    const int dd = idx - p * stride;
-                    dsq[p][dd] += dsq[p][dd + stride];
-                }
-                __syncthreads();
-            }
-            if (d == 0) {
-                int best = 0;
-                float bestd = dsq[0][0];
+            for (int pi = 0; pi < 4; ++pi) {
+                const int p = warp * 4 + pi;
+                const float d0 = x0 - pat[p][lane];
+                const float d1 = x1 - pat[p][lane + 32];
+                const float d2 = x2 - pat[p][lane + 64];
+                const float d3 = x3 - pat[p][lane + 96];
+                float dd = __fadd_rn(__fmul_rn(d0, d0), __fmul_rn(d2, d2));
+                dd = __fadd_rn(dd, __fadd_rn(__fmul_rn(d1, d1), __fmul_rn(d3, d3)));
 #pragma unroll
-                for (int p = 1; p < M; ++p) {
-                    if (dsq[p][0] < bestd) {
-                        bestd = dsq[p][0];
-                        best = p;
-                    }
+                for (int stride = 16; stride > 0; stride >>= 1)
+                    dd = __fadd_rn(dd, __shfl_xor_sync(0xffffffffu, dd, stride));
+                if (lane == 0 && dd < warp_bestd) {
+                    warp_bestd = dd;
+                    warp_best = p;
                 }
-                bestsh = best;
+            }
+            if (lane == 0) {
+                distd[parity][warp] = warp_bestd;
+                distp[parity][warp] = warp_best;
             }
             __syncthreads();
-            const int best = bestsh;
-            sum[best][d] += xsh[d];
+            int best = distp[parity][0];
+            float bestd = distd[parity][0];
+#pragma unroll
+            for (int w = 1; w < 4; ++w) {
+                if (distd[parity][w] < bestd) {
+                    bestd = distd[parity][w];
+                    best = distp[parity][w];
+                }
+            }
+            const float xv = warp == 0 ? x0 : (warp == 1 ? x1 : (warp == 2 ? x2 : x3));
+            sum[best][d] += xv;
             if (d == 0) cnt[best] += 1;
-            __syncthreads();
+            t += tstep;
+            tfrac += tmod;
+            if (tfrac >= S) {
+                t += 1;
+                tfrac -= S;
+            }
         }
+        __syncthreads();
 
 #pragma unroll
         for (int p = 0; p < M; ++p) {
@@ -3087,41 +3105,78 @@ __device__ void ink_kvq_store_quant(InkKvQSlot slot, int qrow, int hk, int d,
     }
     if (slot.pkv_pat != nullptr && slot.pkv_idx != nullptr &&
             slot.pkv_npat != nullptr && slot.pkv_npat[hk] > 0) {
-        mn[d] = ev[d];
-        mx[d] = ev[d];
-        __syncthreads();
-        for (int st = 64; st > 0; st >>= 1) {
-            if (d < st) {
-                mn[d] = fminf(mn[d], mn[d + st]);
-                mx[d] = fmaxf(mx[d], mx[d + st]);
-            }
-            __syncthreads();
+        const int warp = d >> 5;
+        const int lane = d & 31;
+        float rmn = ev[d];
+        float rmx = ev[d];
+#pragma unroll
+        for (int st = 16; st > 0; st >>= 1) {
+            rmn = fminf(rmn, __shfl_xor_sync(0xffffffffu, rmn, st));
+            rmx = fmaxf(rmx, __shfl_xor_sync(0xffffffffu, rmx, st));
         }
+        if (lane == 0) {
+            mn[warp] = rmn;
+            mx[warp] = rmx;
+        }
+        __syncthreads();
+        if (d == 0) {
+#pragma unroll
+            for (int w = 1; w < 4; ++w) {
+                mn[0] = fminf(mn[0], mn[w]);
+                mx[0] = fmaxf(mx[0], mx[w]);
+            }
+        }
+        __syncthreads();
         const float raw_range = mx[0] - mn[0];
         __syncthreads();
 
         const float* pbase = slot.pkv_pat + (size_t)hk * 16 * 128;
-        int best_p = 0;
-        float best_range = 1e30f;
-        for (int p = 0; p < 16; ++p) {
-            const float diff = ev[d] - pbase[p * 128 + d];
-            mn[d] = diff;
-            mx[d] = diff;
-            __syncthreads();
-            for (int st = 64; st > 0; st >>= 1) {
-                if (d < st) {
-                    mn[d] = fminf(mn[d], mn[d + st]);
-                    mx[d] = fmaxf(mx[d], mx[d + st]);
-                }
-                __syncthreads();
+        int warp_best_p = warp * 4;
+        float warp_best_range = 1e30f;
+#pragma unroll
+        for (int pi = 0; pi < 4; ++pi) {
+            const int p = warp * 4 + pi;
+            float pmn = 1e30f;
+            float pmx = -1e30f;
+#pragma unroll
+            for (int z = 0; z < 4; ++z) {
+                const int dd = lane + z * 32;
+                const float diff = ev[dd] - __ldg(pbase + p * 128 + dd);
+                pmn = fminf(pmn, diff);
+                pmx = fmaxf(pmx, diff);
             }
-            const float d_mm = mx[0] - mn[0];
-            if (d_mm < best_range) {
-                best_range = d_mm;
-                best_p = p;
+#pragma unroll
+            for (int st = 16; st > 0; st >>= 1) {
+                pmn = fminf(pmn, __shfl_xor_sync(0xffffffffu, pmn, st));
+                pmx = fmaxf(pmx, __shfl_xor_sync(0xffffffffu, pmx, st));
             }
-            __syncthreads();
+            const float d_mm = pmx - pmn;
+            if (d_mm < warp_best_range) {
+                warp_best_range = d_mm;
+                warp_best_p = p;
+            }
         }
+        if (lane == 0) {
+            mn[warp] = (float)warp_best_p;
+            mx[warp] = warp_best_range;
+        }
+        __syncthreads();
+        if (d == 0) {
+            int bp = 0;
+            float br = 1e30f;
+#pragma unroll
+            for (int w = 0; w < 4; ++w) {
+                if (mx[w] < br) {
+                    br = mx[w];
+                    bp = (int)mn[w];
+                }
+            }
+            mn[0] = (float)bp;
+            mx[0] = br;
+        }
+        __syncthreads();
+        const int best_p = (int)mn[0];
+        const float best_range = mx[0];
         if (best_range <= 0.90f * raw_range) {
             ev[d] -= pbase[best_p * 128 + d];
             if (d == 0) slot.pkv_idx[(size_t)qrow * 8 + hk] = (uint8_t)best_p;
