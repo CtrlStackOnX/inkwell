@@ -431,3 +431,64 @@ pub fn select_or_download_model() -> Result<ModelChoice, String> {
         });
     }
 }
+
+/// Resolve a CLI model specifier: if `spec` already exists on disk, return it
+/// unchanged; otherwise match a registered local EXL3 model by directory name,
+/// preset slug, or Hugging Face repo ID under `models_dir()`.
+#[must_use]
+pub fn resolve_model_spec(spec: &str) -> String {
+    resolve_model_spec_in(spec, &discover_local_exl3())
+}
+
+fn resolve_model_spec_in(spec: &str, local: &[LocalModel]) -> String {
+    if Path::new(spec).exists() {
+        return spec.to_owned();
+    }
+    if let Some(m) = local.iter().find(|m| m.name == spec) {
+        return m.path.to_string_lossy().into_owned();
+    }
+    if let Some(m) = local
+        .iter()
+        .find(|m| m.matched_preset.is_some_and(|p| p.slug == spec || p.repo_id == spec))
+    {
+        return m.path.to_string_lossy().into_owned();
+    }
+    spec.to_owned()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn fake_local() -> Vec<LocalModel> {
+        vec![LocalModel {
+            name: "inkling-2-mini-exl3-2.26bpw".to_owned(),
+            path: PathBuf::from("/home/user/models/inkling-2-mini-exl3-2.26bpw"),
+            size_bytes: 8_000_000_000,
+            index_sha256: EXL3_PRESETS[0].index_sha256.to_owned(),
+            matched_preset: Some(&EXL3_PRESETS[0]),
+        }]
+    }
+
+    #[test]
+    fn resolves_registered_name_and_repo_id() {
+        let local = fake_local();
+        assert_eq!(
+            resolve_model_spec_in("inkling-2-mini-exl3-2.26bpw", &local),
+            "/home/user/models/inkling-2-mini-exl3-2.26bpw"
+        );
+        assert_eq!(
+            resolve_model_spec_in("vcruz305/Inkling-2-Mini-SAGE-REXL3-2.26bpw", &local),
+            "/home/user/models/inkling-2-mini-exl3-2.26bpw"
+        );
+    }
+
+    #[test]
+    fn passes_through_unknown_spec() {
+        let local = fake_local();
+        assert_eq!(
+            resolve_model_spec_in("nonexistent-model-name", &local),
+            "nonexistent-model-name"
+        );
+    }
+}

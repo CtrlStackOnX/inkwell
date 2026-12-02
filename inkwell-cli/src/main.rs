@@ -276,7 +276,7 @@ fn parse_serve_and_run(
     }
     inkwell_run::runner::set_verbose(verbose);
     opts.model = match model {
-        Some(m) => m,
+        Some(m) => models::resolve_model_spec(&m),
         None => {
             let chosen = models::select_or_download_model()?;
             if chosen.vision_enabled {
@@ -335,7 +335,7 @@ fn parse_cli_opts(
     }
     inkwell_run::runner::set_verbose(verbose);
     opts.model = match model {
-        Some(m) => m,
+        Some(m) => models::resolve_model_spec(&m),
         None => {
             let chosen = models::select_or_download_model()?;
             if chosen.vision_enabled {
@@ -420,7 +420,7 @@ fn main() {
         _ => {}
     }
 
-    let path = first;
+    let path = models::resolve_model_spec(&first);
     inkwell_run::prof::init();
     let st_dir = std::path::Path::new(&path).is_dir();
     let _g_gguf = inkwell_run::prof::guard("gguf_open");
