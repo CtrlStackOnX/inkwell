@@ -6066,20 +6066,34 @@ static bool ch2dense_try_launch(dim3 grid, cudaStream_t stream,
                                 int tk, int tn, int ka, int halfk, int pw16);
 // Target block count for dense EXL3 SGEMV split-K:
 // keep 32 on small GPUs (<=16 SMs, e.g. GTX 1060 = 10 SMs) for bit-exact
-// parity with tuned Pascal, and scale to 4*sm_count (capped at 128) on
-// wider GPUs (e.g. RTX 2060 = 30 SMs -> 120) to avoid tail-wave stalls.
+// parity with tuned Pascal, and scale to 4*sm_count (capped at 256) on
+// wider GPUs (e.g. RTX 2060 = 30 -> 120, RTX 5080/4090/5090 -> 256) to
+// avoid tail-wave stalls across high-SM Turing/Ampere/Ada/Blackwell GPUs.
+static int ink_gpu_sm_count() {
+    static int sm = -1;
+    if (sm < 0) {
+        int dev = 0, cnt = 0;
+        if (cudaGetDevice(&dev) == cudaSuccess &&
+            cudaDeviceGetAttribute(&cnt, cudaDevAttrMultiProcessorCount, dev) == cudaSuccess &&
+            cnt > 0) {
+            sm = cnt;
+        } else {
+            sm = 0;
+        }
+    }
+    return sm;
+}
+
 static int ink_sgemv_dense_tgt() {
     static int tgt = -1;
     if (tgt < 0) {
         if (const char* e = getenv("INKWELL_SGEMV_DENSE_TGT")) {
             tgt = atoi(e);
         } else {
-            int dev = 0, sm = 0;
-            if (cudaGetDevice(&dev) == cudaSuccess &&
-                cudaDeviceGetAttribute(&sm, cudaDevAttrMultiProcessorCount, dev) == cudaSuccess &&
-                sm > 16) {
+            const int sm = ink_gpu_sm_count();
+            if (sm > 16) {
                 tgt = sm * 4;
-                if (tgt > 128) tgt = 128;
+                if (tgt > 256) tgt = 256;
             } else {
                 tgt = 32;
             }
@@ -6087,6 +6101,22 @@ static int ink_sgemv_dense_tgt() {
         if (tgt < 1) tgt = 1;
     }
     return tgt;
+}
+
+// Default split-K for MoE EXL3 SGEMV (144 base blocks for GU and Down):
+// keep 1 on <48-SM GPUs (GTX 1060, RTX 2060/3060/4060) and use 2 (288 blocks)
+// on >=48-SM GPUs (RTX 3080/3090/4080/4090/5070/5080/5090) to saturate SMs.
+static int ink_sgemv_moe_nky() {
+    static int nky = -1;
+    if (nky < 0) {
+        if (const char* e = getenv("INKWELL_SGEMV_NKY")) {
+            nky = atoi(e);
+        } else {
+            nky = (ink_gpu_sm_count() >= 48) ? 2 : 1;
+        }
+        if (nky < 1) nky = 1;
+    }
+    return nky;
 }
 
 static void exl3_gemv_tail(const void* trel, const void* svh, float* y,
@@ -8505,8 +8535,7 @@ extern "C" void ink_launch_exl3_moe(const void* descs_g, const void* descs_u, co
     else inkwell_exl3_had_in_moe<<<gin, 128, 0, st>>>(G, U, ids, x, xh, (float*)gu, 2 * NG, KG, nullptr, 0, nullptr, nullptr);
     int nky = 1;
     { const char* e = getenv("INKWELL_MOE_NKY"); if (e) nky = atoi(e); if (nky < 1) nky = 1; }
-    int nky_s = 1;
-    { const char* e = getenv("INKWELL_SGEMV_NKY"); if (e) nky_s = atoi(e); if (nky_s < 1) nky_s = 1; }
+    int nky_s = ink_sgemv_moe_nky();
     static int no_sgemv = -1;
     if (no_sgemv < 0) no_sgemv = getenv("INKWELL_NO_SGEMV") ? atoi(getenv("INKWELL_NO_SGEMV")) : 0;
     const bool sg = !no_sgemv;                  // stream-decode gemv replaces v1+v2 serial
@@ -8660,8 +8689,7 @@ extern "C" void ink_launch_exl3_moe_cached(const void* descs_g, const void* desc
     const bool hadvec = !ink_no_hadvec() && nslots == 8;
     int nky = 1;
     { const char* e = getenv("INKWELL_MOE_NKY"); if (e) nky = atoi(e); if (nky < 1) nky = 1; }
-    int nky_s = 1;
-    { const char* e = getenv("INKWELL_SGEMV_NKY"); if (e) nky_s = atoi(e); if (nky_s < 1) nky_s = 1; }
+    int nky_s = ink_sgemv_moe_nky();
     static int no_sgemv = -1;
     if (no_sgemv < 0) no_sgemv = getenv("INKWELL_NO_SGEMV") ? atoi(getenv("INKWELL_NO_SGEMV")) : 0;
     const bool sg = !no_sgemv;                  // stream-decode gemv replaces v1+v2 serial
@@ -9497,7 +9525,8 @@ extern "C" void ink_launch_exl3_gemv_mz(
           fuse = !(getenv("INKWELL_NO_DENSE_FUSE") || getenv("INKWELL_NO_SGEMV_DENSE") || getenv("INKWELL_NO_SGEMV_FUSE"));
       }
       if (fuse && nz > 1 && nz <= GEMV_SF_BATCH_MAXP && ink_pw16_mask() == 0) {
-          const int tgt = ink_sgemv_dense_tgt();
+          int tgt = ink_sgemv_dense_tgt();
+          if (tgt > 128) tgt = 128;
           GemvSfBatchArgs ba = {};
           bool ok = true;
           int maxnb = 0;
