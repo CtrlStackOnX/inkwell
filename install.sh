@@ -121,8 +121,75 @@ chmod 755 "$BIN_DIR/inkwell.tmp"
 mv -f "$BIN_DIR/inkwell.tmp" "$BIN_DIR/inkwell"
 rm -rf "$STAGING"
 
+# Check runtime shared library dependencies and print exact remediation if any are missing.
+has_lib() {
+  lib="$1"
+  [ -e "$DEST/lib/$lib" ] && return 0
+  if command -v ldconfig >/dev/null 2>&1 && ldconfig -p 2>/dev/null | grep -Fq " $lib "; then
+    return 0
+  fi
+  for d in \
+    "${INKWELL_CUDA_HOME:-}/lib64" \
+    "${INKWELL_CUDA_HOME:-}/targets/x86_64-linux/lib" \
+    "${CUDA_HOME:-}/lib64" \
+    "${CUDA_HOME:-}/targets/x86_64-linux/lib" \
+    /usr/local/cuda/lib64 \
+    /usr/local/cuda-12*/lib64 \
+    /opt/cuda/lib64 \
+    /usr/lib/x86_64-linux-gnu \
+    /usr/lib64 \
+    /usr/lib
+  do
+    [ -n "$d" ] && [ -e "$d/$lib" ] && return 0
+  done
+  return 1
+}
+
+MISSING_CUDA=""
+for clib in libcudart.so.12 libcublas.so.12 libcublasLt.so.12; do
+  if ! has_lib "$clib"; then
+    MISSING_CUDA="${MISSING_CUDA:+$MISSING_CUDA }$clib"
+  fi
+done
+
+MISSING_DRIVER=0
+if ! has_lib libcuda.so.1; then
+  MISSING_DRIVER=1
+fi
+
+MISSING_GOMP=0
+if ! has_lib libgomp.so.1; then
+  MISSING_GOMP=1
+fi
+
 echo ""
 echo "Installed inkwell $TAG to $DEST"
+if [ "$MISSING_GOMP" -eq 1 ] || [ "$MISSING_DRIVER" -eq 1 ] || [ -n "$MISSING_CUDA" ]; then
+  echo ""
+  echo "Runtime dependency check:"
+  if [ "$MISSING_GOMP" -eq 1 ]; then
+    echo "  - missing libgomp.so.1 (OpenMP runtime):"
+    if command -v apt-get >/dev/null 2>&1; then
+      echo "      sudo apt-get install -y libgomp1"
+    elif command -v dnf >/dev/null 2>&1; then
+      echo "      sudo dnf install -y libgomp"
+    elif command -v pacman >/dev/null 2>&1; then
+      echo "      sudo pacman -S --needed gcc-libs"
+    else
+      echo "      install your distro's libgomp1 / gcc-libs package"
+    fi
+  fi
+  if [ "$MISSING_DRIVER" -eq 1 ]; then
+    echo "  - missing libcuda.so.1 (NVIDIA GPU driver):"
+    echo "      install an NVIDIA Linux driver supporting CUDA 12 (R525+)"
+  fi
+  if [ -n "$MISSING_CUDA" ]; then
+    echo "  - missing CUDA 12 runtime libraries ($MISSING_CUDA):"
+    echo "      install CUDA 12 runtime (e.g. cuda-cudart-12-6 / libcublas-12-6) or set INKWELL_CUDA_HOME"
+  fi
+fi
+
+echo ""
 echo "Run 'inkwell' to get started, or 'inkwell update' to upgrade later."
 case ":${PATH:-}:" in
   *":$BIN_DIR:"*) ;;
