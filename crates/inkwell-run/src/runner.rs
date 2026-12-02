@@ -141,7 +141,7 @@ fn loopcd_cfg(np: usize) -> LoopCdCfg {
         let ref_pass = std::env::var("INKWELL_LOOPCD_REF").ok()
             .and_then(|v| v.parse::<i128>().ok())
             .unwrap_or(i128::from(ref_default))
-            .clamp(0, np.saturating_sub(1) as i128) as usize;
+            .max(0) as usize;
         LoopCdCfg { mode, omega, ref_pass }
     });
     cfg.ref_pass = cfg.ref_pass.min(np.saturating_sub(1));
@@ -657,6 +657,7 @@ struct LoopCdArgs {
     adaptive: i32,
     softcap: f32,
     ctrl_mask: *const u32,
+    vocab_valid: usize,
 }
 
 unsafe extern "C" fn loopcd_logits_cb(dst: *mut std::ffi::c_void, _ith: i32, _nth: i32, ud: *mut std::ffi::c_void) {
@@ -665,7 +666,7 @@ unsafe extern "C" fn loopcd_logits_cb(dst: *mut std::ffi::c_void, _ith: i32, _nt
     let z_r = unsafe { inkwell_ggml::ink_tensor_data(inkwell_ggml::ink_tensor_src(dst, 0)) as *const f32 };
     let z_ref = unsafe { inkwell_ggml::ink_tensor_data(inkwell_ggml::ink_tensor_src(dst, 1)) as *const f32 };
     let out = unsafe { inkwell_ggml::ink_tensor_data(dst) as *mut f32 };
-    let n = unsafe { inkwell_ggml::ink_tensor_ne(dst, 0) } as usize;
+    let n = (unsafe { inkwell_ggml::ink_tensor_ne(dst, 0) } as usize).min(a.vocab_valid);
     unsafe { inkwell_cuda::loopcd_logits_async(z_r, z_ref, out, n, a.omega, a.adaptive, a.softcap, a.ctrl_mask) };
 }
 
@@ -1434,23 +1435,23 @@ fn process_vram_bytes(baseline_free: usize) -> (usize, &'static str) {
 /// special tokens, and the bos/eos ids. Returns `None` when protection is disabled
 /// (`INKWELL_LOOPCD_PROTECT_CTRL=0`), the loopcd mode is not logits-space, or the
 /// tokenizer metadata is absent.
-fn build_loopcd_ctrl_mask(gg: &GgufFile) -> Option<inkwell_cuda::DevBuf> {
+fn build_loopcd_ctrl_mask(gg: &GgufFile, vocab_unpadded: usize) -> Option<inkwell_cuda::DevBuf> {
     if std::env::var("INKWELL_LOOPCD_PROTECT_CTRL").is_ok_and(|v| v == "0") {
         return None;
     }
-    if !matches!(loopcd_cfg(1).mode, LoopCdMode::Logits | LoopCdMode::Adaptive) {
+    if !matches!(loopcd_cfg(3).mode, LoopCdMode::Logits | LoopCdMode::Adaptive) {
         return None;
     }
     let inkwell_gguf::MetaValue::Arr(toks) = gg.meta.get("tokenizer.ggml.tokens")? else {
         return None;
     };
-    let vocab = toks.len();
-    let mut bits = vec![0u32; vocab.div_ceil(32)];
+    let vocab = toks.len().min(vocab_unpadded);
+    let mut bits = vec![0u32; vocab_unpadded.div_ceil(32)];
     let types = match gg.meta.get("tokenizer.ggml.token_type") {
         Some(inkwell_gguf::MetaValue::Arr(a)) => Some(a),
         _ => None,
     };
-    for (i, t) in toks.iter().enumerate() {
+    for (i, t) in toks.iter().take(vocab).enumerate() {
         let mut ctrl = false;
         if let Some(tt) = types {
             // GGUF token_type: 3 = CONTROL, 4 = USER_DEFINED
@@ -1795,7 +1796,7 @@ impl Runner {
         }
         std::mem::forget(kv_buf); // keep alive — TODO: store in struct
 
-        let loopcd_ctrl_mask = build_loopcd_ctrl_mask(gg);
+        let loopcd_ctrl_mask = build_loopcd_ctrl_mask(gg, cfg.vocab_unpadded);
 
         Self {
             sched_cpu: Some((sched, cpu)),
@@ -2898,6 +2899,27 @@ impl Runner {
 // ============ forward ============
 
 impl Runner {
+    /// Install a host-built control/special-token bitmask for LoopCD-Logits/Adaptive
+    /// (1 bit per vocab id, covering `0..self.cfg.vocab_unpadded`). Used by the EXL3
+    /// loader, which reads tokenizer metadata outside `Runner::load_safetensors`.
+    pub fn set_loopcd_ctrl_mask(&mut self, bits: &[u32]) {
+        if std::env::var("INKWELL_LOOPCD_PROTECT_CTRL").is_ok_and(|v| v == "0") {
+            return;
+        }
+        if !matches!(loopcd_cfg(3).mode, LoopCdMode::Logits | LoopCdMode::Adaptive) {
+            return;
+        }
+        let need_words = self.cfg.vocab_unpadded.div_ceil(32);
+        let mut padded = vec![0u32; need_words];
+        let copy_n = bits.len().min(need_words);
+        padded[..copy_n].copy_from_slice(&bits[..copy_n]);
+        let bytes = padded.len() * std::mem::size_of::<u32>();
+        let mut dev = inkwell_cuda::DevBuf::alloc(bytes);
+        dev.upload(unsafe { std::slice::from_raw_parts(padded.as_ptr().cast::<u8>(), bytes) });
+        self.loopcd_ctrl_mask = Some(dev);
+        self.loopcd_args = None;
+    }
+
     /// Reject batch positions that would index outside the allocated KV arenas.
     fn check_ctx_span(&self, pos: i64, n: i64, what: &str) {
         let end = pos.checked_add(n).expect("context position overflow");
@@ -4243,7 +4265,9 @@ impl Runner {
         let (start, end, np) = (6usize, 18usize, 3usize);
         let loopcd = loopcd_cfg(np);
         let own_head = self.out_head.is_some();
-        let loopcd_on = loopcd.mode != LoopCdMode::Off && !skip_head && !own_head;
+        let loopcd_hidden_on = loopcd.mode == LoopCdMode::Hidden && !own_head;
+        let loopcd_logits_on = matches!(loopcd.mode, LoopCdMode::Logits | LoopCdMode::Adaptive) && !skip_head && !own_head;
+        let loopcd_on = loopcd_hidden_on || loopcd_logits_on;
         let mut loopcd_ref_cur: Option<Ptr> = None;
         let mut loopcd_ref_blocks: Option<Vec<Ptr>> = None;
         let mut blocks: Vec<Ptr> = Vec::new();
@@ -4326,6 +4350,7 @@ impl Runner {
                     adaptive,
                     softcap: self.cfg.softcap,
                     ctrl_mask,
+                    vocab_valid: self.cfg.vocab_unpadded,
                 })).as_ref() as *const LoopCdArgs;
                 let mut args = [z_r.0, z_ref.0];
                 cur = Ptr(unsafe { inkwell_ggml::custom_4d(c.0, F32, [n, 1, 1, 1], &mut args,
@@ -4466,6 +4491,11 @@ impl Runner {
     /// Host-dequantize embd row `id` and upload it (embd stays quantized,
     /// ~230 MiB not 1.85 GiB).
     fn upload_embd_row(&self, id: u32) {
+        assert!(
+            (id as usize) < self.cfg.vocab_unpadded,
+            "token id {id} out of model vocab bounds ({})",
+            self.cfg.vocab_unpadded
+        );
         let (src, ty, stride) = self.embd_src;
         let mut row = vec![0f32; 2304];
         if ty == -2 {
@@ -5329,8 +5359,10 @@ impl Runner {
             .copied().filter(|x| !x.is_null()).collect();
         let qpasses: Vec<&KvQPass> = self.kvq.as_ref().map_or_else(Vec::new, |q| q.passes.iter().flatten().map(|p| &**p).collect());
         let has_k8v4_hv = self.kvq.as_ref().is_some_and(|q| q.format == KvFormat::K8V4 && qpasses.iter().any(|p| p.desc.hv_rot != 0));
-        let has_k8v4_hk = self.kvq.as_ref().is_some_and(|q| q.format == KvFormat::K8V4 && qpasses.iter().any(|p| p.desc.hk_rot != 0));
-        assert!(!has_k8v4_hk, "state snapshots do not yet support H128-K8 rotated K8V4; run with INKWELL_KVQ_HK=0");
+        let has_any_hk = qpasses.iter().any(|p| p.desc.hk_rot != 0);
+        let has_other_hv = self.kvq.as_ref().is_some_and(|q| q.format != KvFormat::K8V4 && qpasses.iter().any(|p| p.desc.hv_rot != 0));
+        assert!(!has_any_hk, "state snapshots do not support H128-K8 rotated KV; run with INKWELL_KVQ_HK=0");
+        assert!(!has_other_hv, "state snapshots do not support H128-V4 rotated non-K8V4 KV; run with INKWELL_KVQ_HV=0");
         let mut f = std::fs::File::create(path).expect("create state snapshot");
         use std::io::Write as _;
         let magic = if has_k8v4_hv { b"INKWST04" } else { b"INKWST03" };
@@ -5376,8 +5408,10 @@ impl Runner {
         f.read_exact(&mut magic).expect("read state magic");
         let has_k8v4 = self.kvq.as_ref().is_some_and(|q| q.format == KvFormat::K8V4 && !qpasses.is_empty());
         let has_k8v4_hv = self.kvq.as_ref().is_some_and(|q| q.format == KvFormat::K8V4 && qpasses.iter().any(|p| p.desc.hv_rot != 0));
-        let has_k8v4_hk = self.kvq.as_ref().is_some_and(|q| q.format == KvFormat::K8V4 && qpasses.iter().any(|p| p.desc.hk_rot != 0));
-        assert!(!has_k8v4_hk, "state snapshots do not yet support H128-K8 rotated K8V4; run with INKWELL_KVQ_HK=0");
+        let has_any_hk = qpasses.iter().any(|p| p.desc.hk_rot != 0);
+        let has_other_hv = self.kvq.as_ref().is_some_and(|q| q.format != KvFormat::K8V4 && qpasses.iter().any(|p| p.desc.hv_rot != 0));
+        assert!(!has_any_hk, "state snapshots do not support H128-K8 rotated KV; run with INKWELL_KVQ_HK=0");
+        assert!(!has_other_hv, "state snapshots do not support H128-V4 rotated non-K8V4 KV; run with INKWELL_KVQ_HV=0");
         if &magic == b"INKWST02" {
             assert!(!has_k8v4,
                 "state snapshot uses legacy INKWST02 token-major K8V4 layout; re-capture or convert to INKWST03 with opt/kvq64/front4e/transpose_state.py");
@@ -6894,6 +6928,25 @@ impl Runner {
     /// final row's unpadded logits. State writes match serial teacher forcing.
     pub fn prefill_chunked(&mut self, ids: &[u32], pos0: i64) -> Vec<f32> {
         self.check_ctx_span(pos0, ids.len() as i64, "prefill");
+        for &id in ids {
+            assert!(
+                (id as usize) < self.cfg.vocab_unpadded,
+                "prefill token id {id} out of model vocab bounds ({})",
+                self.cfg.vocab_unpadded
+            );
+        }
+        if loopcd_cfg(3).mode == LoopCdMode::Hidden && self.out_head.is_none() {
+            let mut last_logits = Vec::new();
+            for (idx, &tok) in ids.iter().enumerate() {
+                let p = pos0 + idx as i64;
+                if idx + 1 == ids.len() {
+                    last_logits = self.step(tok, p);
+                } else {
+                    self.step_prompt_state(tok, p);
+                }
+            }
+            return last_logits;
+        }
         let configured_cmax = std::env::var("INKWELL_PREFILL_CHUNK").ok().and_then(|v| v.parse().ok()).unwrap_or(1024).clamp(1, 1024);
         // Size the arena to the prompt actually being encoded.  Long configured
         // chunks are useful for p512+, but they made a 63-token prompt allocate
