@@ -6059,6 +6059,31 @@ static bool ch2dense_try_launch(dim3 grid, cudaStream_t stream,
                                 const uint32_t* trel, const float* xh, const uint16_t* svh,
                                 float* y, float* t, int* ctr,
                                 int tk, int tn, int ka, int halfk, int pw16);
+// Target block count for dense EXL3 SGEMV split-K:
+// keep 32 on small GPUs (<=16 SMs, e.g. GTX 1060 = 10 SMs) for bit-exact
+// parity with tuned Pascal, and scale to 4*sm_count (capped at 128) on
+// wider GPUs (e.g. RTX 2060 = 30 SMs -> 120) to avoid tail-wave stalls.
+static int ink_sgemv_dense_tgt() {
+    static int tgt = -1;
+    if (tgt < 0) {
+        if (const char* e = getenv("INKWELL_SGEMV_DENSE_TGT")) {
+            tgt = atoi(e);
+        } else {
+            int dev = 0, sm = 0;
+            if (cudaGetDevice(&dev) == cudaSuccess &&
+                cudaDeviceGetAttribute(&sm, cudaDevAttrMultiProcessorCount, dev) == cudaSuccess &&
+                sm > 16) {
+                tgt = sm * 4;
+                if (tgt > 128) tgt = 128;
+            } else {
+                tgt = 32;
+            }
+        }
+        if (tgt < 1) tgt = 1;
+    }
+    return tgt;
+}
+
 static void exl3_gemv_tail(const void* trel, const void* svh, float* y,
                            long long k, long long n, long long ka, long long halfk,
                            float* scratch, void* stream) {
@@ -6067,7 +6092,7 @@ static void exl3_gemv_tail(const void* trel, const void* svh, float* y,
       if (!no_s && k <= SGEMV_DENSE_MAXK) {
         const int nb = (tn + 7) / 8;
         int nky = 1;
-        { static int tgt = -1; if (tgt < 0) { const char* e = getenv("INKWELL_SGEMV_DENSE_TGT"); tgt = e ? atoi(e) : 32; }
+        { const int tgt = ink_sgemv_dense_tgt();
           while (nb * nky < tgt && nky < 8 && nky * 2 <= tk) nky *= 2; }
         // fused path: gemv_sf absorbs memset + had_out.
         // killswitch INKWELL_NO_SGEMV_FUSE -> the 3-launch chain below.
@@ -6130,7 +6155,7 @@ extern "C" void ink_launch_exl3_gemv_x2(const void* trel, const void* suh, const
     const int tk = (int)(k / 16), tn = (int)(n / 16);
     const int nb = (tn + 7) / 8;
     int nky = 1;
-    { static int tgt = -1; if (tgt < 0) { const char* e = getenv("INKWELL_SGEMV_DENSE_TGT"); tgt = e ? atoi(e) : 32; }
+    { const int tgt = ink_sgemv_dense_tgt();
       while (nb * nky < tgt && nky < 8 && nky * 2 <= tk) nky *= 2; }
     const int kk = (int)(ka * 2 + halfk);
     static int no_s = -1, no_f = -1;
@@ -9467,7 +9492,7 @@ extern "C" void ink_launch_exl3_gemv_mz(
           fuse = !(getenv("INKWELL_NO_DENSE_FUSE") || getenv("INKWELL_NO_SGEMV_DENSE") || getenv("INKWELL_NO_SGEMV_FUSE"));
       }
       if (fuse && nz > 1 && nz <= GEMV_SF_BATCH_MAXP && ink_pw16_mask() == 0) {
-          static int tgt = -1; if (tgt < 0) { const char* e = getenv("INKWELL_SGEMV_DENSE_TGT"); tgt = e ? atoi(e) : 32; }
+          const int tgt = ink_sgemv_dense_tgt();
           GemvSfBatchArgs ba = {};
           bool ok = true;
           int maxnb = 0;
