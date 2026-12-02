@@ -18,9 +18,10 @@ FAIL=0
 TMP_DIS="$(mktemp)"
 trap 'rm -f "$TMP_DIS"' EXIT INT TERM
 
-# Baseline x86-64 permits SSE/SSE2 only. Reject VEX/EVEX (v*), BMI1/2, FMA,
-# SSE4.2 (crc32, pcmp*str*, popcnt), lzcnt, movbe, adcx/adox, rdseed.
-NON_BASELINE_RE='^(v[a-z][a-z0-9]*|pext|pdep|shlx|shrx|sarx|bzhi|mulx|rorx|andn|bextr|blsi|blsmsk|blsr|tzcnt|lzcnt|popcnt|crc32|pcmpestri|pcmpestrm|pcmpistri|pcmpistrm|movbe|adcx|adox|rdseed)$'
+# Baseline x86-64 permits SSE/SSE2 only. Reject VEX/EVEX (v*), BMI1/2 (note:
+# tzcnt is excluded because its encoding F3 0F BC executes as `rep bsf` on
+# pre-BMI CPUs), FMA, SSSE3/SSE4.1/SSE4.2, lzcnt, popcnt, movbe, adcx/adox, rdseed.
+NON_BASELINE_RE='^(v[a-z][a-z0-9]*|pext|pdep|shlx|shrx|sarx|bzhi|mulx|rorx|andn|bextr|blsi|blsmsk|blsr|lzcnt|popcnt|crc32|pcmpestri|pcmpestrm|pcmpistri|pcmpistrm|movbe|adcx|adox|rdseed|pshufb|pblendw|pblendvb|blendps|blendpd|blendvps|blendvpd|pextrb|pextrd|pextrq|pinsrb|pinsrd|pinsrq|pmulld|pmuldq|pmovsx[a-z0-9]*|pmovzx[a-z0-9]*|ptest|roundps|roundpd|roundss|roundsd|dpps|dppd|mpsadbw|phminposuw|pabsb|pabsw|pabsd|palignr|phaddw|phaddd|phaddsw|phsubw|phsubd|phsubsw|pmaddubsw|pmulhrsw|psignb|psignw|psignd|movntdqa|extractps|insertps|packusdw|pcmpeqq|pcmpgtq|pmaxsb|pmaxsd|pmaxud|pmaxuw|pminsb|pminsd|pminud|pminuw)$'
 
 disassemble() {
   f="$1"
@@ -76,7 +77,7 @@ else
   unguarded="$(awk -v re="$NON_BASELINE_RE" '
     /^[0-9a-f]+ <.*>:/ { fn=$0 }
     /^[[:space:]]+[0-9a-f]+:/ {
-      if ($2 ~ re && fn !~ /(avx2|AVX2|__mm256|sse4|SSE4|aho_corasick.*dfa.*build_from_noncontiguous)/) {
+      if ($2 ~ re && fn !~ /(avx2|AVX2|__mm256|ssse3|SSSE3|sse4|SSE4|aho_corasick.*dfa.*build_from_noncontiguous)/) {
         print fn " [" $2 "]"
       }
     }
