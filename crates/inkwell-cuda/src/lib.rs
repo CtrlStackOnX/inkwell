@@ -244,10 +244,14 @@ pub fn check_cuda_compat() -> Result<(), String> {
             .split(',')
             .filter_map(|s| s.trim().parse::<u32>().ok())
             .collect();
-        let max_ptx = archs.iter().copied().max().unwrap_or(90);
-        // Binary contains native CUBINs for each arch in `archs` plus PTX for `max_ptx`
-        // (which can JIT forward to >= max_ptx, but cannot target lower archs like sm_70).
-        let supported = archs.contains(&sm) || sm >= max_ptx;
+        let max_ptx: u32 = option_env!("INKWELL_COMPILED_PTX")
+            .and_then(|s| s.parse().ok())
+            .unwrap_or_else(|| archs.iter().copied().max().unwrap_or(61).max(61));
+        // CUDA CUBINs are binary-compatible with same-major GPUs of equal or
+        // higher minor compute capability (e.g. sm_86 runs on sm_87), and the
+        // emitted PTX target (`max_ptx`) JITs forward to any GPU with sm >= max_ptx.
+        let has_compat_cubin = archs.iter().any(|&a| a / 10 == sm / 10 && a <= sm);
+        let supported = has_compat_cubin || sm >= max_ptx;
         if !supported {
             return Err(format!(
                 "unsupported GPU {name} (sm_{major}{minor}): this inkwell build targets sm_{{{compiled}}} and sm_{max_ptx}+ PTX."

@@ -105,6 +105,7 @@ fn main() {
     // Emit PTX for the highest target so newer GPUs (e.g. Blackwell) can JIT.
     gencodes.push("-gencode".into());
     gencodes.push(format!("arch=compute_{max_arch},code=compute_{max_arch}"));
+    println!("cargo:rustc-env=INKWELL_COMPILED_PTX={max_arch}");
 
     let nvcc_threads = env("INKWELL_NVCC_THREADS", "4");
 
