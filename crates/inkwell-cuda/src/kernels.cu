@@ -4564,9 +4564,14 @@ extern "C" int ink_launch_attn_kvq_dyn(const InkKvQSlot* slot, const int* pos, c
                 (int)nh, d_nkv, (int)q_s2, (int)b_s2, scale, chunk_len, qper, nsub, mask_zero, \
                 bias_mode, swa, rel_extent, nullptr, nullptr); \
         }
+    // Keep MF page summaries up to date on every 16-token boundary whenever MF
+    // buffers are allocated (even while chunk_len < 256), so switching to MF
+    // attention at n_kv > 16384 never reads unbuilt zero centroids.
+    if (slot->mf_k != nullptr && slot->fmt == INK_KVQ_K8V4 && !slot->is_swa && d_nkv != nullptr) {
+        inkwell_kvq_build_mf_tail<<<dim3(1, 8), dim3(128), 0, (cudaStream_t)stream>>>(*slot, d_nkv);
+    }
     if (use_mf) {
         const size_t smg = (size_t)(4 * 3 * 128 + 4 * 3 * 2 + 4 * 3 * 16) * 4;
-        inkwell_kvq_build_mf_tail<<<dim3(1, 8), dim3(128), 0, (cudaStream_t)stream>>>(*slot, d_nkv);
         inkwell_attn_kvq_gqa3_v2_row_mf_recent<<<dim3(4, 8), dim3(128), smg, (cudaStream_t)stream>>>(
             *slot, pos, (const float*)Q, (const float*)bias, (const float*)mask, part,
             (int)nh, d_nkv, (int)q_s2, (int)b_s2, scale, chunk_len, mask_zero,

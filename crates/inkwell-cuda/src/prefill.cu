@@ -3804,6 +3804,7 @@ __global__ void __launch_bounds__(128, USE_PKV ? 4 : 3) inkwell_flash_prefill_gq
                     }
                 }
                 if constexpr (USE_PKV) {
+                    __syncwarp(0xffffffffu);
                     float w0 = 0.f, w1 = 0.f, w2 = 0.f, w3 = 0.f;
                     const int p0 = lane4 * 4, p1 = p0 + 1, p2 = p0 + 2, p3 = p0 + 3;
                     unsigned keys = PatMask[p0];
