@@ -357,7 +357,11 @@ impl Tokenizer {
         let mut one = [0u8; 4];
         for (b, id) in byte_token.iter_mut().enumerate() {
             let s = byte_to_char[b].encode_utf8(&mut one);
-            *id = *token_to_id.get(&*s).ok_or(TokError::MissingByteToken)?;
+            let found = *token_to_id.get(&*s).ok_or(TokError::MissingByteToken)?;
+            if added_only_ids.contains(&found) {
+                return Err(TokError::MissingByteToken);
+            }
+            *id = found;
         }
 
         let eos_id = eos_id_opt.unwrap_or_else(|| {
