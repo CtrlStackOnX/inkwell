@@ -173,6 +173,10 @@ pub struct Engine {
     max_ctx: usize,
     /// Exact sequence of token ids currently committed in the runner's KV cache + conv state.
     cached_ids: Vec<u32>,
+    /// Keep backing mmaps alive while `runner` holds raw pointers into them (e.g. `embd_src`).
+    /// Declared after `runner` so `runner` drops first.
+    _gguf: Option<GgufFile>,
+    _st_repo: Option<inkwell_st::StRepo>,
 }
 
 const LEGACY_GGUF_SIDECAR: &str = "Inkling-2-Mini-UD-IQ2_XXS.gguf";
@@ -337,6 +341,7 @@ impl Engine {
         }
 
         let max_ctx_i64 = i64::try_from(max_ctx).map_err(|_| "max_ctx overflow".to_owned())?;
+        let mut st_repo_opt = None;
         let runner = if is_dir {
             let repo = {
                 let _g = inkwell_run::prof::guard("strepo_open");
@@ -346,6 +351,7 @@ impl Engine {
             inkwell_run::prof::mark("strepo_done");
             let mut r = Runner::load_st(&repo, &cfg, max_ctx_i64);
             r.set_loopcd_ctrl_mask(&tokenizer.control_token_mask(cfg.vocab_unpadded as usize));
+            st_repo_opt = Some(repo);
             r
         } else {
             let gg = gg_opt.as_ref().expect("standalone gguf loaded");
@@ -359,6 +365,8 @@ impl Engine {
             model_id,
             max_ctx,
             cached_ids: Vec::new(),
+            _gguf: gg_opt,
+            _st_repo: st_repo_opt,
         })
     }
 

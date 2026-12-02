@@ -92,6 +92,7 @@ impl Rt {
 impl Drop for Rt {
     fn drop(&mut self) {
         unsafe {
+            inkwell_ggml::ink_galloc_free(self.galloc.0);
             inkwell_ggml::ink_backend_free(self.backend.0);
             inkwell_ggml::ink_ctx_free(self.ctx.0);
         }

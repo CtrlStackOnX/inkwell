@@ -37,6 +37,7 @@ extern "C" {
     fn cudaStreamWaitEvent(s: *mut c_void, e: *mut c_void, flags: u32) -> i32;
     fn cudaMemGetInfo(free: *mut usize, total: *mut usize) -> i32;
     fn cudaHostAlloc(pp: *mut *mut c_void, size: usize, flags: u32) -> i32;
+    fn cudaFreeHost(p: *mut c_void) -> i32;
     fn cudaHostRegister(p: *mut c_void, bytes: usize, flags: u32) -> i32;
     fn cudaHostGetDevicePointer(dst: *mut *mut c_void, src: *mut c_void, flags: u32) -> i32;
     fn cudaDeviceSynchronize() -> i32;
@@ -683,6 +684,18 @@ pub struct PinnedBuf {
 }
 unsafe impl Send for PinnedBuf {}
 unsafe impl Sync for PinnedBuf {}
+
+impl Drop for PinnedBuf {
+    fn drop(&mut self) {
+        if !self.host.is_null() {
+            unsafe {
+                let _ = cudaFreeHost(self.host.cast());
+            }
+            self.host = std::ptr::null_mut();
+            self.dev = std::ptr::null_mut();
+        }
+    }
+}
 
 
 // ---- async variants: no device sync, for chained launches ----
