@@ -1796,7 +1796,7 @@ impl Runner {
         }
         std::mem::forget(kv_buf); // keep alive — TODO: store in struct
 
-        let loopcd_ctrl_mask = build_loopcd_ctrl_mask(gg, cfg.vocab_unpadded);
+        let loopcd_ctrl_mask = build_loopcd_ctrl_mask(gg, cfg.vocab_unpadded as usize);
 
         Self {
             sched_cpu: Some((sched, cpu)),
@@ -2909,15 +2909,29 @@ impl Runner {
         if !matches!(loopcd_cfg(3).mode, LoopCdMode::Logits | LoopCdMode::Adaptive) {
             return;
         }
-        let need_words = self.cfg.vocab_unpadded.div_ceil(32);
+        // Synchronize and invalidate any cached step graph before replacing the
+        // device mask or LoopCdArgs box so no live graph retains dangling pointers.
+        inkwell_cuda::DevBuf::sync();
+        self.step_gcache = None;
+        let need_words = (self.cfg.vocab_unpadded as usize).div_ceil(32);
         let mut padded = vec![0u32; need_words];
         let copy_n = bits.len().min(need_words);
         padded[..copy_n].copy_from_slice(&bits[..copy_n]);
         let bytes = padded.len() * std::mem::size_of::<u32>();
-        let mut dev = inkwell_cuda::DevBuf::alloc(bytes);
-        dev.upload(unsafe { std::slice::from_raw_parts(padded.as_ptr().cast::<u8>(), bytes) });
+        let mut dev = inkwell_cuda::DevBuf::new_bytes(bytes);
+        dev.write_bytes(unsafe { std::slice::from_raw_parts(padded.as_ptr().cast::<u8>(), bytes) });
         self.loopcd_ctrl_mask = Some(dev);
         self.loopcd_args = None;
+    }
+
+    /// Reject token ids outside the model embedding table before any graph or
+    /// state lookup.
+    fn check_token_id(&self, id: u32, what: &str) {
+        assert!(
+            id < self.cfg.vocab_unpadded,
+            "{what} token id {id} out of model vocab bounds ({})",
+            self.cfg.vocab_unpadded
+        );
     }
 
     /// Reject batch positions that would index outside the allocated KV arenas.
@@ -4119,6 +4133,7 @@ impl Runner {
     /// # Panics
     /// On graph/alloc/compute failure.
     pub fn step(&mut self, id: u32, pos: i64) -> Vec<f32> {
+        self.check_token_id(id, "decode");
         self.step_impl(id, pos, false)
     }
 
@@ -4350,7 +4365,7 @@ impl Runner {
                     adaptive,
                     softcap: self.cfg.softcap,
                     ctrl_mask,
-                    vocab_valid: self.cfg.vocab_unpadded,
+                    vocab_valid: self.cfg.vocab_unpadded as usize,
                 })).as_ref() as *const LoopCdArgs;
                 let mut args = [z_r.0, z_ref.0];
                 cur = Ptr(unsafe { inkwell_ggml::custom_4d(c.0, F32, [n, 1, 1, 1], &mut args,
@@ -4491,11 +4506,7 @@ impl Runner {
     /// Host-dequantize embd row `id` and upload it (embd stays quantized,
     /// ~230 MiB not 1.85 GiB).
     fn upload_embd_row(&self, id: u32) {
-        assert!(
-            (id as usize) < self.cfg.vocab_unpadded,
-            "token id {id} out of model vocab bounds ({})",
-            self.cfg.vocab_unpadded
-        );
+        self.check_token_id(id, "embed");
         let (src, ty, stride) = self.embd_src;
         let mut row = vec![0f32; 2304];
         if ty == -2 {
@@ -4762,6 +4773,7 @@ impl Runner {
     /// On sched compute failure.
     pub fn step_id(&mut self, id: u32, pos: i64) -> u32 {
         self.check_ctx_span(pos, 1, "decode");
+        self.check_token_id(id, "decode");
         static NO_GA: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         if *NO_GA.get_or_init(|| std::env::var_os("INKWELL_NO_GARGMAX").is_some()) {
             return host_argmax(&self.step_impl(id, pos, true));
@@ -4834,6 +4846,7 @@ impl Runner {
     /// same graph nodes in the same order.
     pub fn step_prompt_state(&mut self, id: u32, pos: i64) {
         self.check_ctx_span(pos, 1, "prompt decode");
+        self.check_token_id(id, "prompt decode");
         static CACHING: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         let caching = *CACHING.get_or_init(|| std::env::var_os("INKWELL_NO_GCACHE").is_none());
         if caching {
@@ -5455,6 +5468,9 @@ impl Runner {
     /// On graph/alloc/compute failure.
     pub fn step_block(&mut self, ids: &[u32; NT], pos: i64) -> Vec<f32> {
         self.check_ctx_span(pos, NT as i64, "speculative decode");
+        for &id in ids {
+            self.check_token_id(id, "speculative decode");
+        }
         assert!(self.kvq.is_none(), "quantized KV formats do not yet support step_block/speculative verification");
         if self.block_feats.is_none() {
             self.block_feats = Some(inkwell_cuda::DevBuf::new_bytes(4 * NT * 2304 * 4));
@@ -6929,11 +6945,7 @@ impl Runner {
     pub fn prefill_chunked(&mut self, ids: &[u32], pos0: i64) -> Vec<f32> {
         self.check_ctx_span(pos0, ids.len() as i64, "prefill");
         for &id in ids {
-            assert!(
-                (id as usize) < self.cfg.vocab_unpadded,
-                "prefill token id {id} out of model vocab bounds ({})",
-                self.cfg.vocab_unpadded
-            );
+            self.check_token_id(id, "prefill");
         }
         if loopcd_cfg(3).mode == LoopCdMode::Hidden && self.out_head.is_none() {
             let mut last_logits = Vec::new();
