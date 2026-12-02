@@ -232,7 +232,7 @@ fn load_tokenizer_from_path(path: &Path) -> Result<Tokenizer, String> {
 /// 3. `<dir>/Inkling-2-Mini-UD-IQ2_XXS.gguf` (legacy GGUF sidecar)
 /// 4. `~/models/inkling/tokenizer.json` or `~/models/inkling/Inkling-2-Mini-UD-IQ2_XXS.gguf`
 pub fn load_tokenizer_for_dir(dir: &Path) -> Result<Tokenizer, String> {
-    load_tokenizer_for_dir_with_limit(dir, None)
+    load_tokenizer_for_dir_with_limit(dir, Some(InklingConfig::rexl3().vocab_unpadded))
 }
 
 fn load_tokenizer_for_dir_with_limit(dir: &Path, max_vocab: Option<u32>) -> Result<Tokenizer, String> {
