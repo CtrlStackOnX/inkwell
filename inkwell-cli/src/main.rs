@@ -423,47 +423,66 @@ fn main() {
     let path = models::resolve_model_spec(&first);
     inkwell_run::prof::init();
     let st_dir = std::path::Path::new(&path).is_dir();
-    let _g_gguf = inkwell_run::prof::guard("gguf_open");
     let g = if st_dir {
-        // tokenizer still lives in the GGUF sidecar
-        let gg = std::env::var("INKWELL_TOK_GGUF")
-            .unwrap_or_else(|_| format!("{path}/Inkling-2-Mini-UD-IQ2_XXS.gguf"));
-        GgufFile::open(&gg).expect("open gguf (tokenizer sidecar)")
+        None
     } else {
-        GgufFile::open(&path).expect("open gguf")
+        let _g_gguf = inkwell_run::prof::guard("gguf_open");
+        let gg = match GgufFile::open(&path) {
+            Ok(gg) => gg,
+            Err(e) => {
+                eprintln!("error: failed to open GGUF {path}: {e}");
+                std::process::exit(1);
+            }
+        };
+        drop(_g_gguf);
+        inkwell_run::prof::mark("gguf_done");
+        Some(gg)
     };
-    drop(_g_gguf);
-    inkwell_run::prof::mark("gguf_done");
-    let cfg = if st_dir {
-        InklingConfig::rexl3()
-    } else {
-        match InklingConfig::from_gguf(&g) {
+    let load_tok = |g: Option<&GgufFile>, path: &str| -> Tokenizer {
+        if let Some(gg) = g {
+            Tokenizer::from_gguf(gg).unwrap_or_else(|e| {
+                eprintln!("error: failed to load tokenizer: {e}");
+                std::process::exit(1);
+            })
+        } else {
+            engine::load_tokenizer_for_dir(std::path::Path::new(path)).unwrap_or_else(|e| {
+                eprintln!("error: {e}");
+                std::process::exit(1);
+            })
+        }
+    };
+    let cfg = if let Some(ref gg) = g {
+        match InklingConfig::from_gguf(gg) {
             Ok(cfg) => cfg,
             Err(e) => {
                 eprintln!("error: invalid GGUF config: {e}");
                 std::process::exit(1);
             }
         }
+    } else {
+        InklingConfig::rexl3()
     };
     println!("{cfg:?}");
     println!("visits/token: {}", cfg.n_visits());
-    let mut total = 0u64;
-    for (n, t) in &g.tensors {
-        total += t.nbytes;
-        let _ = n;
+    if let Some(ref gg) = g {
+        let mut total = 0u64;
+        for (n, t) in &gg.tensors {
+            total += t.nbytes;
+            let _ = n;
+        }
+        println!(
+            "tensors: {}, weights {} MiB",
+            gg.tensors.len(),
+            total / 1_048_576
+        );
     }
-    println!(
-        "tensors: {}, weights {} MiB",
-        g.tensors.len(),
-        total / 1_048_576
-    );
 
     let mode = args.next();
     if mode.as_deref() == Some("--encode-file") {
         let input = args.next().expect("--encode-file <text> <ids>");
         let output = args.next().expect("--encode-file <text> <ids>");
         let text = std::fs::read_to_string(input).expect("read prompt text");
-        let ids = Tokenizer::from_gguf(&g).expect("tokenizer").encode(&text);
+        let ids = load_tok(g.as_ref(), &path).encode(&text);
         let mut bytes = Vec::with_capacity(ids.len() * 4);
         for id in ids { bytes.extend_from_slice(&id.to_le_bytes()); }
         std::fs::write(output, bytes).expect("write prompt ids");
@@ -473,7 +492,7 @@ fn main() {
         let input = args.next().expect("--decode-file <ids> <text>");
         let output = args.next().expect("--decode-file <ids> <text>");
         let ids = read_ids_file(std::ffi::OsStr::new(&input));
-        let text = Tokenizer::from_gguf(&g).expect("tokenizer").decode(&ids).expect("decode ids");
+        let text = load_tok(g.as_ref(), &path).decode(&ids).expect("decode ids");
         std::fs::write(output, text).expect("write prompt text");
         return;
     }
@@ -484,15 +503,16 @@ fn main() {
         let p2 = path.clone();
         std::thread::Builder::new()
             .stack_size(512 * 1024 * 1024)
-            .spawn(move || run_e2e(&g, &cfg2, &p2))
+            .spawn(move || run_e2e(g.as_ref(), &cfg2, &p2))
             .expect("spawn")
             .join()
             .expect("run_e2e panicked");
         return;
     }
     if mode.as_deref() == Some("--types") {
+        let gg = g.as_ref().expect("--types requires a GGUF file");
         let mut census = std::collections::BTreeMap::new();
-        for (name, t) in &g.tensors {
+        for (name, t) in &gg.tensors {
             let e = census.entry(t.ggml_type).or_insert((0usize, 0u64));
             e.0 += 1;
             e.1 += t.nbytes;
@@ -516,7 +536,8 @@ fn main() {
         return;
     }
     if mode.as_deref() == Some("--pager") {
-        bench_pager(&g, &cfg);
+        let gg = g.as_ref().expect("--pager requires a GGUF file");
+        bench_pager(gg, &cfg);
         return;
     }
     if mode.as_deref() == Some("--kv") {
@@ -524,17 +545,19 @@ fn main() {
         return;
     }
     if mode.as_deref() == Some("--model") {
-        let g: &'static inkwell_gguf::GgufFile = Box::leak(Box::new(g));
-        dump_model(g);
+        let gg = g.expect("--model requires a GGUF file");
+        let gg: &'static inkwell_gguf::GgufFile = Box::leak(Box::new(gg));
+        dump_model(gg);
         return;
     }
     if mode.as_deref() == Some("--tokbench") {
-        bench_tok(&g, 1000);
+        let tok = load_tok(g.as_ref(), &path);
+        bench_tok(&tok, 1000);
         return;
     }
     if mode.as_deref() == Some("--tok") {
         let text = args.next().expect("--tok <text>");
-        let tok = Tokenizer::from_gguf(&g).expect("tokenizer");
+        let tok = load_tok(g.as_ref(), &path);
         let ids = tok.encode(&text);
         println!("n={} ids={ids:?}", ids.len());
         let back = tok.decode(&ids).expect("decode");
@@ -544,10 +567,8 @@ fn main() {
 
 #[expect(clippy::cast_precision_loss, reason = "benchmark throughput counters")]
 #[allow(dead_code)]
-fn bench_tok(g: &inkwell_gguf::GgufFile, iters: u32) {
-    use inkwell_tokenizer::Tokenizer;
+fn bench_tok(tok: &Tokenizer, iters: u32) {
     use std::time::Instant;
-    let tok = Tokenizer::from_gguf(g).expect("tok");
     let text = "The quick brown fox jumps over the lazy dog. 42 + 17 = 59. def main():\n    print('hello world') # comment\n";
     let t = Instant::now();
     let mut n = 0;
@@ -732,10 +753,18 @@ fn read_ids_file(path: &std::ffi::OsStr) -> Vec<u32> {
         .chunks_exact(4).map(|x| u32::from_le_bytes(x.try_into().expect("u32"))).collect()
 }
 
-fn run_e2e(gg: &inkwell_gguf::GgufFile, cfg: &inkwell_core::InklingConfig, path: &str) {
+fn run_e2e(gg: Option<&inkwell_gguf::GgufFile>, cfg: &inkwell_core::InklingConfig, path: &str) {
     use inkwell_run::runner::Runner;
     inkwell_run::prof::init();
     use std::time::Instant;
+    let load_tok = || -> Tokenizer {
+        if let Some(g) = gg {
+            let _g = inkwell_run::prof::guard("tokenizer");
+            Tokenizer::from_gguf(g).expect("tokenizer")
+        } else {
+            engine::load_tokenizer_for_dir(std::path::Path::new(path)).expect("tokenizer")
+        }
+    };
     let max_ctx: i64 = std::env::var("INKWELL_MAX_CTX")
         .ok().and_then(|v| v.parse().ok()).unwrap_or(8192);
     let mut r = if std::path::Path::new(path).is_dir() {
@@ -746,19 +775,15 @@ fn run_e2e(gg: &inkwell_gguf::GgufFile, cfg: &inkwell_core::InklingConfig, path:
         inkwell_run::prof::mark("strepo_done");
         Runner::load_st(repo, cfg, max_ctx)
     } else {
-        Runner::load(gg, cfg, max_ctx)
+        Runner::load(gg.expect("gguf"), cfg, max_ctx)
     };
     eprintln!("runner loaded");
     // real prompt via our tokenizer (bit-identical to llama.cpp)
+    let tok = load_tok();
     let ids = if let Ok(path) = std::env::var("INKWELL_PROMPT_IDS") {
         read_ids_file(std::ffi::OsStr::new(&path))
     } else {
-        {
-            let _g = inkwell_run::prof::guard("tokenizer");
-            inkwell_tokenizer::Tokenizer::from_gguf(gg)
-                .expect("tokenizer")
-                .encode(&std::env::var("INKWELL_PROMPT").unwrap_or_else(|_| "The capital of France is".into()))
-        }
+        tok.encode(&std::env::var("INKWELL_PROMPT").unwrap_or_else(|_| "The capital of France is".into()))
     };
     // upstream adds no BOS for this model (add_bos=false)
     let t0 = Instant::now();
@@ -914,8 +939,7 @@ fn run_e2e(gg: &inkwell_gguf::GgufFile, cfg: &inkwell_core::InklingConfig, path:
         let mut f = std::fs::File::create(path).expect("create generated ids dump");
         for id in &gen_ids { f.write_all(&id.to_le_bytes()).expect("write generated id"); }
     }
-    let text = inkwell_tokenizer::Tokenizer::from_gguf(gg)
-        .expect("tokenizer")
+    let text = tok
         .decode(&gen_ids)
         .unwrap_or_else(|_| "<decode error>".into());
     eprintln!("generated text: {text:?}");
@@ -1065,7 +1089,7 @@ fn run_e2e(gg: &inkwell_gguf::GgufFile, cfg: &inkwell_core::InklingConfig, path:
             eprintln!("          draft={:.1}ms", td.elapsed().as_secs_f64() * 1e3);
         }
         let dt = t2.elapsed().as_secs_f64();
-        let text = inkwell_tokenizer::Tokenizer::from_gguf(gg).expect("tokenizer")
+        let text = tok
             .decode(&spec_ids).unwrap_or_else(|_| "<decode error>".into());
         eprintln!("spec text: {text:?}");
         eprintln!("spec: {} tok in {dt:.1}s = {:.1} tok/s ({} rounds, accept {:.0}%, {:.2} tok/round)",
@@ -1113,7 +1137,7 @@ fn run_e2e(gg: &inkwell_gguf::GgufFile, cfg: &inkwell_core::InklingConfig, path:
             r.rollback_conv(ne);
         }
         let dt = t2.elapsed().as_secs_f64();
-        let text = inkwell_tokenizer::Tokenizer::from_gguf(gg).expect("tokenizer")
+        let text = tok
             .decode(&spec_ids).unwrap_or_else(|_| "<decode error>".into());
         eprintln!("spec text: {text:?}");
         eprintln!("spec: {} tok in {dt:.1}s = {:.1} tok/s ({} rounds, accept {:.0}%, {:.2} tok/round)",
