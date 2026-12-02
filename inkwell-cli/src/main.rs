@@ -11,34 +11,36 @@ use inkwell_core::InklingConfig;
 use inkwell_gguf::GgufFile;
 use inkwell_tokenizer::Tokenizer;
 
-const HELP_TEXT: &str = "\
-inkwell 0.1.0 — local EXL3/GGUF inference engine for Inkling-2
-
-USAGE:
-  inkwell serve [model] [OPTIONS]       Start OpenAI-compatible HTTP/SSE server (interactive picker if model omitted)
-  inkwell chat  [model] [OPTIONS]       Interactive multi-turn terminal chat (interactive picker if model omitted)
-  inkwell run   <model> -p <prompt>     One-shot streaming generation
-  inkwell models                        List local EXL3 models and Hugging Face EXL3 presets
-  inkwell update [--check|--rollback]   Update inkwell from GitHub Releases (SHA-256 verified)
-  inkwell <model> --run                 Legacy benchmark harness
-
-SERVE OPTIONS:
-  --host <addr>           Bind address (default: 127.0.0.1)
-  --port <port>           Bind port (default: 8080)
-  --ctx <tokens>          Max context length (default: 4096)
-  --effort <level>        Default reasoning effort: none|minimal|low|medium|high|max (default: none)
-
-CHAT / RUN OPTIONS:
-  -p, --prompt <text>     Prompt text (required for `run`)
-  --system <text>         System prompt
-  --ctx <tokens>          Max context length (default: 4096)
-  --max-tokens <n>        Max generated tokens (default: 2048)
-  --temp <f32>            Sampling temperature, 0.0 = greedy (default: 0.0)
-  --top-p <f32>           Nucleus sampling threshold (default: 0.95)
-  --top-k <n>             Top-k sampling cap (default: 40)
-  --effort <level>        Reasoning effort: none|minimal|low|medium|high|max (default: none)
-  --raw                   Skip chat template (`run` only)
-";
+const HELP_TEXT: &str = concat!(
+    "inkwell ",
+    env!("CARGO_PKG_VERSION"),
+    " — local EXL3/GGUF inference engine for Inkling-2\n\
+\n\
+USAGE:\n\
+  inkwell serve [model] [OPTIONS]       Start OpenAI-compatible HTTP/SSE server (interactive picker if model omitted)\n\
+  inkwell chat  [model] [OPTIONS]       Interactive multi-turn terminal chat (interactive picker if model omitted)\n\
+  inkwell run   <model> -p <prompt>     One-shot streaming generation\n\
+  inkwell models                        List local EXL3 models and Hugging Face EXL3 presets\n\
+  inkwell update [--check|--rollback]   Update inkwell from GitHub Releases (SHA-256 verified)\n\
+  inkwell <model> --run                 Legacy benchmark harness\n\
+\n\
+SERVE OPTIONS:\n\
+  --host <addr>           Bind address (default: 127.0.0.1)\n\
+  --port <port>           Bind port (default: 8080)\n\
+  --ctx <tokens>          Max context length (default: 4096)\n\
+  --effort <level>        Default reasoning effort: none|minimal|low|medium|high|max (default: none)\n\
+\n\
+CHAT / RUN OPTIONS:\n\
+  -p, --prompt <text>     Prompt text (required for `run`)\n\
+  --system <text>         System prompt\n\
+  --ctx <tokens>          Max context length (default: 4096)\n\
+  --max-tokens <n>        Max generated tokens (default: 2048)\n\
+  --temp <f32>            Sampling temperature, 0.0 = greedy (default: 0.0)\n\
+  --top-p <f32>           Nucleus sampling threshold (default: 0.95)\n\
+  --top-k <n>             Top-k sampling cap (default: 40)\n\
+  --effort <level>        Reasoning effort: none|minimal|low|medium|high|max (default: none)\n\
+  --raw                   Skip chat template (`run` only)\n"
+);
 
 fn run_on_big_stack<F>(f: F) -> Result<(), String>
 where
