@@ -60,6 +60,9 @@ pub struct Tokenizer {
     eos_id: u32,
     special_tokens: Vec<(Arc<str>, u32)>,
     ignore_merges: bool,
+    /// Token IDs that exist only in HF `added_tokens` (not in `model.vocab`),
+    /// excluded from `ignore_merges` direct byte-mapped piece lookup.
+    added_only_ids: rustc_hash::FxHashSet<u32>,
 }
 
 fn meta_arr<'a>(g: &'a GgufFile, key: &'static str) -> Result<&'a [MetaValue], TokError> {
@@ -347,6 +350,7 @@ impl Tokenizer {
         extra_special_ids: &[u32],
         split_pattern: &str,
         ignore_merges: bool,
+        added_only_ids: rustc_hash::FxHashSet<u32>,
     ) -> Result<Self, TokError> {
         let (byte_to_char, char_to_byte) = byte_maps();
         let mut byte_token = [u32::MAX; 256];
@@ -389,6 +393,7 @@ impl Tokenizer {
             eos_id,
             special_tokens,
             ignore_merges,
+            added_only_ids,
         })
     }
 
@@ -472,7 +477,16 @@ impl Tokenizer {
             Some(MetaValue::U32(id)) => Some(*id),
             _ => None,
         };
-        Self::finalize(tokens, token_to_id, merge_ranks, eos_id, &[], GPT4O_PATTERN, false)
+        Self::finalize(
+            tokens,
+            token_to_id,
+            merge_ranks,
+            eos_id,
+            &[],
+            GPT4O_PATTERN,
+            false,
+            rustc_hash::FxHashSet::default(),
+        )
     }
 
     /// Build from a Hugging Face `tokenizer.json` (and optional sibling
@@ -527,6 +541,7 @@ impl Tokenizer {
             token_to_id.insert(tok, id);
         }
         let mut extra_special_ids = Vec::new();
+        let mut added_only_ids = rustc_hash::FxHashSet::default();
         for added in parsed.added_tokens {
             if added.lstrip || added.rstrip || added.single_word || added.normalized {
                 return Err(TokError::BadFormat(
@@ -536,6 +551,9 @@ impl Tokenizer {
             let idx = added.id as usize;
             if seen_id[idx] && tokens[idx].as_ref() != added.content.as_str() {
                 return Err(TokError::BadFormat("duplicate token id in added_tokens"));
+            }
+            if !seen_id[idx] {
+                added_only_ids.insert(added.id);
             }
             seen_id[idx] = true;
             if added.special {
@@ -598,6 +616,7 @@ impl Tokenizer {
             &extra_special_ids,
             &split_pattern,
             ignore_merges,
+            added_only_ids,
         )
     }
 
@@ -769,8 +788,10 @@ impl Tokenizer {
                 mapped.push(self.byte_to_char[usize::from(b)]);
             }
             if let Some(&id) = self.token_to_id.get(mapped.as_str()) {
-                out.push(id);
-                return;
+                if !self.added_only_ids.contains(&id) {
+                    out.push(id);
+                    return;
+                }
             }
         }
         if bytes.len() <= STACK {
