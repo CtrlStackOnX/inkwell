@@ -268,6 +268,7 @@ impl Engine {
     /// Load a model directory (EXL3 safetensors + `tokenizer.json` or GGUF sidecar) or standalone `.gguf`.
     pub fn load(model_path: &str, max_ctx: usize) -> Result<Self, String> {
         inkwell_run::prof::init();
+        inkwell_cuda::check_cuda_compat()?;
         let p = Path::new(model_path);
         let is_dir = p.is_dir();
         let (gg_opt, tokenizer, cfg) = if is_dir {

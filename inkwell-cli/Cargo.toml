@@ -19,6 +19,7 @@ inkwell-graph = { path = "../crates/inkwell-graph" }
 inkwell-spec = { path = "../crates/inkwell-spec" }
 inkwell-st = { path = "../crates/inkwell-st" }
 
+inkwell-cuda = { path = "../crates/inkwell-cuda" }
 inkwell-run = { path = "../crates/inkwell-run" }
 libc = "0.2"
 serde = { version = "1", features = ["derive"] }
