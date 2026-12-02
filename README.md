@@ -134,6 +134,12 @@ curl http://127.0.0.1:8080/v1/chat/completions \
 - `docs/` — Architecture and porting notes
 - `opt/` — Kernel microbenchmarks, optimization ledger, and measurement scripts
 
+## Credits & Acknowledgments
+
+- **LoopCD (Loop-wise Contrastive Decoding):** enabled by default (`adaptive`, optional via `--no-loopcd` / `--loopcd off` or `l` in the interactive model picker). Based on Weihao Liu, Huangjie Zheng, Tianrong Chen, Rohit Dilip, Richard He Bai, Yizhu Jiao, Yuyang Wang, and Ruixiang Zhang (Apple), *"Decoding Looped Transformers Better for (Almost) Free"* ([arXiv:2610.02185](https://arxiv.org/abs/2610.02185)). Our Inkling-2-Mini adaptive margin-gated rule (`w_eff = omega * (1 - (p1 - p2))`, `omega = 0.5`) and control/special-token protection design are credited to and modeled on **[oMLX](https://github.com/jundot/omlx)** ([jundot/omlx#5640](https://github.com/jundot/omlx/pull/5640), Apache-2.0).
+- **EXL3 / QTIP:** trellis quantization and Hadamard incoherence processing follow Tseng et al., *"QTIP: Quantization with Trellises and Incoherence Processing"* ([arXiv:2406.11235](https://arxiv.org/abs/2406.11235)) and the ExLlamaV3 format.
+- **ggml:** backend tensor runtime derived from [ggml-org/llama.cpp](https://github.com/ggml-org/llama.cpp) (MIT).
+
 ## License
 
 MIT — see [LICENSE](LICENSE).

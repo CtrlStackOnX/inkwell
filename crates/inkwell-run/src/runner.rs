@@ -115,14 +115,14 @@ fn loopcd_cfg(np: usize) -> LoopCdCfg {
     static CFG: std::sync::OnceLock<LoopCdCfg> = std::sync::OnceLock::new();
     let mut cfg = *CFG.get_or_init(|| {
         let mode_s = std::env::var("INKWELL_LOOPCD_MODE")
-            .unwrap_or_else(|_| "off".into())
+            .unwrap_or_else(|_| "adaptive".into())
             .trim()
             .to_ascii_lowercase();
         let mode = match mode_s.as_str() {
-            "" | "off" => LoopCdMode::Off,
+            "off" | "0" | "false" | "none" => LoopCdMode::Off,
             "hidden" => LoopCdMode::Hidden,
             "logits" => LoopCdMode::Logits,
-            "adaptive" => LoopCdMode::Adaptive,
+            "" | "adaptive" | "on" | "1" | "true" => LoopCdMode::Adaptive,
             other => panic!("unknown INKWELL_LOOPCD_MODE={other}; expected off|hidden|logits|adaptive"),
         };
         let omega_default = match mode {
