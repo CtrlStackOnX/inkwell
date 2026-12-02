@@ -265,7 +265,8 @@ impl KvQ {
         let pkv_idx_off = pkv_pat_off + pkv_pat_bytes;
         let pkv_npat_off = if pkv_enabled { (pkv_idx_off + pkv_idx_bytes + 255) & !255 } else { pkv_idx_off };
         let total = if pkv_enabled { (pkv_npat_off + pkv_npat_bytes + 255) & !255 } else { base_total };
-        let mf_tau_default = if cap >= 16384 { 5.0f32 } else { 0.0f32 };
+        // MF page attention is opt-in via INKWELL_KVQ_MF_TAU (> 0); default off preserves >=0.983 decode EAR.
+        let mf_tau_default = 0.0f32;
         let mf_enabled = std::env::var("INKWELL_KVQ_MF_TAU").ok()
             .and_then(|v| v.parse::<f32>().ok()).unwrap_or(mf_tau_default) > 0.0
             && !pkv_enabled && !is_swa && fmt == KvFormat::K8V4 && cap >= 4096;

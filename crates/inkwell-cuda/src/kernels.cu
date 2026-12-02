@@ -4456,7 +4456,7 @@ extern "C" int ink_launch_attn_kvq_dyn(const InkKvQSlot* slot, const int* pos, c
         }
     }
     if (use_gqa3 && slot->fmt == INK_KVQ_K8V4 && (chunk_len & 15) != 0) use_gqa3 = false;
-    if (g_mf_tau_cfg == -1e30f) g_mf_tau_cfg = inkwell_host_env_float("INKWELL_KVQ_MF_TAU", 5.0f);
+    if (g_mf_tau_cfg == -1e30f) g_mf_tau_cfg = inkwell_host_env_float("INKWELL_KVQ_MF_TAU", 0.0f);
     if (g_mf_delta_cfg == -1e30f) g_mf_delta_cfg = inkwell_host_env_float("INKWELL_KVQ_MF_DELTA", 0.0f);
     const float mf_tau = g_mf_tau_cfg;
     const float mf_delta = g_mf_delta_cfg;
