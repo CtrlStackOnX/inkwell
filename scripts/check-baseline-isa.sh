@@ -18,10 +18,14 @@ FAIL=0
 TMP_DIS="$(mktemp)"
 trap 'rm -f "$TMP_DIS"' EXIT INT TERM
 
-# Baseline x86-64 permits SSE/SSE2 only. Reject VEX/EVEX (v*), BMI1/2 (note:
-# tzcnt is excluded because its encoding F3 0F BC executes as `rep bsf` on
-# pre-BMI CPUs), FMA, SSSE3/SSE4.1/SSE4.2, lzcnt, popcnt, movbe, adcx/adox, rdseed.
-NON_BASELINE_RE='^(v[a-z][a-z0-9]*|pext|pdep|shlx|shrx|sarx|bzhi|mulx|rorx|andn|bextr|blsi|blsmsk|blsr|lzcnt|popcnt|crc32|pcmpestri|pcmpestrm|pcmpistri|pcmpistrm|movbe|adcx|adox|rdseed|pshufb|pblendw|pblendvb|blendps|blendpd|blendvps|blendvpd|pextrb|pextrd|pextrq|pinsrb|pinsrd|pinsrq|pmulld|pmuldq|pmovsx[a-z0-9]*|pmovzx[a-z0-9]*|ptest|roundps|roundpd|roundss|roundsd|dpps|dppd|mpsadbw|phminposuw|pabsb|pabsw|pabsd|palignr|phaddw|phaddd|phaddsw|phsubw|phsubd|phsubsw|pmaddubsw|pmulhrsw|psignb|psignw|psignd|movntdqa|extractps|insertps|packusdw|pcmpeqq|pcmpgtq|pmaxsb|pmaxsd|pmaxud|pmaxuw|pminsb|pminsd|pminud|pminuw)$'
+# Baseline x86-64 permits SSE/SSE2 only. Reject VEX/EVEX (v*), BMI1/2, FMA,
+# SSE3 (hadd/hsub/addsub/lddqu/mov*dup/fisttp), SSSE3/SSE4.1/SSE4.2, lzcnt,
+# popcnt, movbe, adcx/adox, rdseed.
+# Note: in the Rust binary only, `tzcnt` (F3 0F BC) is exempted because Rust's
+# baseline codegen emits it where `rep bsf` is valid; C/C++ shared libraries
+# (libggml*.so*) reject `tzcnt` as well.
+NON_BASELINE_RE='^(v[a-z][a-z0-9]*|pext|pdep|shlx|shrx|sarx|bzhi|mulx|rorx|andn|bextr|blsi|blsmsk|blsr|lzcnt|popcnt|crc32|pcmpestri|pcmpestrm|pcmpistri|pcmpistrm|movbe|adcx|adox|rdseed|addsubps|addsubpd|haddps|haddpd|hsubps|hsubpd|lddqu|movddup|movshdup|movsldup|fisttp|monitor|mwait|pshufb|pblendw|pblendvb|blendps|blendpd|blendvps|blendvpd|pextrb|pextrd|pextrq|pinsrb|pinsrd|pinsrq|pmulld|pmuldq|pmovsx[a-z0-9]*|pmovzx[a-z0-9]*|ptest|roundps|roundpd|roundss|roundsd|dpps|dppd|mpsadbw|phminposuw|pabsb|pabsw|pabsd|palignr|phaddw|phaddd|phaddsw|phsubw|phsubd|phsubsw|pmaddubsw|pmulhrsw|psignb|psignw|psignd|movntdqa|extractps|insertps|packusdw|pcmpeqq|pcmpgtq|pmaxsb|pmaxsd|pmaxud|pmaxuw|pminsb|pminsd|pminud|pminuw)$'
+LIB_NON_BASELINE_RE='^(tzcnt|v[a-z][a-z0-9]*|pext|pdep|shlx|shrx|sarx|bzhi|mulx|rorx|andn|bextr|blsi|blsmsk|blsr|lzcnt|popcnt|crc32|pcmpestri|pcmpestrm|pcmpistri|pcmpistrm|movbe|adcx|adox|rdseed|addsubps|addsubpd|haddps|haddpd|hsubps|hsubpd|lddqu|movddup|movshdup|movsldup|fisttp|monitor|mwait|pshufb|pblendw|pblendvb|blendps|blendpd|blendvps|blendvpd|pextrb|pextrd|pextrq|pinsrb|pinsrd|pinsrq|pmulld|pmuldq|pmovsx[a-z0-9]*|pmovzx[a-z0-9]*|ptest|roundps|roundpd|roundss|roundsd|dpps|dppd|mpsadbw|phminposuw|pabsb|pabsw|pabsd|palignr|phaddw|phaddd|phaddsw|phsubw|phsubd|phsubsw|pmaddubsw|pmulhrsw|psignb|psignw|psignd|movntdqa|extractps|insertps|packusdw|pcmpeqq|pcmpgtq|pmaxsb|pmaxsd|pmaxud|pmaxuw|pminsb|pminsd|pminud|pminuw)$'
 
 disassemble() {
   f="$1"
@@ -42,7 +46,7 @@ check_lib() {
     FAIL=1
     return 0
   fi
-  bad="$(awk -v re="$NON_BASELINE_RE" '
+  bad="$(awk -v re="$LIB_NON_BASELINE_RE" '
     /^[[:space:]]+[0-9a-f]+:/ {
       if ($2 ~ re) bad++
     }
