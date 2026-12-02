@@ -13,10 +13,17 @@ git checkout cbb1c1c50bba81929387dea473873d1df87a6212
 git am ../patches/000[1-8]-*.patch
 git apply ../patches/0009-uncommitted-ggml-cuda.patch
 
-# Set CMAKE_CUDA_ARCHITECTURES to your GPU(s), e.g. "61;75;80;86;89;90"
+# Set CMAKE_CUDA_ARCHITECTURES to your GPU(s), e.g. "60;61;75;80;86;89;90"
+# Disable host-native / x86-64-v3 ISA flags so libggml-cpu.so stays baseline x86-64
+# (prevents SIGILL on CPUs without AVX/AVX2/FMA/BMI2; GPU inference is unaffected).
+# Set $ORIGIN RPATH so packaged libraries find sibling libs without LD_LIBRARY_PATH.
 cmake -B build-inkwell-dp4a -DCMAKE_BUILD_TYPE=Release -DGGML_CUDA=ON \
-  -DCMAKE_CUDA_ARCHITECTURES="61;75;80;86;89;90" \
-  -DGGML_CUDA_FA=ON -DGGML_CUDA_GRAPHS=ON
+  -DCMAKE_CUDA_ARCHITECTURES="60;61;75;80;86;89;90" \
+  -DGGML_CUDA_FA=ON -DGGML_CUDA_GRAPHS=ON \
+  -DGGML_NATIVE=OFF -DGGML_SSE42=OFF -DGGML_F16C=OFF -DGGML_FMA=OFF \
+  -DGGML_BMI2=OFF -DGGML_AVX=OFF -DGGML_AVX2=OFF \
+  -DCMAKE_BUILD_RPATH='$ORIGIN' -DCMAKE_INSTALL_RPATH='$ORIGIN' \
+  -DCMAKE_BUILD_WITH_INSTALL_RPATH=ON
 cmake --build build-inkwell-dp4a -j --target ggml ggml-base ggml-cuda ggml-cpu
 ```
 

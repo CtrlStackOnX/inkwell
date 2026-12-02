@@ -260,8 +260,12 @@ fn insert_topk(cand: &mut Vec<(u32, f32)>, i: usize, l: f32) {
 
 fn scan_topk(logits: &[f32], start: usize, cand: &mut Vec<(u32, f32)>) {
     #[cfg(target_arch = "x86_64")]
-    if avx2() && !cand[cand.len() - 1].1.is_nan() {
-        unsafe { scan_topk_avx2(logits, start, cand) };
+    if !cand[cand.len() - 1].1.is_nan() {
+        if avx2() {
+            unsafe { scan_topk_avx2(logits, start, cand) };
+            return;
+        }
+        unsafe { scan_topk_sse2(logits, start, cand) };
         return;
     }
     scan_topk_scalar(logits, start, cand);
@@ -290,7 +294,7 @@ fn avx2() -> bool {
 #[target_feature(enable = "avx2")]
 unsafe fn scan_topk_avx2(logits: &[f32], start: usize, cand: &mut Vec<(u32, f32)>) {
     use core::arch::x86_64::{
-        _mm256_cmp_ps, _mm256_loadu_ps, _mm256_movemask_ps, _mm256_set1_ps, _CMP_GT_OQ,
+        _mm256_cmp_ps, _mm256_loadu_ps, _mm256_movemask_ps, _mm256_set1_ps, _CMP_GE_OQ, _CMP_GT_OQ,
         _CMP_UNORD_Q,
     };
     let mut cutoff = cand[cand.len() - 1].1;
@@ -298,7 +302,11 @@ unsafe fn scan_topk_avx2(logits: &[f32], start: usize, cand: &mut Vec<(u32, f32)
     let mut i = start;
     while i + 8 <= logits.len() {
         let v = unsafe { _mm256_loadu_ps(logits.as_ptr().add(i)) };
-        let gt = _mm256_movemask_ps(_mm256_cmp_ps(v, thresh, _CMP_GT_OQ));
+        let gt = if cutoff.to_bits() == (-0.0f32).to_bits() {
+            _mm256_movemask_ps(_mm256_cmp_ps(v, thresh, _CMP_GE_OQ))
+        } else {
+            _mm256_movemask_ps(_mm256_cmp_ps(v, thresh, _CMP_GT_OQ))
+        };
         let unord = _mm256_movemask_ps(_mm256_cmp_ps(v, v, _CMP_UNORD_Q));
         if unord != 0 {
             // NaNs are rare and not ordered IEEE values, but total_cmp admits
@@ -318,7 +326,7 @@ unsafe fn scan_topk_avx2(logits: &[f32], start: usize, cand: &mut Vec<(u32, f32)
                 bits &= bits - 1;
                 let j = i + lane;
                 let l = logits[j];
-                if l > cutoff {
+                if better_total(l, cutoff) {
                     insert_topk(cand, j, l);
                     cutoff = cand[cand.len() - 1].1;
                 }
@@ -337,13 +345,74 @@ unsafe fn scan_topk_avx2(logits: &[f32], start: usize, cand: &mut Vec<(u32, f32)
     }
 }
 
+/// Baseline x86-64 SSE2 top-k scan (4 logits/iter) for CPUs without AVX2.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "sse2")]
+unsafe fn scan_topk_sse2(logits: &[f32], start: usize, cand: &mut Vec<(u32, f32)>) {
+    use core::arch::x86_64::{
+        _mm_cmpge_ps, _mm_cmpgt_ps, _mm_cmpunord_ps, _mm_loadu_ps, _mm_movemask_ps, _mm_set1_ps,
+    };
+    let mut cutoff = cand[cand.len() - 1].1;
+    let mut thresh = _mm_set1_ps(cutoff);
+    let mut i = start;
+    while i + 4 <= logits.len() {
+        let v = unsafe { _mm_loadu_ps(logits.as_ptr().add(i)) };
+        let gt = if cutoff.to_bits() == (-0.0f32).to_bits() {
+            _mm_movemask_ps(_mm_cmpge_ps(v, thresh))
+        } else {
+            _mm_movemask_ps(_mm_cmpgt_ps(v, thresh))
+        };
+        let unord = _mm_movemask_ps(_mm_cmpunord_ps(v, v));
+        if unord != 0 {
+            for lane in 0..4 {
+                let j = i + lane;
+                let l = logits[j];
+                if better_total(l, cutoff) {
+                    insert_topk(cand, j, l);
+                    cutoff = cand[cand.len() - 1].1;
+                }
+            }
+        } else if gt != 0 {
+            let mut bits = gt;
+            while bits != 0 {
+                let lane = bits.trailing_zeros() as usize;
+                bits &= bits - 1;
+                let j = i + lane;
+                let l = logits[j];
+                if better_total(l, cutoff) {
+                    insert_topk(cand, j, l);
+                    cutoff = cand[cand.len() - 1].1;
+                }
+            }
+        }
+        thresh = _mm_set1_ps(cutoff);
+        i += 4;
+    }
+    while i < logits.len() {
+        let l = logits[i];
+        if better_total(l, cutoff) {
+            insert_topk(cand, i, l);
+            cutoff = cand[cand.len() - 1].1;
+        }
+        i += 1;
+    }
+}
+
 fn argmax(logits: &[f32]) -> usize {
     #[cfg(target_arch = "x86_64")]
-    if avx2() && logits.len() >= 8 {
-        if logits[0].is_nan() {
-            return 0;
+    {
+        if avx2() && logits.len() >= 8 {
+            if logits[0].is_nan() {
+                return 0;
+            }
+            return unsafe { argmax_avx2(logits) };
         }
-        return unsafe { argmax_avx2(logits) };
+        if logits.len() >= 4 {
+            if logits[0].is_nan() {
+                return 0;
+            }
+            return unsafe { argmax_sse2(logits) };
+        }
     }
     argmax_scalar(logits)
 }
@@ -397,6 +466,57 @@ unsafe fn argmax_avx2(logits: &[f32]) -> usize {
     let mut bi = idxs[0] as usize;
     let mut bv = vals[0];
     for lane in 1..8 {
+        let (v, x) = (vals[lane], idxs[lane] as usize);
+        if v > bv || (v == bv && x < bi) {
+            bv = v;
+            bi = x;
+        }
+    }
+    while i < logits.len() {
+        if logits[i] > bv {
+            bv = logits[i];
+            bi = i;
+        }
+        i += 1;
+    }
+    bi
+}
+
+/// Baseline x86-64 SSE2 lane-parallel argmax (4 logits/iter) for CPUs without AVX2.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "sse2")]
+unsafe fn argmax_sse2(logits: &[f32]) -> usize {
+    use core::arch::x86_64::{
+        _mm_add_epi32, _mm_and_ps, _mm_and_si128, _mm_andnot_ps, _mm_andnot_si128,
+        _mm_castps_si128, _mm_cmpgt_ps, _mm_cmpunord_ps, _mm_loadu_ps, _mm_or_ps, _mm_or_si128,
+        _mm_set1_epi32, _mm_set1_ps, _mm_setr_epi32, _mm_storeu_ps, _mm_storeu_si128,
+    };
+    let mut bestv = unsafe { _mm_loadu_ps(logits.as_ptr()) };
+    let unord = _mm_cmpunord_ps(bestv, bestv);
+    let ninf = _mm_set1_ps(f32::NEG_INFINITY);
+    bestv = _mm_or_ps(_mm_and_ps(unord, ninf), _mm_andnot_ps(unord, bestv));
+    let step = _mm_set1_epi32(4);
+    let mut curi = _mm_add_epi32(_mm_setr_epi32(0, 1, 2, 3), step);
+    let mut besti = _mm_setr_epi32(0, 1, 2, 3);
+    let mut i = 4usize;
+    while i + 4 <= logits.len() {
+        let v = unsafe { _mm_loadu_ps(logits.as_ptr().add(i)) };
+        let mask = _mm_cmpgt_ps(v, bestv);
+        bestv = _mm_or_ps(_mm_and_ps(mask, v), _mm_andnot_ps(mask, bestv));
+        let imask = _mm_castps_si128(mask);
+        besti = _mm_or_si128(_mm_and_si128(imask, curi), _mm_andnot_si128(imask, besti));
+        curi = _mm_add_epi32(curi, step);
+        i += 4;
+    }
+    let mut vals = [0f32; 4];
+    let mut idxs = [0i32; 4];
+    unsafe {
+        _mm_storeu_ps(vals.as_mut_ptr(), bestv);
+        _mm_storeu_si128(idxs.as_mut_ptr().cast(), besti);
+    }
+    let mut bi = idxs[0] as usize;
+    let mut bv = vals[0];
+    for lane in 1..4 {
         let (v, x) = (vals[lane], idxs[lane] as usize);
         if v > bv || (v == bv && x < bi) {
             bv = v;
@@ -483,6 +603,75 @@ mod tests {
                 all.sort_unstable_by(desc_cmp);
                 all.truncate(k.min(n));
                 assert_eq!(got, all);
+            }
+        }
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn sse2_argmax_matches_scalar_on_finite_ties_and_nans() {
+        for n in [4usize, 5, 8, 15, 31, 32, 257] {
+            let mut logits = test_logits(n);
+            assert_eq!(unsafe { argmax_sse2(&logits) }, argmax_scalar(&logits));
+            // Ties: first occurrence must win
+            if n >= 6 {
+                logits[2] = 99.0;
+                logits[5] = 99.0;
+                assert_eq!(unsafe { argmax_sse2(&logits) }, 2);
+            }
+            // NaN in non-zero lane must not poison lane
+            logits[1] = f32::NAN;
+            assert_eq!(unsafe { argmax_sse2(&logits) }, argmax_scalar(&logits));
+        }
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn sse2_top_k_matches_scalar() {
+        for n in [17usize, 128, 1027] {
+            let mut logits = test_logits(n);
+            logits[n / 2] = f32::NAN;
+            for k in [1usize, 3, 40] {
+                let k = k.min(n);
+                let mut cand_sse2: Vec<(u32, f32)> = logits[..k]
+                    .iter()
+                    .enumerate()
+                    .map(|(i, &l)| (i as u32, l))
+                    .collect();
+                cand_sse2.sort_unstable_by(desc_cmp);
+                let mut cand_scalar = cand_sse2.clone();
+                unsafe { scan_topk_sse2(&logits, k, &mut cand_sse2) };
+                scan_topk_scalar(&logits, k, &mut cand_scalar);
+                assert_eq!(cand_sse2.len(), cand_scalar.len());
+                for (a, b) in cand_sse2.iter().zip(cand_scalar.iter()) {
+                    assert_eq!(a.0, b.0);
+                    assert_eq!(a.1.to_bits(), b.1.to_bits());
+                }
+            }
+        }
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn signed_zero_top_k_matches_scalar_in_sse2_and_avx2() {
+        // Both full-vector and tail positions for +0.0 beating -0.0
+        for logits in [
+            vec![-0.0f32, 0.0, -1.0, -2.0, -3.0],
+            vec![-0.0f32, -1.0, -2.0, -3.0, -4.0, -5.0, -6.0, 0.0, -7.0],
+        ] {
+            let mut cand_scalar = vec![(0u32, logits[0])];
+            scan_topk_scalar(&logits, 1, &mut cand_scalar);
+
+            let mut cand_sse2 = vec![(0u32, logits[0])];
+            unsafe { scan_topk_sse2(&logits, 1, &mut cand_sse2) };
+            assert_eq!(cand_sse2[0].0, cand_scalar[0].0);
+            assert_eq!(cand_sse2[0].1.to_bits(), cand_scalar[0].1.to_bits());
+
+            if avx2() {
+                let mut cand_avx2 = vec![(0u32, logits[0])];
+                unsafe { scan_topk_avx2(&logits, 1, &mut cand_avx2) };
+                assert_eq!(cand_avx2[0].0, cand_scalar[0].0);
+                assert_eq!(cand_avx2[0].1.to_bits(), cand_scalar[0].1.to_bits());
             }
         }
     }

@@ -175,47 +175,151 @@ pub struct Engine {
     cached_ids: Vec<u32>,
 }
 
+const LEGACY_GGUF_SIDECAR: &str = "Inkling-2-Mini-UD-IQ2_XXS.gguf";
+
+/// Ordered automatic tokenizer candidates for an EXL3 model directory.
+fn auto_tokenizer_candidates(dir: &Path) -> Vec<std::path::PathBuf> {
+    let home = std::env::var("HOME").unwrap_or_else(|_| ".".to_owned());
+    let home_dir = Path::new(&home).join("models/inkling");
+    let mut out = vec![
+        dir.join("tokenizer.json"),
+        dir.join(LEGACY_GGUF_SIDECAR),
+        home_dir.join("tokenizer.json"),
+        home_dir.join(LEGACY_GGUF_SIDECAR),
+    ];
+    out.dedup();
+    out
+}
+
+/// Returns true if an EXL3 model directory has a discoverable tokenizer source
+/// (matching [`load_tokenizer_for_dir`]: explicit `INKWELL_TOK_GGUF` override if set,
+/// or any existing automatic candidate in the dir or `~/models/inkling`).
+#[must_use]
+pub fn dir_has_tokenizer(dir: &Path) -> bool {
+    if let Ok(env_path) = std::env::var("INKWELL_TOK_GGUF") {
+        if !env_path.trim().is_empty() {
+            return Path::new(&env_path).is_file();
+        }
+    }
+    auto_tokenizer_candidates(dir).iter().any(|p| p.is_file())
+}
+
+fn load_tokenizer_from_path(path: &Path) -> Result<Tokenizer, String> {
+    if path
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("json"))
+    {
+        let _g = inkwell_run::prof::guard("tokenizer");
+        return Tokenizer::from_hf_json(path)
+            .map_err(|e| format!("failed to load tokenizer from {}: {e}", path.display()));
+    }
+    let gg = {
+        let _g = inkwell_run::prof::guard("gguf_open");
+        GgufFile::open(path)
+            .map_err(|e| format!("failed to open tokenizer GGUF {}: {e}", path.display()))?
+    };
+    let _g = inkwell_run::prof::guard("tokenizer");
+    Tokenizer::from_gguf(&gg)
+        .map_err(|e| format!("failed to load tokenizer from {}: {e}", path.display()))
+}
+
+/// Load a tokenizer for an EXL3 model directory.
+///
+/// Lookup order:
+/// 1. `INKWELL_TOK_GGUF` environment variable (strict override; supports `.json` or `.gguf`)
+/// 2. `<dir>/tokenizer.json` (bundled with Hugging Face EXL3 repos)
+/// 3. `<dir>/Inkling-2-Mini-UD-IQ2_XXS.gguf` (legacy GGUF sidecar)
+/// 4. `~/models/inkling/tokenizer.json` or `~/models/inkling/Inkling-2-Mini-UD-IQ2_XXS.gguf`
+pub fn load_tokenizer_for_dir(dir: &Path) -> Result<Tokenizer, String> {
+    load_tokenizer_for_dir_with_limit(dir, Some(InklingConfig::rexl3().vocab_unpadded))
+}
+
+fn load_tokenizer_for_dir_with_limit(dir: &Path, max_vocab: Option<u32>) -> Result<Tokenizer, String> {
+    let validate_vocab = |path: &Path, tok: Tokenizer| -> Result<Tokenizer, String> {
+        if let Some(limit) = max_vocab {
+            if tok.n_tokens() > limit {
+                return Err(format!(
+                    "tokenizer {} vocabulary size ({}) exceeds model embedding table ({limit})",
+                    path.display(),
+                    tok.n_tokens(),
+                ));
+            }
+        }
+        Ok(tok)
+    };
+
+    if let Ok(env_path) = std::env::var("INKWELL_TOK_GGUF") {
+        if !env_path.trim().is_empty() {
+            let p = Path::new(&env_path);
+            if !p.is_file() {
+                return Err(format!(
+                    "INKWELL_TOK_GGUF points to missing file: {}",
+                    p.display()
+                ));
+            }
+            return load_tokenizer_from_path(p).and_then(|tok| validate_vocab(p, tok));
+        }
+    }
+
+    let mut errors = Vec::new();
+    for cand in auto_tokenizer_candidates(dir) {
+        if cand.is_file() {
+            match load_tokenizer_from_path(&cand).and_then(|tok| validate_vocab(&cand, tok)) {
+                Ok(tok) => return Ok(tok),
+                Err(e) => errors.push(e),
+            }
+        }
+    }
+
+    let local_json = dir.join("tokenizer.json");
+    let local_gguf = dir.join(LEGACY_GGUF_SIDECAR);
+    let mut msg = format!(
+        "no usable tokenizer found for EXL3 model directory {}.\n\
+         Expected one of:\n\
+         - {} (recommended; included in Hugging Face EXL3 repos)\n\
+         - {} (legacy GGUF sidecar)\n\
+         - INKWELL_TOK_GGUF=/path/to/tokenizer.json (or .gguf)",
+        dir.display(),
+        local_json.display(),
+        local_gguf.display(),
+    );
+    if !errors.is_empty() {
+        msg.push_str("\nAttempted sources failed:");
+        for err in errors {
+            msg.push_str("\n  - ");
+            msg.push_str(&err);
+        }
+    }
+    Err(msg)
+}
+
 impl Engine {
-    /// Load a model directory (EXL3 safetensors + GGUF tokenizer sidecar) or standalone `.gguf`.
+    /// Load a model directory (EXL3 safetensors + `tokenizer.json` or GGUF sidecar) or standalone `.gguf`.
     pub fn load(model_path: &str, max_ctx: usize) -> Result<Self, String> {
         inkwell_run::prof::init();
+        inkwell_cuda::check_cuda_compat()?;
         let p = Path::new(model_path);
         let is_dir = p.is_dir();
-        let gguf_path = if is_dir {
-            if let Ok(env_gg) = std::env::var("INKWELL_TOK_GGUF") {
-                env_gg
-            } else {
-                let local_gg = format!("{model_path}/Inkling-2-Mini-UD-IQ2_XXS.gguf");
-                if Path::new(&local_gg).is_file() {
-                    local_gg
-                } else {
-                    let home = std::env::var("HOME").unwrap_or_else(|_| ".".to_owned());
-                    let fallback = format!("{home}/models/inkling/Inkling-2-Mini-UD-IQ2_XXS.gguf");
-                    if Path::new(&fallback).is_file() {
-                        fallback
-                    } else {
-                        local_gg
-                    }
-                }
-            }
+        let (gg_opt, tokenizer, cfg) = if is_dir {
+            let cfg = InklingConfig::rexl3();
+            let tokenizer = load_tokenizer_for_dir_with_limit(p, Some(cfg.vocab_unpadded))?;
+            inkwell_run::prof::mark("tokenizer_done");
+            (None, tokenizer, cfg)
         } else {
-            model_path.to_owned()
-        };
-        let gg = {
-            let _g = inkwell_run::prof::guard("gguf_open");
-            GgufFile::open(&gguf_path)
-                .map_err(|e| format!("failed to open GGUF {gguf_path}: {e}"))?
-        };
-        let tokenizer = {
-            let _g = inkwell_run::prof::guard("tokenizer");
-            Tokenizer::from_gguf(&gg).map_err(|e| format!("failed to load tokenizer: {e}"))?
-        };
-        inkwell_run::prof::mark("tokenizer_done");
-        let cfg = if is_dir {
-            InklingConfig::rexl3()
-        } else {
-            InklingConfig::from_gguf(&gg)
-                .map_err(|e| format!("invalid GGUF config: {e}"))?
+            let gg = {
+                let _g = inkwell_run::prof::guard("gguf_open");
+                GgufFile::open(model_path)
+                    .map_err(|e| format!("failed to open GGUF {model_path}: {e}"))?
+            };
+            let tokenizer = {
+                let _g = inkwell_run::prof::guard("tokenizer");
+                Tokenizer::from_gguf(&gg).map_err(|e| format!("failed to load tokenizer: {e}"))?
+            };
+            inkwell_run::prof::mark("tokenizer_done");
+            let cfg = InklingConfig::from_gguf(&gg)
+                .map_err(|e| format!("invalid GGUF config: {e}"))?;
+            (Some(gg), tokenizer, cfg)
         };
         let model_id = p
             .file_name()
@@ -223,6 +327,14 @@ impl Engine {
             .filter(|s| !s.is_empty())
             .unwrap_or("inkling-2-mini")
             .to_owned();
+
+        if tokenizer.n_tokens() > cfg.vocab_unpadded {
+            return Err(format!(
+                "tokenizer vocabulary size ({}) exceeds model embedding table ({})",
+                tokenizer.n_tokens(),
+                cfg.vocab_unpadded
+            ));
+        }
 
         let max_ctx_i64 = i64::try_from(max_ctx).map_err(|_| "max_ctx overflow".to_owned())?;
         let runner = if is_dir {
@@ -234,7 +346,8 @@ impl Engine {
             inkwell_run::prof::mark("strepo_done");
             Runner::load_st(&repo, &cfg, max_ctx_i64)
         } else {
-            Runner::load(&gg, &cfg, max_ctx_i64)
+            let gg = gg_opt.as_ref().expect("standalone gguf loaded");
+            Runner::load(gg, &cfg, max_ctx_i64)
         };
 
         inkwell_run::prof::mark("engine_ready");
@@ -496,5 +609,22 @@ mod tests {
     fn no_stop_string_keeps_streaming() {
         let tail = "abcdef";
         assert_eq!(stop_prefix_len(tail, "def", &["STOP".to_owned()]), None);
+    }
+
+    #[test]
+    fn missing_tokenizer_error_names_expected_files_and_env() {
+        let dir = std::path::Path::new("/nonexistent-inkwell-test-dir-for-tok");
+        if std::env::var_os("INKWELL_TOK_GGUF").is_none()
+            && !std::path::Path::new(&format!(
+                "{}/models/inkling/Inkling-2-Mini-UD-IQ2_XXS.gguf",
+                std::env::var("HOME").unwrap_or_default()
+            ))
+            .is_file()
+        {
+            let err = super::load_tokenizer_for_dir(dir).expect_err("missing tokenizer");
+            assert!(err.contains("tokenizer.json"), "err={err}");
+            assert!(err.contains("Inkling-2-Mini-UD-IQ2_XXS.gguf"), "err={err}");
+            assert!(err.contains("INKWELL_TOK_GGUF"), "err={err}");
+        }
     }
 }

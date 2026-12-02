@@ -65,6 +65,8 @@ pub struct LocalModel {
     pub index_sha256: String,
     /// Matched curated preset (when SHA-256 matches).
     pub matched_preset: Option<&'static HfPreset>,
+    /// True when a tokenizer source (`tokenizer.json`, GGUF sidecar, or `INKWELL_TOK_GGUF`) is available.
+    pub has_tokenizer: bool,
 }
 
 /// Root directory where local models live (`$INKWELL_MODELS_DIR` or `~/models`).
@@ -191,12 +193,14 @@ pub fn discover_local_exl3() -> Vec<LocalModel> {
                 .to_owned();
             let sha = index_sha256(&p);
             let matched_preset = EXL3_PRESETS.iter().find(|pr| pr.index_sha256 == sha);
+            let has_tokenizer = crate::engine::dir_has_tokenizer(&p);
             found.push(LocalModel {
                 name,
                 size_bytes: safetensors_size(&p),
                 path: p,
                 index_sha256: sha,
                 matched_preset,
+                has_tokenizer,
             });
         }
     }
@@ -247,12 +251,19 @@ fn render_catalog(local: &[LocalModel], available: &[&HfPreset], vision_enabled:
             color(tty, RESET)
         );
     } else {
+        let mut any_missing_tok = false;
         for (i, m) in local.iter().enumerate() {
             let tag = m
                 .matched_preset
                 .map_or("EXL3", |p| p.detail.split(" · ").next().unwrap_or("EXL3"));
+            let tok_warn = if m.has_tokenizer {
+                String::new()
+            } else {
+                any_missing_tok = true;
+                format!("  {}[no tokenizer]{}", color(tty, YELLOW), color(tty, RESET))
+            };
             println!(
-                "  {}[{}]{} {:<30} {}{} · {} · {}{}  {v_tag}",
+                "  {}[{}]{} {:<30} {}{} · {} · {}{}  {v_tag}{tok_warn}",
                 color(tty, GREEN),
                 i + 1,
                 color(tty, RESET),
@@ -261,6 +272,13 @@ fn render_catalog(local: &[LocalModel], available: &[&HfPreset], vision_enabled:
                 tag,
                 format_gib(m.size_bytes),
                 m.path.display(),
+                color(tty, RESET)
+            );
+        }
+        if any_missing_tok {
+            println!(
+                "  {}note:{} directories marked [no tokenizer] need tokenizer.json (or set INKWELL_TOK_GGUF).",
+                color(tty, YELLOW),
                 color(tty, RESET)
             );
         }
@@ -429,5 +447,67 @@ pub fn select_or_download_model() -> Result<ModelChoice, String> {
             path,
             vision_enabled,
         });
+    }
+}
+
+/// Resolve a CLI model specifier: if `spec` already exists on disk, return it
+/// unchanged; otherwise match a registered local EXL3 model by directory name,
+/// preset slug, or Hugging Face repo ID under `models_dir()`.
+#[must_use]
+pub fn resolve_model_spec(spec: &str) -> String {
+    resolve_model_spec_in(spec, &discover_local_exl3())
+}
+
+fn resolve_model_spec_in(spec: &str, local: &[LocalModel]) -> String {
+    if Path::new(spec).exists() {
+        return spec.to_owned();
+    }
+    if let Some(m) = local.iter().find(|m| m.name == spec) {
+        return m.path.to_string_lossy().into_owned();
+    }
+    if let Some(m) = local
+        .iter()
+        .find(|m| m.matched_preset.is_some_and(|p| p.slug == spec || p.repo_id == spec))
+    {
+        return m.path.to_string_lossy().into_owned();
+    }
+    spec.to_owned()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn fake_local() -> Vec<LocalModel> {
+        vec![LocalModel {
+            name: "inkling-2-mini-exl3-2.26bpw".to_owned(),
+            path: PathBuf::from("/home/user/models/inkling-2-mini-exl3-2.26bpw"),
+            size_bytes: 8_000_000_000,
+            index_sha256: EXL3_PRESETS[0].index_sha256.to_owned(),
+            matched_preset: Some(&EXL3_PRESETS[0]),
+            has_tokenizer: true,
+        }]
+    }
+
+    #[test]
+    fn resolves_registered_name_and_repo_id() {
+        let local = fake_local();
+        assert_eq!(
+            resolve_model_spec_in("inkling-2-mini-exl3-2.26bpw", &local),
+            "/home/user/models/inkling-2-mini-exl3-2.26bpw"
+        );
+        assert_eq!(
+            resolve_model_spec_in("vcruz305/Inkling-2-Mini-SAGE-REXL3-2.26bpw", &local),
+            "/home/user/models/inkling-2-mini-exl3-2.26bpw"
+        );
+    }
+
+    #[test]
+    fn passes_through_unknown_spec() {
+        let local = fake_local();
+        assert_eq!(
+            resolve_model_spec_in("nonexistent-model-name", &local),
+            "nonexistent-model-name"
+        );
     }
 }

@@ -69,7 +69,11 @@ git checkout cbb1c1c50bba81929387dea473873d1df87a6212
 git am ../patches/000[1-8]-*.patch
 git apply ../patches/0009-uncommitted-ggml-cuda.patch
 cmake -B build-inkwell-dp4a -DCMAKE_BUILD_TYPE=Release -DGGML_CUDA=ON \
-  -DCMAKE_CUDA_ARCHITECTURES="60;61;75;80;86;89;90" -DGGML_CUDA_FA=ON -DGGML_CUDA_GRAPHS=ON
+  -DCMAKE_CUDA_ARCHITECTURES="60;61;75;80;86;89;90" -DGGML_CUDA_FA=ON -DGGML_CUDA_GRAPHS=ON \
+  -DGGML_NATIVE=OFF -DGGML_SSE42=OFF -DGGML_F16C=OFF -DGGML_FMA=OFF \
+  -DGGML_BMI2=OFF -DGGML_AVX=OFF -DGGML_AVX2=OFF \
+  -DCMAKE_BUILD_RPATH='$ORIGIN' -DCMAKE_INSTALL_RPATH='$ORIGIN' \
+  -DCMAKE_BUILD_WITH_INSTALL_RPATH=ON
 cmake --build build-inkwell-dp4a -j --target ggml ggml-base ggml-cuda ggml-cpu
 cd ../../..
 ```

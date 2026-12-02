@@ -22,6 +22,9 @@ extern "C" {
 
     fn cudaMalloc(p: *mut *mut c_void, bytes: usize) -> i32;
     fn cudaGetDeviceCount(c: *mut i32) -> i32;
+    fn cudaDriverGetVersion(driver_version: *mut i32) -> i32;
+    fn cudaRuntimeGetVersion(runtime_version: *mut i32) -> i32;
+    fn cudaGetErrorString(error: i32) -> *const std::ffi::c_char;
     fn cudaFree(p: *mut c_void) -> i32;
     fn cudaMemcpy(dst: *mut c_void, src: *const c_void, bytes: usize, kind: i32) -> i32;
     fn cudaMemcpyAsync(dst: *mut c_void, src: *const c_void, bytes: usize, kind: i32, stream: *mut c_void) -> i32;
@@ -174,6 +177,88 @@ pub fn device_count() -> i32 {
     let mut c = 0;
     unsafe { cudaGetDeviceCount(&raw mut c) };
     c
+}
+
+fn fmt_cuda_ver(v: i32) -> String {
+    format!("{}.{}", v / 1000, (v % 1000) / 10)
+}
+
+fn cuda_err_str(code: i32) -> String {
+    let p = unsafe { cudaGetErrorString(code) };
+    if p.is_null() {
+        return format!("CUDA error {code}");
+    }
+    unsafe { std::ffi::CStr::from_ptr(p) }
+        .to_string_lossy()
+        .into_owned()
+}
+
+/// Validate that a compatible NVIDIA CUDA driver, CUDA runtime, and `sm_60+`
+/// GPU are available before loading model weights.
+///
+/// # Errors
+/// Returns a user-facing diagnostic naming the driver/runtime version mismatch,
+/// missing GPU, or unsupported GPU compute capability.
+pub fn check_cuda_compat() -> Result<(), String> {
+    let mut drv = 0i32;
+    let mut rt = 0i32;
+    let drv_rc = unsafe { cudaDriverGetVersion(&raw mut drv) };
+    let rt_rc = unsafe { cudaRuntimeGetVersion(&raw mut rt) };
+    if drv_rc != 0 || drv == 0 {
+        return Err(
+            "no NVIDIA CUDA driver detected (libcuda / nvidia kernel module not loaded). \
+             Install an NVIDIA Linux driver supporting CUDA 12 (R525+)."
+                .to_owned(),
+        );
+    }
+    // CUDA 12+ supports minor-version compatibility (e.g. driver 12.2 running a
+    // 12.9 runtime), so only fail early on a major-version mismatch and let
+    // CUDA runtime initialization decide minor-version compatibility.
+    if rt_rc == 0 && rt > 0 && (drv / 1000) < (rt / 1000) {
+        return Err(format!(
+            "NVIDIA driver supports CUDA {}, but inkwell requires a CUDA {} driver. \
+             Update your NVIDIA driver (R525+ for CUDA 12).",
+            fmt_cuda_ver(drv),
+            fmt_cuda_ver(rt),
+        ));
+    }
+
+    let mut count = 0i32;
+    let rc = unsafe { cudaGetDeviceCount(&raw mut count) };
+    if rc != 0 {
+        return Err(format!(
+            "CUDA initialization failed: {} (code {rc}; driver CUDA {}, runtime CUDA {}).",
+            cuda_err_str(rc),
+            fmt_cuda_ver(drv),
+            fmt_cuda_ver(rt),
+        ));
+    }
+    if count <= 0 {
+        return Err("no CUDA-capable NVIDIA GPU detected.".to_owned());
+    }
+
+    if let Some((major, minor, name)) = device_info() {
+        let sm = (major as u32) * 10 + (minor as u32);
+        let compiled = option_env!("INKWELL_COMPILED_ARCHS").unwrap_or("60,61,75,80,86,89,90");
+        let archs: Vec<u32> = compiled
+            .split(',')
+            .filter_map(|s| s.trim().parse::<u32>().ok())
+            .collect();
+        let max_ptx: u32 = option_env!("INKWELL_COMPILED_PTX")
+            .and_then(|s| s.parse().ok())
+            .unwrap_or_else(|| archs.iter().copied().max().unwrap_or(61).max(61));
+        // CUDA CUBINs are binary-compatible with same-major GPUs of equal or
+        // higher minor compute capability (e.g. sm_86 runs on sm_87), and the
+        // emitted PTX target (`max_ptx`) JITs forward to any GPU with sm >= max_ptx.
+        let has_compat_cubin = archs.iter().any(|&a| a / 10 == sm / 10 && a <= sm);
+        let supported = has_compat_cubin || sm >= max_ptx;
+        if !supported {
+            return Err(format!(
+                "unsupported GPU {name} (sm_{major}{minor}): this inkwell build targets sm_{{{compiled}}} and sm_{max_ptx}+ PTX."
+            ));
+        }
+    }
+    Ok(())
 }
 
 /// `rms_norm(x)*w` (w optional); x and y may alias.
