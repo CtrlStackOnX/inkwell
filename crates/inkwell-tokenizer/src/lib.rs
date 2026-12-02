@@ -145,11 +145,21 @@ fn parse_merge_chunk(
     Ok(entries)
 }
 
+/// Upper bound on Hugging Face `tokenizer.json` vocabulary table size so a
+/// single malformed token ID cannot trigger a multi-gigabyte allocation.
+const MAX_HF_VOCAB_SIZE: usize = 1_048_576;
+
 #[derive(Deserialize)]
 struct HfTokenizerJson {
     model: HfModel,
     #[serde(default)]
     added_tokens: Vec<HfAddedToken>,
+    #[serde(default)]
+    normalizer: Option<serde_json::Value>,
+    #[serde(default)]
+    pre_tokenizer: Option<serde_json::Value>,
+    #[serde(default)]
+    decoder: Option<serde_json::Value>,
 }
 
 #[derive(Deserialize)]
@@ -171,6 +181,82 @@ enum HfMerge {
 struct HfAddedToken {
     id: u32,
     content: String,
+    #[serde(default)]
+    special: bool,
+    #[serde(default)]
+    lstrip: bool,
+    #[serde(default)]
+    rstrip: bool,
+    #[serde(default)]
+    single_word: bool,
+    #[serde(default)]
+    normalized: bool,
+}
+
+fn validate_hf_pre_tokenizer(val: &serde_json::Value) -> Result<(), TokError> {
+    let ty = val.get("type").and_then(|v| v.as_str()).unwrap_or("");
+    match ty {
+        "ByteLevel" => {
+            if val
+                .get("add_prefix_space")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false)
+            {
+                return Err(TokError::BadFormat(
+                    "unsupported ByteLevel pre_tokenizer with add_prefix_space=true",
+                ));
+            }
+            Ok(())
+        }
+        "Split" => {
+            let behavior = val.get("behavior").and_then(|v| v.as_str()).unwrap_or("");
+            let invert = val.get("invert").and_then(|v| v.as_bool()).unwrap_or(false);
+            if behavior != "Isolated" || invert {
+                return Err(TokError::BadFormat(
+                    "unsupported Split pre_tokenizer behavior",
+                ));
+            }
+            Ok(())
+        }
+        "Sequence" => {
+            let Some(steps) = val.get("pretokenizers").and_then(|v| v.as_array()) else {
+                return Err(TokError::BadFormat("malformed Sequence pre_tokenizer"));
+            };
+            for step in steps {
+                validate_hf_pre_tokenizer(step)?;
+            }
+            Ok(())
+        }
+        _ => Err(TokError::BadFormat(
+            "unsupported pre_tokenizer type (only ByteLevel / Split+ByteLevel supported)",
+        )),
+    }
+}
+
+fn validate_hf_pipeline(parsed: &HfTokenizerJson) -> Result<(), TokError> {
+    if let Some(ref norm) = parsed.normalizer {
+        if !norm.is_null() {
+            return Err(TokError::BadFormat(
+                "unsupported tokenizer normalizer (expected null)",
+            ));
+        }
+    }
+    if let Some(ref pre) = parsed.pre_tokenizer {
+        if !pre.is_null() {
+            validate_hf_pre_tokenizer(pre)?;
+        }
+    }
+    if let Some(ref dec) = parsed.decoder {
+        if !dec.is_null() {
+            let ty = dec.get("type").and_then(|v| v.as_str()).unwrap_or("");
+            if ty != "ByteLevel" {
+                return Err(TokError::BadFormat(
+                    "unsupported tokenizer decoder (expected ByteLevel)",
+                ));
+            }
+        }
+    }
+    Ok(())
 }
 
 #[derive(Deserialize)]
@@ -208,6 +294,7 @@ impl Tokenizer {
         token_to_id: FxHashMap<Arc<str>, u32>,
         merge_ranks: FxHashMap<(u32, u32), (u32, u32)>,
         eos_id_opt: Option<u32>,
+        extra_special_ids: &[u32],
     ) -> Result<Self, TokError> {
         let (byte_to_char, char_to_byte) = byte_maps();
         let mut byte_token = [u32::MAX; 256];
@@ -223,18 +310,22 @@ impl Tokenizer {
                 .copied()
                 .unwrap_or(200_006)
         });
-        let mut special_tokens: Vec<(Arc<str>, u32)> = tokens
-            .iter()
-            .enumerate()
-            .filter_map(|(i, s)| {
-                if s.starts_with("<|") && s.ends_with("|>") {
-                    Some((s.clone(), u32::try_from(i).expect("vocab < 4G")))
-                } else {
-                    None
+        let mut special_set = rustc_hash::FxHashSet::default();
+        let mut special_tokens: Vec<(Arc<str>, u32)> = Vec::new();
+        for (i, s) in tokens.iter().enumerate() {
+            let id = u32::try_from(i).expect("vocab < 4G");
+            if s.starts_with("<|") && s.ends_with("|>") && special_set.insert(id) {
+                special_tokens.push((s.clone(), id));
+            }
+        }
+        for &id in extra_special_ids {
+            if let Some(s) = tokens.get(id as usize) {
+                if !s.is_empty() && special_set.insert(id) {
+                    special_tokens.push((s.clone(), id));
                 }
-            })
-            .collect();
-        special_tokens.sort_by(|a, b| b.0.len().cmp(&a.0.len()));
+            }
+        }
+        special_tokens.sort_by(|a, b| b.0.len().cmp(&a.0.len()).then_with(|| a.1.cmp(&b.1)));
         Ok(Self {
             tokens,
             token_to_id,
@@ -245,6 +336,24 @@ impl Tokenizer {
             eos_id,
             special_tokens,
         })
+    }
+
+    /// Build a bitmask of control/special/EOS token IDs (1 bit per vocab ID,
+    /// covering `0..vocab_limit`) for LoopCD-Logits/Adaptive protection.
+    #[must_use]
+    pub fn control_token_mask(&self, vocab_limit: usize) -> Vec<u32> {
+        let mut bits = vec![0u32; vocab_limit.div_ceil(32)];
+        for &(_, id) in &self.special_tokens {
+            let i = id as usize;
+            if i < vocab_limit {
+                bits[i >> 5] |= 1u32 << (i & 31);
+            }
+        }
+        let eos = self.eos_id as usize;
+        if eos < vocab_limit {
+            bits[eos >> 5] |= 1u32 << (eos & 31);
+        }
+        bits
     }
 
     /// Build from GGUF metadata (`tokenizer.ggml.{tokens,merges,eos_token_id}`).
@@ -309,7 +418,7 @@ impl Tokenizer {
             Some(MetaValue::U32(id)) => Some(*id),
             _ => None,
         };
-        Self::finalize(tokens, token_to_id, merge_ranks, eos_id)
+        Self::finalize(tokens, token_to_id, merge_ranks, eos_id, &[])
     }
 
     /// Build from a Hugging Face `tokenizer.json` (and optional sibling
@@ -330,6 +439,7 @@ impl Tokenizer {
                 return Err(TokError::BadFormat("expected BPE tokenizer.json"));
             }
         }
+        validate_hf_pipeline(&parsed)?;
 
         let max_vocab_id = parsed.model.vocab.values().copied().max();
         let max_added_id = parsed.added_tokens.iter().map(|t| t.id).max();
@@ -342,19 +452,42 @@ impl Tokenizer {
             .map_err(|_| TokError::BadFormat("token id overflow"))?
             .checked_add(1)
             .ok_or(TokError::BadFormat("token id overflow"))?;
+        if n_tokens > MAX_HF_VOCAB_SIZE {
+            return Err(TokError::BadFormat("tokenizer vocabulary exceeds 1M limit"));
+        }
 
         let mut tokens: Vec<Arc<str>> = vec![Arc::from(""); n_tokens];
+        let mut seen_id = vec![false; n_tokens];
         let mut token_to_id = FxHashMap::default();
         token_to_id.reserve(n_tokens);
 
         for (s, id) in parsed.model.vocab {
+            let idx = id as usize;
+            if seen_id[idx] && tokens[idx].as_ref() != s.as_str() {
+                return Err(TokError::BadFormat("duplicate token id in vocab"));
+            }
+            seen_id[idx] = true;
             let tok: Arc<str> = Arc::from(s);
-            tokens[id as usize] = tok.clone();
+            tokens[idx] = tok.clone();
             token_to_id.insert(tok, id);
         }
+        let mut extra_special_ids = Vec::new();
         for added in parsed.added_tokens {
+            if added.lstrip || added.rstrip || added.single_word || added.normalized {
+                return Err(TokError::BadFormat(
+                    "unsupported added_token flags (lstrip/rstrip/single_word/normalized)",
+                ));
+            }
+            let idx = added.id as usize;
+            if seen_id[idx] && tokens[idx].as_ref() != added.content.as_str() {
+                return Err(TokError::BadFormat("duplicate token id in added_tokens"));
+            }
+            seen_id[idx] = true;
+            if added.special {
+                extra_special_ids.push(added.id);
+            }
             let tok: Arc<str> = Arc::from(added.content);
-            tokens[added.id as usize] = tok.clone();
+            tokens[idx] = tok.clone();
             token_to_id.insert(tok, added.id);
         }
 
@@ -402,7 +535,7 @@ impl Tokenizer {
                 token_to_id.get(tok.as_str()).copied()
             });
 
-        Self::finalize(tokens, token_to_id, merge_ranks, eos_id)
+        Self::finalize(tokens, token_to_id, merge_ranks, eos_id, &extra_special_ids)
     }
 
     /// End-of-sequence / end-of-turn token id.

@@ -177,17 +177,31 @@ pub struct Engine {
 
 const LEGACY_GGUF_SIDECAR: &str = "Inkling-2-Mini-UD-IQ2_XXS.gguf";
 
-/// Returns true if an EXL3 model directory has a local tokenizer source
-/// (`tokenizer.json` or legacy GGUF sidecar) or `INKWELL_TOK_GGUF` points to an existing file.
+/// Ordered automatic tokenizer candidates for an EXL3 model directory.
+fn auto_tokenizer_candidates(dir: &Path) -> Vec<std::path::PathBuf> {
+    let home = std::env::var("HOME").unwrap_or_else(|_| ".".to_owned());
+    let home_dir = Path::new(&home).join("models/inkling");
+    let mut out = vec![
+        dir.join("tokenizer.json"),
+        dir.join(LEGACY_GGUF_SIDECAR),
+        home_dir.join("tokenizer.json"),
+        home_dir.join(LEGACY_GGUF_SIDECAR),
+    ];
+    out.dedup();
+    out
+}
+
+/// Returns true if an EXL3 model directory has a discoverable tokenizer source
+/// (matching [`load_tokenizer_for_dir`]: explicit `INKWELL_TOK_GGUF` override if set,
+/// or any existing automatic candidate in the dir or `~/models/inkling`).
 #[must_use]
 pub fn dir_has_tokenizer(dir: &Path) -> bool {
-    if dir.join("tokenizer.json").is_file() || dir.join(LEGACY_GGUF_SIDECAR).is_file() {
-        return true;
+    if let Ok(env_path) = std::env::var("INKWELL_TOK_GGUF") {
+        if !env_path.trim().is_empty() {
+            return Path::new(&env_path).is_file();
+        }
     }
-    std::env::var("INKWELL_TOK_GGUF")
-        .ok()
-        .filter(|s| !s.trim().is_empty())
-        .is_some_and(|p| Path::new(&p).is_file())
+    auto_tokenizer_candidates(dir).iter().any(|p| p.is_file())
 }
 
 fn load_tokenizer_from_path(path: &Path) -> Result<Tokenizer, String> {
@@ -213,7 +227,7 @@ fn load_tokenizer_from_path(path: &Path) -> Result<Tokenizer, String> {
 /// Load a tokenizer for an EXL3 model directory.
 ///
 /// Lookup order:
-/// 1. `INKWELL_TOK_GGUF` environment variable (supports `.json` or `.gguf`)
+/// 1. `INKWELL_TOK_GGUF` environment variable (strict override; supports `.json` or `.gguf`)
 /// 2. `<dir>/tokenizer.json` (bundled with Hugging Face EXL3 repos)
 /// 3. `<dir>/Inkling-2-Mini-UD-IQ2_XXS.gguf` (legacy GGUF sidecar)
 /// 4. `~/models/inkling/tokenizer.json` or `~/models/inkling/Inkling-2-Mini-UD-IQ2_XXS.gguf`
@@ -231,29 +245,20 @@ pub fn load_tokenizer_for_dir(dir: &Path) -> Result<Tokenizer, String> {
         }
     }
 
+    let mut errors = Vec::new();
+    for cand in auto_tokenizer_candidates(dir) {
+        if cand.is_file() {
+            match load_tokenizer_from_path(&cand) {
+                Ok(tok) => return Ok(tok),
+                Err(e) => errors.push(e),
+            }
+        }
+    }
+
     let local_json = dir.join("tokenizer.json");
-    if local_json.is_file() {
-        return load_tokenizer_from_path(&local_json);
-    }
-
     let local_gguf = dir.join(LEGACY_GGUF_SIDECAR);
-    if local_gguf.is_file() {
-        return load_tokenizer_from_path(&local_gguf);
-    }
-
-    let home = std::env::var("HOME").unwrap_or_else(|_| ".".to_owned());
-    let home_dir = Path::new(&home).join("models/inkling");
-    let fallback_json = home_dir.join("tokenizer.json");
-    if fallback_json.is_file() {
-        return load_tokenizer_from_path(&fallback_json);
-    }
-    let fallback_gguf = home_dir.join(LEGACY_GGUF_SIDECAR);
-    if fallback_gguf.is_file() {
-        return load_tokenizer_from_path(&fallback_gguf);
-    }
-
-    Err(format!(
-        "no tokenizer found for EXL3 model directory {}.\n\
+    let mut msg = format!(
+        "no usable tokenizer found for EXL3 model directory {}.\n\
          Expected one of:\n\
          - {} (recommended; included in Hugging Face EXL3 repos)\n\
          - {} (legacy GGUF sidecar)\n\
@@ -261,7 +266,15 @@ pub fn load_tokenizer_for_dir(dir: &Path) -> Result<Tokenizer, String> {
         dir.display(),
         local_json.display(),
         local_gguf.display(),
-    ))
+    );
+    if !errors.is_empty() {
+        msg.push_str("\nAttempted sources failed:");
+        for err in errors {
+            msg.push_str("\n  - ");
+            msg.push_str(&err);
+        }
+    }
+    Err(msg)
 }
 
 impl Engine {
@@ -296,6 +309,14 @@ impl Engine {
             .filter(|s| !s.is_empty())
             .unwrap_or("inkling-2-mini")
             .to_owned();
+
+        if tokenizer.n_tokens() > cfg.vocab_unpadded {
+            return Err(format!(
+                "tokenizer vocabulary size ({}) exceeds model embedding table ({})",
+                tokenizer.n_tokens(),
+                cfg.vocab_unpadded
+            ));
+        }
 
         let max_ctx_i64 = i64::try_from(max_ctx).map_err(|_| "max_ctx overflow".to_owned())?;
         let runner = if is_dir {
