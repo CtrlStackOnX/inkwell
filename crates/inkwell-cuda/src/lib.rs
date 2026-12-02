@@ -211,9 +211,12 @@ pub fn check_cuda_compat() -> Result<(), String> {
                 .to_owned(),
         );
     }
-    if rt_rc == 0 && rt > 0 && drv < rt {
+    // CUDA 12+ supports minor-version compatibility (e.g. driver 12.2 running a
+    // 12.9 runtime), so only fail early on a major-version mismatch and let
+    // CUDA runtime initialization decide minor-version compatibility.
+    if rt_rc == 0 && rt > 0 && (drv / 1000) < (rt / 1000) {
         return Err(format!(
-            "NVIDIA driver supports CUDA {}, but inkwell was built for CUDA {} runtime. \
+            "NVIDIA driver supports CUDA {}, but inkwell requires a CUDA {} driver. \
              Update your NVIDIA driver (R525+ for CUDA 12).",
             fmt_cuda_ver(drv),
             fmt_cuda_ver(rt),
@@ -235,9 +238,19 @@ pub fn check_cuda_compat() -> Result<(), String> {
     }
 
     if let Some((major, minor, name)) = device_info() {
-        if major < 6 {
+        let sm = (major as u32) * 10 + (minor as u32);
+        let compiled = option_env!("INKWELL_COMPILED_ARCHS").unwrap_or("60,61,75,80,86,89,90");
+        let archs: Vec<u32> = compiled
+            .split(',')
+            .filter_map(|s| s.trim().parse::<u32>().ok())
+            .collect();
+        let max_ptx = archs.iter().copied().max().unwrap_or(90);
+        // Binary contains native CUBINs for each arch in `archs` plus PTX for `max_ptx`
+        // (which can JIT forward to >= max_ptx, but cannot target lower archs like sm_70).
+        let supported = archs.contains(&sm) || sm >= max_ptx;
+        if !supported {
             return Err(format!(
-                "unsupported GPU {name} (sm_{major}{minor}): inkwell requires compute capability sm_60+ (NVIDIA Pascal / GTX 10-series or newer)."
+                "unsupported GPU {name} (sm_{major}{minor}): this inkwell build targets sm_{{{compiled}}} and sm_{max_ptx}+ PTX."
             ));
         }
     }

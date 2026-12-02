@@ -92,6 +92,7 @@ fn main() {
     // Multi-architecture CUDA fatbin: Pascal (sm_61, primary/tuned) plus
     // experimental Turing/Ampere/Ada/Hopper CUBINs and PTX forward-compat.
     let archs_s = env("INKWELL_CUDA_ARCHS", "60,61,75,80,86,89,90");
+    println!("cargo:rustc-env=INKWELL_COMPILED_ARCHS={archs_s}");
     let mut gencodes: Vec<String> = Vec::new();
     let mut max_arch: u32 = 61;
     for tok in archs_s.split(',').map(str::trim).filter(|s| !s.is_empty()) {
