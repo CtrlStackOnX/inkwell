@@ -54,10 +54,12 @@ pub struct Tokenizer {
     /// BPE lookup two integer hashes instead of two string hashes.
     merge_ranks: FxHashMap<(u32, u32), (u32, u32)>,
     byte_token: [u32; 256],
+    byte_to_char: [char; 256],
     char_to_byte: [u16; 512],
     split_re: Regex,
     eos_id: u32,
     special_tokens: Vec<(Arc<str>, u32)>,
+    ignore_merges: bool,
 }
 
 fn meta_arr<'a>(g: &'a GgufFile, key: &'static str) -> Result<&'a [MetaValue], TokError> {
@@ -168,6 +170,16 @@ struct HfModel {
     model_type: Option<String>,
     vocab: FxHashMap<String, u32>,
     merges: Vec<HfMerge>,
+    #[serde(default)]
+    dropout: Option<serde_json::Value>,
+    #[serde(default)]
+    continuing_subword_prefix: Option<String>,
+    #[serde(default)]
+    end_of_word_suffix: Option<String>,
+    #[serde(default)]
+    byte_fallback: bool,
+    #[serde(default)]
+    ignore_merges: bool,
 }
 
 #[derive(Deserialize)]
@@ -247,6 +259,30 @@ fn validate_hf_pre_tokenizer<'a>(
 }
 
 fn validate_hf_pipeline(parsed: &HfTokenizerJson) -> Result<Option<&str>, TokError> {
+    if parsed.model.dropout.as_ref().is_some_and(|v| !v.is_null()) {
+        return Err(TokError::BadFormat("unsupported BPE dropout option"));
+    }
+    if parsed
+        .model
+        .continuing_subword_prefix
+        .as_deref()
+        .is_some_and(|s| !s.is_empty())
+    {
+        return Err(TokError::BadFormat(
+            "unsupported BPE continuing_subword_prefix",
+        ));
+    }
+    if parsed
+        .model
+        .end_of_word_suffix
+        .as_deref()
+        .is_some_and(|s| !s.is_empty())
+    {
+        return Err(TokError::BadFormat("unsupported BPE end_of_word_suffix"));
+    }
+    if parsed.model.byte_fallback {
+        return Err(TokError::BadFormat("unsupported BPE byte_fallback=true"));
+    }
     if let Some(ref norm) = parsed.normalizer {
         if !norm.is_null() {
             return Err(TokError::BadFormat(
@@ -310,6 +346,7 @@ impl Tokenizer {
         eos_id_opt: Option<u32>,
         extra_special_ids: &[u32],
         split_pattern: &str,
+        ignore_merges: bool,
     ) -> Result<Self, TokError> {
         let (byte_to_char, char_to_byte) = byte_maps();
         let mut byte_token = [u32::MAX; 256];
@@ -346,10 +383,12 @@ impl Tokenizer {
             token_to_id,
             merge_ranks,
             byte_token,
+            byte_to_char,
             char_to_byte,
             split_re: Regex::new(split_pattern).map_err(|e| TokError::Regex(Box::new(e)))?,
             eos_id,
             special_tokens,
+            ignore_merges,
         })
     }
 
@@ -433,7 +472,7 @@ impl Tokenizer {
             Some(MetaValue::U32(id)) => Some(*id),
             _ => None,
         };
-        Self::finalize(tokens, token_to_id, merge_ranks, eos_id, &[], GPT4O_PATTERN)
+        Self::finalize(tokens, token_to_id, merge_ranks, eos_id, &[], GPT4O_PATTERN, false)
     }
 
     /// Build from a Hugging Face `tokenizer.json` (and optional sibling
@@ -455,6 +494,7 @@ impl Tokenizer {
             }
         }
         let split_pattern = validate_hf_pipeline(&parsed)?.unwrap_or(GPT4O_PATTERN).to_owned();
+        let ignore_merges = parsed.model.ignore_merges;
 
         let max_vocab_id = parsed.model.vocab.values().copied().max();
         let max_added_id = parsed.added_tokens.iter().map(|t| t.id).max();
@@ -550,7 +590,15 @@ impl Tokenizer {
                 token_to_id.get(tok.as_str()).copied()
             });
 
-        Self::finalize(tokens, token_to_id, merge_ranks, eos_id, &extra_special_ids, &split_pattern)
+        Self::finalize(
+            tokens,
+            token_to_id,
+            merge_ranks,
+            eos_id,
+            &extra_special_ids,
+            &split_pattern,
+            ignore_merges,
+        )
     }
 
     /// End-of-sequence / end-of-turn token id.
@@ -656,13 +704,22 @@ impl Tokenizer {
     /// would mean the merges list is inconsistent with the tokens list.
     #[must_use]
     pub fn encode(&self, text: &str) -> Vec<u32> {
-        // GPT-4o pre-split runs on the RAW text (llama.cpp order). Initial
-        // byte-level token ids are table lookups, so no per-word byte-mapped
-        // Unicode string is materialized at all.
+        // Split(Isolated, invert=false) emits both matched spans and any
+        // unmatched gaps between them so no input text is ever dropped.
         let mut out = Vec::with_capacity(text.len() / 4 + 8);
+        let mut last = 0usize;
         for m in self.split_re.find_iter(text) {
-            let word = m.expect("regex matches").as_str();
-            self.bpe_word_into(word.as_bytes(), &mut out);
+            let m = m.expect("regex matches");
+            if m.start() > last {
+                self.bpe_word_into(text[last..m.start()].as_bytes(), &mut out);
+            }
+            if !m.as_str().is_empty() {
+                self.bpe_word_into(m.as_str().as_bytes(), &mut out);
+            }
+            last = m.end();
+        }
+        if last < text.len() {
+            self.bpe_word_into(text[last..].as_bytes(), &mut out);
         }
         out
     }
@@ -699,9 +756,22 @@ impl Tokenizer {
     /// BPE-merge one pre-token word directly into `out`.
     fn bpe_word_into(&self, bytes: &[u8], out: &mut Vec<u32>) {
         const STACK: usize = 64;
+        if bytes.is_empty() {
+            return;
+        }
         if bytes.len() == 1 {
             out.push(self.byte_token[usize::from(bytes[0])]);
             return;
+        }
+        if self.ignore_merges {
+            let mut mapped = String::with_capacity(bytes.len() * 2);
+            for &b in bytes {
+                mapped.push(self.byte_to_char[usize::from(b)]);
+            }
+            if let Some(&id) = self.token_to_id.get(mapped.as_str()) {
+                out.push(id);
+                return;
+            }
         }
         if bytes.len() <= STACK {
             let mut buf = [0u32; STACK];
