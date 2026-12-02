@@ -29,7 +29,8 @@ SERVE OPTIONS:\n\
   --port <port>           Bind port (default: 8080)\n\
   --ctx <tokens>          Max context length (default: 4096)\n\
   --effort <level>        Default reasoning effort: none|minimal|low|medium|high|max (default: none)\n\
-  --loopcd <mode>         LoopCD correction: off|hidden|logits|adaptive\n\
+  --loopcd <mode>         LoopCD correction: off|hidden|logits|adaptive (default: adaptive)\n\
+  --no-loopcd             Disable LoopCD (same as --loopcd off)\n\
   --loopcd-omega <f32>    LoopCD omega override\n\
   --loopcd-ref <n>        LoopCD reference pass index\n\
 \n\
@@ -42,7 +43,8 @@ CHAT / RUN OPTIONS:\n\
   --top-p <f32>           Nucleus sampling threshold (default: 0.95)\n\
   --top-k <n>             Top-k sampling cap (default: 40)\n\
   --effort <level>        Reasoning effort: none|minimal|low|medium|high|max (default: none)\n\
-  --loopcd <mode>         LoopCD correction: off|hidden|logits|adaptive\n\
+  --loopcd <mode>         LoopCD correction: off|hidden|logits|adaptive (default: adaptive)\n\
+  --no-loopcd             Disable LoopCD (same as --loopcd off)\n\
   --loopcd-omega <f32>    LoopCD omega override\n\
   --loopcd-ref <n>        LoopCD reference pass index\n\
   --raw                   Skip chat template (`run` only)\n"
@@ -63,6 +65,27 @@ where
 fn next_val(args: &mut std::vec::IntoIter<String>, flag: &str) -> Result<String, String> {
     args.next()
         .ok_or_else(|| format!("missing value for {flag}"))
+}
+
+fn apply_choice_toggles(chosen: &models::ModelChoice) {
+    if chosen.vision_enabled {
+        eprintln!("inkwell: vision tower = ON (soft flag; text-only inference active in v0.1)");
+    }
+    if chosen.loopcd_enabled {
+        if matches!(
+            std::env::var("INKWELL_LOOPCD_MODE")
+                .unwrap_or_default()
+                .trim()
+                .to_ascii_lowercase()
+                .as_str(),
+            "off" | "0" | "false" | "none"
+        ) {
+            std::env::set_var("INKWELL_LOOPCD_MODE", "adaptive");
+        }
+    } else {
+        std::env::set_var("INKWELL_LOOPCD_MODE", "off");
+        eprintln!("inkwell: LoopCD = OFF");
+    }
 }
 
 fn set_loopcd_env(flag: &str, value: &str) -> Result<(), String> {
@@ -223,9 +246,7 @@ fn interactive_launcher_inner(dev_mode: bool) -> Result<(), String> {
                     (path, eng)
                 } else {
                     let chosen = models::select_or_download_model()?;
-                    if chosen.vision_enabled {
-                        eprintln!("inkwell: vision tower = ON (soft flag; text-only inference active in v0.1)");
-                    }
+                    apply_choice_toggles(&chosen);
                     eprintln!("inkwell serve: loading {} (ctx=4096)...", chosen.path);
                     let eng = engine::Engine::load(&chosen.path, 4096)?;
                     (chosen.path, eng)
@@ -246,9 +267,7 @@ fn interactive_launcher_inner(dev_mode: bool) -> Result<(), String> {
                     (path, eng)
                 } else {
                     let chosen = models::select_or_download_model()?;
-                    if chosen.vision_enabled {
-                        eprintln!("inkwell: vision tower = ON (soft flag; text-only inference active in v0.1)");
-                    }
+                    apply_choice_toggles(&chosen);
                     eprintln!("inkwell loading {} (ctx=4096)...", chosen.path);
                     let eng = engine::Engine::load(&chosen.path, 4096)?;
                     (chosen.path, eng)
@@ -298,6 +317,7 @@ fn parse_serve_and_run(
                 let v = next_val(&mut args, &arg)?;
                 set_loopcd_env(&arg, &v)?;
             }
+            "--no-loopcd" => set_loopcd_env("--loopcd", "off")?,
             "--dev" | "-v" | "--verbose" => verbose = true,
             "-h" | "--help" => {
                 print!("{HELP_TEXT}");
@@ -314,9 +334,7 @@ fn parse_serve_and_run(
         Some(m) => models::resolve_model_spec(&m),
         None => {
             let chosen = models::select_or_download_model()?;
-            if chosen.vision_enabled {
-                eprintln!("inkwell: vision tower = ON (soft flag; text-only inference active in v0.1)");
-            }
+            apply_choice_toggles(&chosen);
             chosen.path
         }
     };
@@ -360,6 +378,7 @@ fn parse_cli_opts(
                 let v = next_val(&mut args, &arg)?;
                 set_loopcd_env(&arg, &v)?;
             }
+            "--no-loopcd" => set_loopcd_env("--loopcd", "off")?,
             "--raw" => opts.raw = true,
             "--dev" | "-v" | "--verbose" => verbose = true,
             "-h" | "--help" => {
@@ -377,9 +396,7 @@ fn parse_cli_opts(
         Some(m) => models::resolve_model_spec(&m),
         None => {
             let chosen = models::select_or_download_model()?;
-            if chosen.vision_enabled {
-                eprintln!("inkwell: vision tower = ON (soft flag; text-only inference active in v0.1)");
-            }
+            apply_choice_toggles(&chosen);
             chosen.path
         }
     };

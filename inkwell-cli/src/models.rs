@@ -223,7 +223,23 @@ fn color(tty: bool, code: &'static str) -> &'static str {
     if tty { code } else { "" }
 }
 
-fn render_catalog(local: &[LocalModel], available: &[&HfPreset], vision_enabled: bool) {
+fn default_loopcd_enabled() -> bool {
+    !matches!(
+        std::env::var("INKWELL_LOOPCD_MODE")
+            .unwrap_or_default()
+            .trim()
+            .to_ascii_lowercase()
+            .as_str(),
+        "off" | "0" | "false" | "none"
+    )
+}
+
+fn render_catalog(
+    local: &[LocalModel],
+    available: &[&HfPreset],
+    vision_enabled: bool,
+    loopcd_enabled: bool,
+) {
     let tty = io::stdout().is_terminal();
     let root = models_dir();
     let v_tag = if vision_enabled {
@@ -231,6 +247,12 @@ fn render_catalog(local: &[LocalModel], available: &[&HfPreset], vision_enabled:
     } else {
         format!("{}[vision: OFF]{}", color(tty, DIM), color(tty, RESET))
     };
+    let l_tag = if loopcd_enabled {
+        format!("{}[loopcd: ON]{}", color(tty, GREEN), color(tty, RESET))
+    } else {
+        format!("{}[loopcd: OFF]{}", color(tty, DIM), color(tty, RESET))
+    };
+    let flags_tag = format!("{v_tag} {l_tag}");
 
     println!(
         "\n{}{}inkwell models{}  {}({}){}",
@@ -263,7 +285,7 @@ fn render_catalog(local: &[LocalModel], available: &[&HfPreset], vision_enabled:
                 format!("  {}[no tokenizer]{}", color(tty, YELLOW), color(tty, RESET))
             };
             println!(
-                "  {}[{}]{} {:<30} {}{} · {} · {}{}  {v_tag}{tok_warn}",
+                "  {}[{}]{} {:<30} {}{} · {} · {}{}  {flags_tag}{tok_warn}",
                 color(tty, GREEN),
                 i + 1,
                 color(tty, RESET),
@@ -292,7 +314,7 @@ fn render_catalog(local: &[LocalModel], available: &[&HfPreset], vision_enabled:
         );
         for (j, p) in available.iter().enumerate() {
             println!(
-                "  {}[{}]{} {:<44} {}{} · {}{}  {v_tag}",
+                "  {}[{}]{} {:<44} {}{} · {}{}  {flags_tag}",
                 color(tty, CYAN),
                 local.len() + j + 1,
                 color(tty, RESET),
@@ -312,7 +334,8 @@ pub fn print_model_catalog() {
     let local = discover_local_exl3();
     let available = missing_presets(&local);
     let vision_enabled = std::env::var("INKWELL_VISION").as_deref() == Ok("1");
-    render_catalog(&local, &available, vision_enabled);
+    let loopcd_enabled = default_loopcd_enabled();
+    render_catalog(&local, &available, vision_enabled, loopcd_enabled);
 }
 
 /// Download a curated Hugging Face EXL3 preset into `~/models/<slug>`.
@@ -375,6 +398,8 @@ pub struct ModelChoice {
     pub path: String,
     /// Soft vision-tower toggle state (`false` by default in v0.1).
     pub vision_enabled: bool,
+    /// LoopCD contrastive decoding toggle state (`true` by default in v0.1.5; optional).
+    pub loopcd_enabled: bool,
 }
 
 /// Interactive selector used when `inkwell serve` or `inkwell chat` is invoked without `<model>`.
@@ -383,14 +408,16 @@ pub fn select_or_download_model() -> Result<ModelChoice, String> {
     let local = discover_local_exl3();
     let available = missing_presets(&local);
     let mut vision_enabled = std::env::var("INKWELL_VISION").as_deref() == Ok("1");
+    let mut loopcd_enabled = default_loopcd_enabled();
 
     let total = local.len() + available.len();
     if !io::stdin().is_terminal() {
-        render_catalog(&local, &available, vision_enabled);
+        render_catalog(&local, &available, vision_enabled, loopcd_enabled);
         if let Some(first) = local.first() {
             return Ok(ModelChoice {
                 path: first.path.to_string_lossy().into_owned(),
                 vision_enabled,
+                loopcd_enabled,
             });
         }
         return Err("no local EXL3 models found and stdin is not interactive; pass <model> or run in a terminal".to_owned());
@@ -398,9 +425,9 @@ pub fn select_or_download_model() -> Result<ModelChoice, String> {
 
     let default_idx = 1usize;
     loop {
-        render_catalog(&local, &available, vision_enabled);
+        render_catalog(&local, &available, vision_enabled, loopcd_enabled);
         print!(
-            "{}Select model [1-{total}] (default {default_idx}, v=toggle vision, q=quit):{} ",
+            "{}Select model [1-{total}] (default {default_idx}, v=toggle vision, l=toggle loopcd, q=quit):{} ",
             color(tty, BOLD),
             color(tty, RESET)
         );
@@ -420,6 +447,10 @@ pub fn select_or_download_model() -> Result<ModelChoice, String> {
             vision_enabled = !vision_enabled;
             continue;
         }
+        if s.eq_ignore_ascii_case("l") || s.eq_ignore_ascii_case("loopcd") {
+            loopcd_enabled = !loopcd_enabled;
+            continue;
+        }
         let choice: usize = if s.is_empty() {
             default_idx
         } else {
@@ -427,7 +458,7 @@ pub fn select_or_download_model() -> Result<ModelChoice, String> {
                 Ok(v) if (1..=total).contains(&v) => v,
                 _ => {
                     println!(
-                        "{}Please enter 1-{total}, 'v' to toggle vision tower, or 'q' to quit.{}",
+                        "{}Please enter 1-{total}, 'v' to toggle vision, 'l' to toggle loopcd, or 'q' to quit.{}",
                         color(tty, YELLOW),
                         color(tty, RESET)
                     );
@@ -446,6 +477,7 @@ pub fn select_or_download_model() -> Result<ModelChoice, String> {
         return Ok(ModelChoice {
             path,
             vision_enabled,
+            loopcd_enabled,
         });
     }
 }
