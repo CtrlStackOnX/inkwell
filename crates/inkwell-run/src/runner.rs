@@ -2900,19 +2900,20 @@ impl Runner {
 
 impl Runner {
     /// Install a host-built control/special-token bitmask for LoopCD-Logits/Adaptive
-    /// (1 bit per vocab id, covering `0..self.cfg.vocab_unpadded`). Used by the EXL3
-    /// loader, which reads tokenizer metadata outside `Runner::load_safetensors`.
+    /// (1 bit per vocab id, covering `0..self.cfg.vocab_unpadded`). Must be called
+    /// once at load time before any graph is built or captured (ggml's CUDA graph
+    /// cache retains the callback userdata/mask pointers across replays).
     pub fn set_loopcd_ctrl_mask(&mut self, bits: &[u32]) {
+        assert!(
+            self.loopcd_args.is_none() && self.step_gcache.is_none(),
+            "set_loopcd_ctrl_mask is load-time-only and cannot be called after inference starts"
+        );
         if std::env::var("INKWELL_LOOPCD_PROTECT_CTRL").is_ok_and(|v| v == "0") {
             return;
         }
         if !matches!(loopcd_cfg(3).mode, LoopCdMode::Logits | LoopCdMode::Adaptive) {
             return;
         }
-        // Synchronize and invalidate any cached step graph before replacing the
-        // device mask or LoopCdArgs box so no live graph retains dangling pointers.
-        inkwell_cuda::DevBuf::sync();
-        self.step_gcache = None;
         let need_words = (self.cfg.vocab_unpadded as usize).div_ceil(32);
         let mut padded = vec![0u32; need_words];
         let copy_n = bits.len().min(need_words);
@@ -2921,7 +2922,6 @@ impl Runner {
         let mut dev = inkwell_cuda::DevBuf::new_bytes(bytes);
         dev.write_bytes(unsafe { std::slice::from_raw_parts(padded.as_ptr().cast::<u8>(), bytes) });
         self.loopcd_ctrl_mask = Some(dev);
-        self.loopcd_args = None;
     }
 
     /// Reject token ids outside the model embedding table before any graph or
