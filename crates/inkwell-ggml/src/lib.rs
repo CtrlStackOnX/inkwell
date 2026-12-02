@@ -73,6 +73,7 @@ extern "C" {
     pub fn ink_backend_cuda(dev: c_int) -> *mut c_void;
     pub fn ink_backend_cpu(threads: c_int) -> *mut c_void;
     pub fn ink_sched_new(backends: *mut *mut c_void, bufts: *mut *mut c_void, n: c_int, graph_size: usize) -> *mut c_void;
+    pub fn ink_sched_free(s: *mut c_void);
     pub fn ink_custom_4d(c: *mut c_void, ty: i32, ne0: i64, ne1: i64, ne2: i64, ne3: i64, args: *mut *mut c_void, n_args: i32, fun: usize, userdata: *mut c_void) -> *mut c_void;
     pub fn ink_tensor_data(t: *mut c_void) -> *mut c_void;
     pub fn ink_tensor_src(t: *mut c_void, i: i32) -> *mut c_void;
@@ -89,6 +90,7 @@ extern "C" {
     pub fn ink_cpu_buft() -> *mut c_void;
     pub fn ink_cuda_host_buft() -> *mut c_void;
     pub fn ink_buf_alloc(buft: *mut c_void, bytes: usize) -> *mut c_void;
+    pub fn ink_buf_free(b: *mut c_void);
     pub fn ink_buf_base(b: *mut c_void) -> *mut c_void;
     pub fn ink_buf_set_usage(b: *mut c_void, usage: i32);
     pub fn ink_tensor_debug(t: *mut c_void) -> i32;
@@ -97,6 +99,7 @@ extern "C" {
     pub fn ink_tensor_get(t: *mut c_void, dst: *mut c_void, off: usize, n: usize);
     pub fn ink_tensor_assign(t: *mut c_void, buf: *mut c_void, off: usize);
     pub fn ink_gallocr(buft: *mut c_void) -> *mut c_void;
+    pub fn ink_galloc_free(g: *mut c_void);
     pub fn ink_graph_new(c: *mut c_void, size: i64) -> *mut c_void;
     pub fn ink_build_forward(g: *mut c_void, out: *mut c_void);
     pub fn ink_alloc_graph(galloc: *mut c_void, g: *mut c_void) -> bool;

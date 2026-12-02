@@ -112,38 +112,35 @@ struct LoopCdCfg {
 }
 
 fn loopcd_cfg(np: usize) -> LoopCdCfg {
-    static CFG: std::sync::OnceLock<LoopCdCfg> = std::sync::OnceLock::new();
-    let mut cfg = *CFG.get_or_init(|| {
-        let mode_s = std::env::var("INKWELL_LOOPCD_MODE")
-            .unwrap_or_else(|_| "adaptive".into())
-            .trim()
-            .to_ascii_lowercase();
-        let mode = match mode_s.as_str() {
-            "off" | "0" | "false" | "none" => LoopCdMode::Off,
-            "hidden" => LoopCdMode::Hidden,
-            "logits" => LoopCdMode::Logits,
-            "" | "adaptive" | "on" | "1" | "true" => LoopCdMode::Adaptive,
-            other => panic!("unknown INKWELL_LOOPCD_MODE={other}; expected off|hidden|logits|adaptive"),
-        };
-        let omega_default = match mode {
-            LoopCdMode::Hidden => 0.40,
-            LoopCdMode::Logits | LoopCdMode::Adaptive => 0.50,
-            LoopCdMode::Off => 0.0,
-        };
-        let omega = match std::env::var("INKWELL_LOOPCD_OMEGA") {
-            Ok(v) => v.parse::<f32>().unwrap_or(f32::NAN),
-            Err(_) => omega_default,
-        };
-        let ref_default = match mode {
-            LoopCdMode::Hidden => 1,
-            LoopCdMode::Logits | LoopCdMode::Adaptive | LoopCdMode::Off => 0,
-        };
-        let ref_pass = std::env::var("INKWELL_LOOPCD_REF").ok()
-            .and_then(|v| v.parse::<i128>().ok())
-            .unwrap_or(i128::from(ref_default))
-            .max(0) as usize;
-        LoopCdCfg { mode, omega, ref_pass }
-    });
+    let mode_s = std::env::var("INKWELL_LOOPCD_MODE")
+        .unwrap_or_else(|_| "adaptive".into())
+        .trim()
+        .to_ascii_lowercase();
+    let mode = match mode_s.as_str() {
+        "off" | "0" | "false" | "none" => LoopCdMode::Off,
+        "hidden" => LoopCdMode::Hidden,
+        "logits" => LoopCdMode::Logits,
+        "" | "adaptive" | "on" | "1" | "true" => LoopCdMode::Adaptive,
+        other => panic!("unknown INKWELL_LOOPCD_MODE={other}; expected off|hidden|logits|adaptive"),
+    };
+    let omega_default = match mode {
+        LoopCdMode::Hidden => 0.40,
+        LoopCdMode::Logits | LoopCdMode::Adaptive => 0.50,
+        LoopCdMode::Off => 0.0,
+    };
+    let omega = match std::env::var("INKWELL_LOOPCD_OMEGA") {
+        Ok(v) => v.parse::<f32>().unwrap_or(f32::NAN),
+        Err(_) => omega_default,
+    };
+    let ref_default = match mode {
+        LoopCdMode::Hidden => 1,
+        LoopCdMode::Logits | LoopCdMode::Adaptive | LoopCdMode::Off => 0,
+    };
+    let ref_pass = std::env::var("INKWELL_LOOPCD_REF").ok()
+        .and_then(|v| v.parse::<i128>().ok())
+        .unwrap_or(i128::from(ref_default))
+        .max(0) as usize;
+    let mut cfg = LoopCdCfg { mode, omega, ref_pass };
     cfg.ref_pass = cfg.ref_pass.min(np.saturating_sub(1));
     if cfg.omega == 0.0 || !cfg.omega.is_finite() {
         cfg.mode = LoopCdMode::Off;
@@ -388,9 +385,8 @@ pub struct Runner {
     dump_list: std::cell::UnsafeCell<Vec<(String, Ptr)>>,
     /// persistent device buffer for step inputs (ids/pos/onehot/sink)
     in_buf: Option<Buf>,
-    #[expect(dead_code)]
+    kv_buf: Buf,
     dev_buf: Buf,
-    #[expect(dead_code)]
     cpu_buf: Buf,
     /// name → tensor
     w: HashMap<String, Ptr>,
@@ -1794,8 +1790,6 @@ impl Runner {
             kv_buf.assign(*x, o);
             o += t::nbytes(*x);
         }
-        std::mem::forget(kv_buf); // keep alive — TODO: store in struct
-
         let loopcd_ctrl_mask = build_loopcd_ctrl_mask(gg, cfg.vocab_unpadded as usize);
 
         Self {
@@ -1806,6 +1800,7 @@ impl Runner {
             mix_prefix: std::cell::UnsafeCell::new(None),
             dump_list: std::cell::UnsafeCell::new(Vec::new()),
             in_buf: None,
+            kv_buf,
             rt, sched, dev_buf, cpu_buf, w, pinned, expert_dev: Vec::new(), moe_args,
             exl3_w: Vec::new(), exl3_blk: Vec::new(), moe_args_exl3: Vec::new(), output_exl3: None,
             cfg: cfg.clone(), loopcd_args: None, loopcd_ctrl_mask, layers,
@@ -2551,7 +2546,6 @@ impl Runner {
         }
         vlog!("bufs: dev={}MiB kv={}MiB hd={hd} hkv={hkv} swa={swa} n_slots={n_slots}",
             dev_bytes >> 20, kv_total >> 20);
-        std::mem::forget(kv_buf);
         drop(_g_kv);
 
         {
@@ -2884,6 +2878,7 @@ impl Runner {
             mix_prefix: std::cell::UnsafeCell::new(None),
             dump_list: std::cell::UnsafeCell::new(Vec::new()),
             in_buf: None,
+            kv_buf,
             rt, sched, dev_buf, cpu_buf,
             w: HashMap::new(), pinned, expert_dev,
             moe_args: Vec::new(), exl3_w, exl3_blk, moe_args_exl3, output_exl3,
@@ -5061,6 +5056,62 @@ struct SidBufs {
     marshaled: i64,
     /// pos whose graph is already enqueued by the decode pipeline
     queued: i64,
+}
+
+impl Drop for SidBufs {
+    fn drop(&mut self) {
+        if !self.ev.is_null() {
+            inkwell_cuda::destroy_event(self.ev);
+            self.ev = std::ptr::null_mut();
+        }
+    }
+}
+
+impl Drop for Runner {
+    fn drop(&mut self) {
+        // Drain all GPU streams before freeing any device or pinned buffers.
+        inkwell_cuda::DevBuf::sync();
+        self.step_gcache = None;
+        self.sid = None;
+        self.exl3_w.clear();
+        self.expert_dev.clear();
+        self.kvq = None;
+        self.loopcd_ctrl_mask = None;
+        self.out_head = None;
+        self.conv_snap.clear();
+        self.block_feats = None;
+        self.pinned.clear();
+        unsafe {
+            if !self.sched.is_null() {
+                inkwell_ggml::ink_sched_free(self.sched.0);
+                self.sched = Ptr(std::ptr::null_mut());
+            }
+            if let Some((_, cpu)) = self.sched_cpu.take() {
+                if !cpu.is_null() {
+                    inkwell_ggml::ink_backend_free(cpu.0);
+                }
+            }
+            if !self.cur_ctx.is_null() {
+                inkwell_ggml::ink_ctx_free(self.cur_ctx.0);
+                self.cur_ctx = Ptr(std::ptr::null_mut());
+            }
+            if let Some(buf) = self.in_buf.take() {
+                inkwell_ggml::ink_buf_free(buf.0 .0);
+            }
+            if !self.kv_buf.0.is_null() {
+                inkwell_ggml::ink_buf_free(self.kv_buf.0 .0);
+                self.kv_buf = Buf(Ptr(std::ptr::null_mut()));
+            }
+            if !self.dev_buf.0.is_null() {
+                inkwell_ggml::ink_buf_free(self.dev_buf.0 .0);
+                self.dev_buf = Buf(Ptr(std::ptr::null_mut()));
+            }
+            if !self.cpu_buf.0.is_null() {
+                inkwell_ggml::ink_buf_free(self.cpu_buf.0 .0);
+                self.cpu_buf = Buf(Ptr(std::ptr::null_mut()));
+            }
+        }
+    }
 }
 
 /// Host-side greedy argmax (the pre-`step_id` selection rule).

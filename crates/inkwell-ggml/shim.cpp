@@ -107,6 +107,7 @@ ggml_backend_buffer_type_t ink_cuda_host_buft() { return ggml_backend_cuda_host_
 ggml_backend_buffer_t ink_buf_alloc(ggml_backend_buffer_type_t buft, size_t bytes) {
     return ggml_backend_buft_alloc_buffer(buft, bytes);
 }
+void ink_buf_free(ggml_backend_buffer_t b) { if (b) ggml_backend_buffer_free(b); }
 void* ink_buf_base(ggml_backend_buffer_t b) { return ggml_backend_buffer_get_base(b); }
 int ink_tensor_debug(ggml_tensor* t) {
     ggml_backend_buffer_t buf = t->view_src ? t->view_src->buffer : t->buffer;
@@ -131,11 +132,15 @@ void ink_tensor_assign(ggml_tensor* t, ggml_backend_buffer_t buf, size_t off) {
     t->data = (char*)ggml_backend_buffer_get_base(buf) + off;
 }
 ggml_gallocr_t ink_gallocr(ggml_backend_buffer_type_t buft) { return ggml_gallocr_new(buft); }
+void ink_galloc_free(ggml_gallocr_t g) { if (g) ggml_gallocr_free(g); }
 ggml_cgraph* ink_graph_new(ggml_context* c, int64_t size) { return ggml_new_graph_custom(c, size, false); }
 void ink_build_forward(ggml_cgraph* g, ggml_tensor* out) { ggml_build_forward_expand(g, out); }
 bool ink_alloc_graph(ggml_gallocr_t galloc, ggml_cgraph* g) { return ggml_gallocr_alloc_graph(galloc, g); }
 int ink_compute(ggml_backend_t backend, ggml_cgraph* g) { return (int)ggml_backend_graph_compute(backend, g); }
-void ink_backend_free(ggml_backend_t b) { ggml_backend_free(b); }
+void ink_backend_free(ggml_backend_t b) {
+    if (b == g_cuda_backend) g_cuda_backend = nullptr;
+    if (b) ggml_backend_free(b);
+}
 size_t ink_tensor_nbytes(ggml_tensor* t) { return ggml_nbytes(t); }
 int64_t ink_ne(ggml_tensor* t, int i) { return t->ne[i]; }
 int64_t ink_nb(ggml_tensor* t, int i) { return t->nb[i]; }
@@ -149,6 +154,7 @@ ggml_backend_t ink_backend_cpu(int threads) {
 ggml_backend_sched_t ink_sched_new(ggml_backend_t* backends, ggml_backend_buffer_type_t* bufts, int n, size_t graph_size) {
     return ggml_backend_sched_new(backends, bufts, n, graph_size, false, true);
 }
+void ink_sched_free(ggml_backend_sched_t s) { if (s) ggml_backend_sched_free(s); }
 void ink_sched_set_tensor_backend(ggml_backend_sched_t s, ggml_tensor* t, ggml_backend_t b) {
     ggml_backend_sched_set_tensor_backend(s, t, b);
 }
