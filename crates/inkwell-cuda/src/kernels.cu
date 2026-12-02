@@ -5,6 +5,7 @@
 #include <cstdio>
 #include <cstdint>
 #include <cstring>
+#include <cstdlib>
 #include <time.h>
 #include <cuda.h>
 #include <cuda_runtime.h>
@@ -79,6 +80,91 @@ __global__ void inkwell_softcap(float* __restrict__ x, int n, float cap) {
     if (i < n) x[i] = cap * tanhf(x[i] / cap);
 }
 
+__global__ void inkwell_loopcd_logits_kernel(const float* __restrict__ z_r,
+                                             const float* __restrict__ z_ref,
+                                             float* __restrict__ out,
+                                             int n, float omega, float softcap,
+                                             const unsigned int* __restrict__ ctrl_mask) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) {
+        const bool is_ctrl = ctrl_mask && ((ctrl_mask[i >> 5] >> (i & 31)) & 1u);
+        float z = is_ctrl ? z_r[i] : (z_r[i] + omega * (z_r[i] - z_ref[i]));
+        if (softcap != 0.f) z = softcap * tanhf(z / softcap);
+        out[i] = z;
+    }
+}
+
+__global__ void inkwell_loopcd_margin_stats(const float* __restrict__ z_r,
+                                            int n,
+                                            float* __restrict__ d_w_eff,
+                                            float omega) {
+    __shared__ float s_top1[256];
+    __shared__ float s_top2[256];
+    __shared__ float s_sum[256];
+    const int tid = threadIdx.x;
+    const float neg_inf = -3.4028234663852886e38f;
+    float top1 = neg_inf;
+    float top2 = neg_inf;
+    for (int i = tid; i < n; i += blockDim.x) {
+        const float z = z_r[i];
+        if (z > top1) {
+            top2 = top1;
+            top1 = z;
+        } else if (z > top2) {
+            top2 = z;
+        }
+    }
+    s_top1[tid] = top1;
+    s_top2[tid] = top2;
+    __syncthreads();
+    for (int stride = blockDim.x / 2; stride > 0; stride >>= 1) {
+        if (tid < stride) {
+            const float a1 = s_top1[tid];
+            const float a2 = s_top2[tid];
+            const float b1 = s_top1[tid + stride];
+            const float b2 = s_top2[tid + stride];
+            s_top1[tid] = fmaxf(a1, b1);
+            s_top2[tid] = fmaxf(fminf(a1, b1), fmaxf(a2, b2));
+        }
+        __syncthreads();
+    }
+    top1 = s_top1[0];
+    top2 = s_top2[0];
+
+    float sum_exp = 0.f;
+    for (int i = tid; i < n; i += blockDim.x) sum_exp += __expf(z_r[i] - top1);
+    s_sum[tid] = sum_exp;
+    __syncthreads();
+    for (int stride = blockDim.x / 2; stride > 0; stride >>= 1) {
+        if (tid < stride) s_sum[tid] += s_sum[tid + stride];
+        __syncthreads();
+    }
+    if (tid == 0) {
+        const float z = fmaxf(s_sum[0], 1e-12f);
+        const float p1 = 1.0f / z;
+        const float p2 = __expf(top2 - top1) / z;
+        const float margin = fmaxf(0.0f, fminf(1.0f, p1 - p2));
+        *d_w_eff = omega * (1.0f - margin);
+    }
+}
+
+__global__ void inkwell_loopcd_apply_kernel(const float* __restrict__ z_r,
+                                            const float* __restrict__ z_ref,
+                                            float* __restrict__ out,
+                                            int n,
+                                            const float* __restrict__ d_w_eff,
+                                            float softcap,
+                                            const unsigned int* __restrict__ ctrl_mask) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) {
+        const float w = *d_w_eff;
+        const bool is_ctrl = ctrl_mask && ((ctrl_mask[i >> 5] >> (i & 31)) & 1u);
+        float z = is_ctrl ? z_r[i] : (z_r[i] + w * (z_r[i] - z_ref[i]));
+        if (softcap != 0.f) z = softcap * tanhf(z / softcap);
+        out[i] = z;
+    }
+}
+
 // SITU-ish elementwise: y = x * sigmoid(beta * x)  (silu family; beta=1 -> silu)
 __global__ void inkwell_silu(float* __restrict__ x, int n, float beta) {
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
@@ -110,6 +196,24 @@ void inkwell_gate_mul_launch(float* y, const float* a, const float* b, int n) {
 }
 void inkwell_softcap_launch(float* x, int n, float cap) {
     inkwell_softcap<<<(n + 255) / 256, 256>>>(x, n, cap);
+}
+void ink_launch_loopcd_logits(const float* z_r, const float* z_ref, float* out,
+                              int n, float omega, int adaptive, float softcap,
+                              const unsigned int* ctrl_mask, void* stream) {
+    static float* g_loopcd_w_eff = nullptr;
+    cudaStream_t st = (cudaStream_t)stream;
+    int use_adaptive = adaptive;
+    if (use_adaptive && !g_loopcd_w_eff &&
+            cudaMalloc((void**)&g_loopcd_w_eff, sizeof(float)) != cudaSuccess) {
+        use_adaptive = 0;
+    }
+    const int grid = (n + 255) / 256;
+    if (use_adaptive) {
+        inkwell_loopcd_margin_stats<<<1, 256, 0, st>>>(z_r, n, g_loopcd_w_eff, omega);
+        inkwell_loopcd_apply_kernel<<<grid, 256, 0, st>>>(z_r, z_ref, out, n, g_loopcd_w_eff, softcap, ctrl_mask);
+    } else {
+        inkwell_loopcd_logits_kernel<<<grid, 256, 0, st>>>(z_r, z_ref, out, n, omega, softcap, ctrl_mask);
+    }
 }
 void inkwell_silu_launch(float* x, int n, float beta) {
     inkwell_silu<<<(n + 255) / 256, 256>>>(x, n, beta);
@@ -1789,6 +1893,7 @@ __global__ void inkwell_attn_decode_gqa3_exact(const void* __restrict__ K, const
 // heads sharing one KV head. Partials are [m, l, acc(hd)] per (chunk, q head);
 // the reduce kernel adds the same zero-logit sink as the single-block kernel.
 #define INKWELL_ATTN_MAX_SPLIT 512
+#define INKWELL_KVQ_MF_CHUNK_MULT 8
 
 // Keep the fixed split grid inside the partials table.  A user-supplied small
 // chunk length otherwise makes the split launcher fail at long context and the
@@ -2466,13 +2571,18 @@ __global__ void inkwell_attn_decode_splitw_dyn(const void* __restrict__ K, const
 }
 
 __global__ void inkwell_attn_decode_reduce_dyn(const float* __restrict__ part, const float* __restrict__ mask,
-                                           float* __restrict__ out, int nh, const int* __restrict__ d_nkv, int hd, int chunk_len) {
+                                           float* __restrict__ out, int nh, const int* __restrict__ d_nkv, int hd, int chunk_len,
+                                           int mf_compact, int hv_rot) {
     __shared__ float ws[INKWELL_ATTN_MAX_SPLIT];
     __shared__ float red[128];
     const int h = blockIdx.x;
     const int tid = threadIdx.x;
     const int n_kv = *d_nkv;
-    const int nchunks = (n_kv + chunk_len - 1) / chunk_len;
+    int nchunks = (n_kv + chunk_len - 1) / chunk_len;
+    if (mf_compact) {
+        const int n_old = max(0, nchunks - 4);
+        nchunks = min(4, nchunks) + (n_old + INKWELL_KVQ_MF_CHUNK_MULT - 1) / INKWELL_KVQ_MF_CHUNK_MULT;
+    }
     float mc = -1e30f;
     for (int c = tid; c < nchunks; c += 128) {
         mc = fmaxf(mc, part[((size_t)c * nh + h) * (hd + 2)]);
@@ -2500,13 +2610,31 @@ __global__ void inkwell_attn_decode_reduce_dyn(const float* __restrict__ part, c
         __syncthreads();
     }
     const float inv = 1.f / (red[0] + __expf(mask[n_kv] - mx));
-    for (int d = tid; d < hd; d += blockDim.x) {
+    if (hv_rot) {
         float o = 0.f;
         for (int c = 0; c < nchunks; ++c) {
             const float* pb = part + ((size_t)c * nh + h) * (hd + 2);
-            o += pb[2 + d] * ws[c];
+            o += pb[2 + tid] * ws[c];
         }
-        out[h * hd + d] = o * inv;
+        __syncthreads();
+        red[tid] = o * inv;
+        __syncthreads();
+        for (int st = 1; st < 128; st <<= 1) {
+            const float u = (tid & st) ? red[tid - st] - red[tid] : red[tid] + red[tid + st];
+            __syncthreads();
+            red[tid] = u;
+            __syncthreads();
+        }
+        out[h * hd + tid] = red[tid] * 0.08838834764831845f;
+    } else {
+        for (int d = tid; d < hd; d += blockDim.x) {
+            float o = 0.f;
+            for (int c = 0; c < nchunks; ++c) {
+                const float* pb = part + ((size_t)c * nh + h) * (hd + 2);
+                o += pb[2 + d] * ws[c];
+            }
+            out[h * hd + d] = o * inv;
+        }
     }
 }
 
@@ -2519,6 +2647,13 @@ static unsigned char* inkwell_kvq_qbuf() {
     if (!p && cudaMalloc((void**)&p, 8192) != cudaSuccess) return nullptr;
     return p;
 }
+static inline float inkwell_host_env_float(const char* name, float def) {
+    const char* e = getenv(name);
+    return e ? (float)atof(e) : def;
+}
+static float g_mf_tau_cfg = -1e30f;
+static float g_mf_delta_cfg = -1e30f;
+static float* g_mf_mxrec = nullptr;
 // Row-major per cache pass.  K/V rows contain all eight KV heads for one
 // token; metadata rows are 12 fp16 slots per head (96 B/token) when used.
 #define INK_KVQ_INT8 1
@@ -2532,6 +2667,8 @@ static unsigned char* inkwell_kvq_qbuf() {
 
 template<int FMT> __host__ __device__ constexpr bool ink_kvq_k8v4fam() { return FMT == INK_KVQ_K8V4 || FMT == INK_KVQ_K8V4G32; }
 template<int FMT> __host__ __device__ constexpr bool ink_kvq_k8v6() { return FMT == INK_KVQ_K8V6; }
+template<int FMT> __host__ __device__ constexpr bool ink_kvq_hadamard() { return FMT == INK_KVQ_INT8 || FMT == INK_KVQ_K8V4 || FMT == INK_KVQ_K8V4G32 || FMT == INK_KVQ_K8V6; }
+__host__ __device__ constexpr bool ink_kvq_hadamard_fmt(int fmt) { return fmt == INK_KVQ_INT8 || fmt == INK_KVQ_K8V4 || fmt == INK_KVQ_K8V4G32 || fmt == INK_KVQ_K8V6; }
 template<int FMT> __host__ __device__ constexpr bool ink_kvq_k10v6() { return FMT == INK_KVQ_K10V6; }
 template<int FMT> __host__ __device__ constexpr bool ink_kvq_v6() { return ink_kvq_k8v6<FMT>() || ink_kvq_k10v6<FMT>(); }
 
@@ -2551,7 +2688,81 @@ struct InkKvQSlot {
     int krow;
     int vrow;
     int mrow;
+    int hv_rot;
+    int hk_rot;
+    unsigned char* mf_k;
+    unsigned char* mf_v;
+    unsigned char* mf_m;
+    int mf_pages;
+    float* pkv_pat;
+    uint8_t* pkv_idx;
+    int* pkv_npat;
 };
+
+// 128-dim Hadamard via 4 in-register elems/lane + 5 warp-shuffle levels.
+// Element e = lane*4+i inside the warp's 128-block; same butterfly order as
+// the old smem version but with zero __syncthreads and no smem traffic.
+__device__ __forceinline__ void had128_warp(float* __restrict__ v, int ebase) {
+#pragma unroll
+    for (int s = 1; s < 4; s <<= 1) {
+        float u[4];
+#pragma unroll
+        for (int i = 0; i < 4; ++i)
+            u[i] = (i & s) ? v[i ^ s] - v[i] : v[i] + v[i ^ s];
+#pragma unroll
+        for (int i = 0; i < 4; ++i) v[i] = u[i];
+    }
+#pragma unroll
+    for (int s = 4; s < 128; s <<= 1) {
+        const int mask = s >> 2;
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            const float o = __shfl_xor_sync(0xffffffffu, v[i], mask);
+            v[i] = ((ebase + i) & s) ? o - v[i] : v[i] + o;
+        }
+    }
+}
+
+#define INK_KVQ_H128_SCALE 0.08838834764831845f
+
+__device__ __forceinline__ void ink_had128_smem(float* v, int t, bool active) {
+    for (int s = 1; s < 128; s <<= 1) {
+        float u = 0.f;
+        if (active) u = (t & s) ? v[t - s] - v[t] : v[t] + v[t + s];
+        __syncthreads();
+        if (active) v[t] = u;
+        __syncthreads();
+    }
+    if (active) v[t] *= INK_KVQ_H128_SCALE;
+}
+
+__device__ __forceinline__ void ink_had128_lane4(float* __restrict__ v, int lane) {
+    had128_warp(v, lane * 4);
+#pragma unroll
+    for (int i = 0; i < 4; ++i) v[i] *= INK_KVQ_H128_SCALE;
+}
+
+__device__ __forceinline__ void ink_had128_lane8(float* __restrict__ v, int sl) {
+#pragma unroll
+    for (int s = 1; s < 8; s <<= 1) {
+        float u[8];
+#pragma unroll
+        for (int i = 0; i < 8; ++i)
+            u[i] = (i & s) ? v[i ^ s] - v[i] : v[i] + v[i ^ s];
+#pragma unroll
+        for (int i = 0; i < 8; ++i) v[i] = u[i];
+    }
+#pragma unroll
+    for (int x = 1; x < 16; x <<= 1) {
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            const float o = __shfl_xor_sync(0xffffffffu, v[i], x);
+            v[i] = (sl & x) ? o - v[i] : v[i] + o;
+        }
+    }
+#pragma unroll
+    for (int i = 0; i < 8; ++i) v[i] *= INK_KVQ_H128_SCALE;
+}
 
 __device__ __forceinline__ float ink_kvq_half_as_float(unsigned int x) {
     return __half2float(__ushort_as_half((unsigned short)x));
@@ -2673,6 +2884,210 @@ __device__ __forceinline__ unsigned char* ink_k8v4_mptr_mut(const InkKvQSlot& sl
     return (unsigned char*)ink_k8v4_mptr(slot, qrow, hk);
 }
 
+// Build one mean-field centroid page for K8V4.  The block must have exactly
+// 128 threads; thread d owns dimension d of the head-local 128-dim row.
+__device__ void ink_kvq_build_mf_page(InkKvQSlot slot, int page, int hk, int d) {
+    __shared__ float ek[128], ev[128], mn[128], mx[128];
+    __shared__ unsigned char qk[128], qv[128];
+    __shared__ float ksc_s[2], vsc_s[2], vmn_s[2];
+
+    float ksum = 0.f, vsum = 0.f;
+    const int kg = d >> 6;
+    #pragma unroll
+    for (int r = 0; r < 16; ++r) {
+        const int qrow = page * 16 + r;
+        const unsigned char* mp = ink_k8v4_mptr(slot, qrow, hk);
+        const float ksc = ink_kvq_half_as_float((unsigned int)__ldg((const unsigned short*)mp + kg));
+        const unsigned int vw = __ldg((const unsigned int*)(mp + 4) + kg);
+        const float vsc = ink_kvq_half_as_float(vw & 0xffffu);
+        const float vmn = ink_kvq_half_as_float(vw >> 16);
+
+        const int kqi = (int)*(const signed char*)ink_k8v4_kptr(slot, qrow, hk, d);
+        ksum += (float)kqi * ksc;
+
+        const unsigned int vb = (unsigned int)*ink_k8v4_vptr(slot, qrow, hk, d >> 1);
+        const unsigned int vq4 = (vb >> ((d & 1) * 4)) & 15u;
+        vsum += (float)vq4 * vsc + vmn;
+    }
+    ek[d] = ksum * 0.0625f;
+    ev[d] = vsum * 0.0625f;
+    __syncthreads();
+
+    mx[d] = fabsf(ek[d]);
+    __syncthreads();
+    for (int s = 32; s > 0; s >>= 1) {
+        const int r = d & 63;
+        if (r < s) mx[d] = fmaxf(mx[d], mx[d + s]);
+        __syncthreads();
+    }
+    if (d == 0 || d == 64) {
+        ksc_s[d >> 6] = ink_kvq_half_as_float((unsigned int)__half_as_ushort(__float2half_rn(__fdiv_rn(mx[d], 127.f))));
+    }
+    __syncthreads();
+
+    mn[d] = ev[d];
+    mx[d] = ev[d];
+    __syncthreads();
+    for (int st = 32; st > 0; st >>= 1) {
+        const int r = d & 63;
+        if (r < st) {
+            mn[d] = fminf(mn[d], mn[d + st]);
+            mx[d] = fmaxf(mx[d], mx[d + st]);
+        }
+        __syncthreads();
+    }
+    if ((d & 63) == 0) {
+        const int vg = d >> 6;
+        vsc_s[vg] = ink_kvq_half_as_float((unsigned int)__half_as_ushort(__float2half_rn(__fdiv_rn(mx[d] - mn[d], 15.f))));
+        vmn_s[vg] = ink_kvq_half_as_float((unsigned int)__half_as_ushort(__float2half_rn(mn[d])));
+    }
+    __syncthreads();
+
+    {
+        const float den = ksc_s[kg] == 0.f ? 1.f : ksc_s[kg];
+        int q = (int)nearbyintf(__fdiv_rn(ek[d], den));
+        q = min(127, max(-127, q));
+        qk[d] = (unsigned char)(q & 0xff);
+    }
+    {
+        const float den = vsc_s[kg] == 0.f ? 1.f : vsc_s[kg];
+        int q = (int)nearbyintf(__fdiv_rn(ev[d] - vmn_s[kg], den));
+        q = min(15, max(0, q));
+        qv[d] = (unsigned char)q;
+    }
+    __syncthreads();
+
+    const size_t base = (size_t)page * 8 + hk;
+    slot.mf_k[base * 128 + d] = qk[d];
+    if ((d & 1) == 0) {
+        slot.mf_v[base * 64 + (d >> 1)] = (unsigned char)(qv[d] | (qv[d + 1] << 4));
+    }
+    if (d == 127) {
+        __half* mh = (__half*)(slot.mf_m + base * 12);
+        mh[0] = __float2half_rn(ksc_s[0]);
+        mh[1] = __float2half_rn(ksc_s[1]);
+        mh[2] = __float2half_rn(vsc_s[0]);
+        mh[3] = __float2half_rn(vmn_s[0]);
+        mh[4] = __float2half_rn(vsc_s[1]);
+        mh[5] = __float2half_rn(vmn_s[1]);
+    }
+    __syncthreads();
+}
+
+__global__ void inkwell_kvq_build_mf_summary(InkKvQSlot slot, int page0, int n_pages) {
+    const int page = page0 + (int)blockIdx.x;
+    if ((int)blockIdx.x >= n_pages || page < 0 || page >= slot.mf_pages) return;
+    ink_kvq_build_mf_page(slot, page, blockIdx.y, threadIdx.x);
+}
+
+__global__ void inkwell_kvq_build_mf_tail(InkKvQSlot slot, const int* __restrict__ d_nkv) {
+    const int n_kv = *d_nkv;
+    if (n_kv < 1040 || ((n_kv - 1024) & 15) != 0) return;
+    const int page = (n_kv - 1024) / 16 - 1;
+    if (page < slot.mf_pages) ink_kvq_build_mf_page(slot, page, blockIdx.y, threadIdx.x);
+}
+
+// Online PatternKV-V pattern mining.  One block owns one KV head and one
+// thread owns one Value dimension; centroids and assignment partial sums stay
+// in shared memory.  The sampling and iteration counts are fixed by design so
+// the mined bank is deterministic for a fixed input chunk.
+__global__ void inkwell_pkv_mine_v(const float* __restrict__ v, InkKvQSlot slot, int C) {
+    constexpr int M = 16;
+    constexpr int D = 128;
+    __shared__ float pat[M][D];
+    __shared__ float sum[M][D];
+    __shared__ float distd[2][4];
+    __shared__ int distp[2][4];
+    __shared__ int cnt[M];
+    const int hk = blockIdx.x;
+    const int d = threadIdx.x;
+    const int S = min(C, 256);
+    const size_t hbase = (size_t)hk * 128 + d;
+
+#pragma unroll
+    for (int p = 0; p < M; ++p) {
+        const int t = (p * C) / M;
+        pat[p][d] = v[(size_t)t * 1024 + hbase];
+    }
+    __syncthreads();
+
+    for (int iter = 0; iter < 4; ++iter) {
+#pragma unroll
+        for (int p = 0; p < M; ++p) sum[p][d] = 0.f;
+        if (d < M) cnt[d] = 0;
+        __syncthreads();
+
+        const int warp = d >> 5;
+        const int lane = d & 31;
+        const int tstep = C / S;
+        const int tmod = C % S;
+        int t = 0;
+        int tfrac = 0;
+        for (int s = 0; s < S; ++s) {
+            const float* xrow = v + (size_t)t * 1024 + (size_t)hk * 128;
+            const float x0 = __ldg(xrow + lane);
+            const float x1 = __ldg(xrow + lane + 32);
+            const float x2 = __ldg(xrow + lane + 64);
+            const float x3 = __ldg(xrow + lane + 96);
+            const int parity = s & 1;
+            int warp_best = warp * 4;
+            float warp_bestd = 1e30f;
+#pragma unroll
+            for (int pi = 0; pi < 4; ++pi) {
+                const int p = warp * 4 + pi;
+                const float d0 = x0 - pat[p][lane];
+                const float d1 = x1 - pat[p][lane + 32];
+                const float d2 = x2 - pat[p][lane + 64];
+                const float d3 = x3 - pat[p][lane + 96];
+                float dd = __fadd_rn(__fmul_rn(d0, d0), __fmul_rn(d2, d2));
+                dd = __fadd_rn(dd, __fadd_rn(__fmul_rn(d1, d1), __fmul_rn(d3, d3)));
+#pragma unroll
+                for (int stride = 16; stride > 0; stride >>= 1)
+                    dd = __fadd_rn(dd, __shfl_xor_sync(0xffffffffu, dd, stride));
+                if (lane == 0 && dd < warp_bestd) {
+                    warp_bestd = dd;
+                    warp_best = p;
+                }
+            }
+            if (lane == 0) {
+                distd[parity][warp] = warp_bestd;
+                distp[parity][warp] = warp_best;
+            }
+            __syncthreads();
+            int best = distp[parity][0];
+            float bestd = distd[parity][0];
+#pragma unroll
+            for (int w = 1; w < 4; ++w) {
+                if (distd[parity][w] < bestd) {
+                    bestd = distd[parity][w];
+                    best = distp[parity][w];
+                }
+            }
+            const float xv = warp == 0 ? x0 : (warp == 1 ? x1 : (warp == 2 ? x2 : x3));
+            sum[best][d] += xv;
+            if (d == 0) cnt[best] += 1;
+            t += tstep;
+            tfrac += tmod;
+            if (tfrac >= S) {
+                t += 1;
+                tfrac -= S;
+            }
+        }
+        __syncthreads();
+
+#pragma unroll
+        for (int p = 0; p < M; ++p) {
+            if (cnt[p] > 0) pat[p][d] = sum[p][d] / (float)cnt[p];
+        }
+        __syncthreads();
+    }
+
+#pragma unroll
+    for (int p = 0; p < M; ++p)
+        slot.pkv_pat[((size_t)hk * M + p) * 128 + d] = pat[p][d];
+    if (d == 0) slot.pkv_npat[hk] = M;
+}
+
 // Quantize one 128-dim K/V pair for head hk.  The block must have exactly
 // 128 threads.  Grouping is two 64-dim groups per head; fp16 scales/mins use
 // the first six fp16 slots of the 12-slot metadata row for compatibility with K4V2.
@@ -2684,6 +3099,92 @@ __device__ void ink_kvq_store_quant(InkKvQSlot slot, int qrow, int hk, int d,
     ek[d] = ekv;
     ev[d] = evv;
     __syncthreads();
+    if (ink_kvq_hadamard_fmt(slot.fmt)) {
+        if (slot.hk_rot != 0) ink_had128_smem(ek, d, true);
+        if (slot.hv_rot != 0) ink_had128_smem(ev, d, true);
+    }
+    if (slot.pkv_pat != nullptr && slot.pkv_idx != nullptr &&
+            slot.pkv_npat != nullptr && slot.pkv_npat[hk] > 0) {
+        const int warp = d >> 5;
+        const int lane = d & 31;
+        float rmn = ev[d];
+        float rmx = ev[d];
+#pragma unroll
+        for (int st = 16; st > 0; st >>= 1) {
+            rmn = fminf(rmn, __shfl_xor_sync(0xffffffffu, rmn, st));
+            rmx = fmaxf(rmx, __shfl_xor_sync(0xffffffffu, rmx, st));
+        }
+        if (lane == 0) {
+            mn[warp] = rmn;
+            mx[warp] = rmx;
+        }
+        __syncthreads();
+        if (d == 0) {
+#pragma unroll
+            for (int w = 1; w < 4; ++w) {
+                mn[0] = fminf(mn[0], mn[w]);
+                mx[0] = fmaxf(mx[0], mx[w]);
+            }
+        }
+        __syncthreads();
+        const float raw_range = mx[0] - mn[0];
+        __syncthreads();
+
+        const float* pbase = slot.pkv_pat + (size_t)hk * 16 * 128;
+        int warp_best_p = warp * 4;
+        float warp_best_range = 1e30f;
+#pragma unroll
+        for (int pi = 0; pi < 4; ++pi) {
+            const int p = warp * 4 + pi;
+            float pmn = 1e30f;
+            float pmx = -1e30f;
+#pragma unroll
+            for (int z = 0; z < 4; ++z) {
+                const int dd = lane + z * 32;
+                const float diff = ev[dd] - __ldg(pbase + p * 128 + dd);
+                pmn = fminf(pmn, diff);
+                pmx = fmaxf(pmx, diff);
+            }
+#pragma unroll
+            for (int st = 16; st > 0; st >>= 1) {
+                pmn = fminf(pmn, __shfl_xor_sync(0xffffffffu, pmn, st));
+                pmx = fmaxf(pmx, __shfl_xor_sync(0xffffffffu, pmx, st));
+            }
+            const float d_mm = pmx - pmn;
+            if (d_mm < warp_best_range) {
+                warp_best_range = d_mm;
+                warp_best_p = p;
+            }
+        }
+        if (lane == 0) {
+            mn[warp] = (float)warp_best_p;
+            mx[warp] = warp_best_range;
+        }
+        __syncthreads();
+        if (d == 0) {
+            int bp = 0;
+            float br = 1e30f;
+#pragma unroll
+            for (int w = 0; w < 4; ++w) {
+                if (mx[w] < br) {
+                    br = mx[w];
+                    bp = (int)mn[w];
+                }
+            }
+            mn[0] = (float)bp;
+            mx[0] = br;
+        }
+        __syncthreads();
+        const int best_p = (int)mn[0];
+        const float best_range = mx[0];
+        if (best_range <= 0.90f * raw_range) {
+            ev[d] -= pbase[best_p * 128 + d];
+            if (d == 0) slot.pkv_idx[(size_t)qrow * 8 + hk] = (uint8_t)best_p;
+        } else {
+            if (d == 0) slot.pkv_idx[(size_t)qrow * 8 + hk] = 255u;
+        }
+        __syncthreads();
+    }
     mx[d] = fabsf(ek[d]);
     __syncthreads();
     for (int s = 32; s > 0; s >>= 1) {
@@ -2858,8 +3359,11 @@ __global__ void inkwell_kvq_append(const float* __restrict__ kcur, const float* 
     if (hk == 0 && d == 0) dep[0] = 1.f;
 }
 
-// Batched prefill writer.  Input rows are [token][head*128+d]; one 128-thread
-// block per (head,token), reproducing the decode ring/eviction ordering exactly.
+// Batched prefill writer.  Input rows are [token][head*128+d].  When the
+// high-precision ring is active, one block per head walks tokens sequentially
+// to preserve eviction order; when hp_cap == 0 (the K8V4 default), every token
+// writes to a disjoint row (provided C <= cap for SWA), so blocks parallelize
+// across both heads and tokens.
 __global__ void inkwell_kvq_write_batch(const float* __restrict__ k, const float* __restrict__ v,
                                         InkKvQSlot slot, int C, int pos0) {
     __shared__ float ek[128], ev[128], mn[128], mx[128];
@@ -2867,10 +3371,9 @@ __global__ void inkwell_kvq_write_batch(const float* __restrict__ k, const float
     __shared__ float ksc_s[2], vsc_s[4], vmn_s[4];
     const int hk = blockIdx.x;
     const int d = threadIdx.x;
-    // Each head walks positions in order.  This preserves the dependencies of
-    // the high-precision ring: a token can evict the row that previously held
-    // the same ring slot.  There is no cross-head dependency, so heads remain parallel.
-    for (int t = 0; t < C; ++t) {
+    const int t0 = blockIdx.y;
+    const int tstep = gridDim.y;
+    for (int t = t0; t < C; t += tstep) {
         const int pos = pos0 + t;
         const size_t src = (size_t)t * 1024 + hk * 128 + d;
         const float kk = k[src], vv = v[src];
@@ -3369,12 +3872,17 @@ __device__ __forceinline__ float ink_attn_bias_value(const float* __restrict__ b
 // Quantize decode queries to signed int8, one warp per head.  The first
 // 4096 bytes of qbuf are 32 packed heads x 128 bytes; fp32 scales follow.
 __global__ void inkwell_kvq_quantq(const float* __restrict__ Q, int q_s2, int nh,
-                                   unsigned char* __restrict__ qbuf, int mode) {
+                                   unsigned char* __restrict__ qbuf, int mode, int hk_rot) {
     const int h = blockIdx.x;
     const int lane = threadIdx.x;
     if (h >= nh || lane >= 32) return;
     const float* qp = Q + (size_t)h * q_s2 + lane * 4;
     float x0 = qp[0], x1 = qp[1], x2 = qp[2], x3 = qp[3];
+    if (hk_rot) {
+        float qx[4] = {x0, x1, x2, x3};
+        ink_had128_lane4(qx, lane);
+        x0 = qx[0]; x1 = qx[1]; x2 = qx[2]; x3 = qx[3];
+    }
     float mx = fmaxf(fmaxf(fabsf(x0), fabsf(x1)), fmaxf(fabsf(x2), fabsf(x3)));
     if (mode == 3) {
         mx = fmaxf(mx, __shfl_xor_sync(0xffffffffu, mx, 1));
@@ -3448,6 +3956,28 @@ __device__ __forceinline__ void ink_kvq_decode8_v(const InkKvqRaw8& r, float vva
     }
 }
 
+__device__ __forceinline__ void ink_kvq_add_pkv8(const InkKvQSlot& slot, int qrow, int hk, int d0,
+        float vval[8]) {
+    if (slot.pkv_pat == nullptr || slot.pkv_idx == nullptr) return;
+    const unsigned int pid = __ldg(slot.pkv_idx + (size_t)qrow * 8 + hk);
+    if (pid < 16u) {
+        const float* pp = slot.pkv_pat + ((size_t)hk * 16 + pid) * 128 + d0;
+#pragma unroll
+        for (int f = 0; f < 8; ++f) vval[f] += __ldg(pp + f);
+    }
+}
+
+__device__ __forceinline__ void ink_kvq_add_pkv4(const InkKvQSlot& slot, int qrow, int hk, int d0,
+        float vval[4]) {
+    if (slot.pkv_pat == nullptr || slot.pkv_idx == nullptr) return;
+    const unsigned int pid = __ldg(slot.pkv_idx + (size_t)qrow * 8 + hk);
+    if (pid < 16u) {
+        const float* pp = slot.pkv_pat + ((size_t)hk * 16 + pid) * 128 + d0;
+#pragma unroll
+        for (int f = 0; f < 4; ++f) vval[f] += __ldg(pp + f);
+    }
+}
+
 template<int FMT, bool HP, int DP4A>
 __global__ void inkwell_attn_kvq_splitw(InkKvQSlot slot, const int* __restrict__ posp,
                                         const float* __restrict__ Q, const float* __restrict__ bias,
@@ -3499,6 +4029,7 @@ __global__ void inkwell_attn_kvq_splitw(InkKvQSlot slot, const int* __restrict__
         const float* qp = Q + (size_t)qbase * q_s2 + d0;
         #pragma unroll
         for (int f = 0; f < 8; ++f) qr[f] = qp[f];
+        if (slot.hk_rot != 0 && ink_kvq_hadamard<FMT>()) ink_had128_lane8(qr, sl);
     }
 
     InkKvqRaw8 qcur{}, qnext{};
@@ -3560,6 +4091,7 @@ __global__ void inkwell_attn_kvq_splitw(InkKvQSlot slot, const int* __restrict__
             }
         }
 
+        if (valid && !hp_row) ink_kvq_add_pkv8(slot, j, hk, d0, vval);
         {
             float a;
             if constexpr (DP4A) {
@@ -3708,6 +4240,7 @@ __global__ void inkwell_attn_kvq_qg3(InkKvQSlot slot, const int* __restrict__ po
             const float* qptr = Q + (size_t)(qbase + g) * q_s2 + d0;
             #pragma unroll
             for (int f = 0; f < 4; ++f) qr[g][f] = qptr[f];
+            if (slot.hk_rot != 0 && ink_kvq_hadamard<FMT>()) ink_had128_lane4(qr[g], lane);
         }
     }
 
@@ -3728,6 +4261,7 @@ __global__ void inkwell_attn_kvq_qg3(InkKvQSlot slot, const int* __restrict__ po
             if constexpr (DK) kscale = ink_kvq_decode4_impl<FMT, false, true>(qcur, kval, vval);
             else ink_kvq_decode4<FMT>(qcur, kval, vval);
         }
+        ink_kvq_add_pkv4(slot, j, hk, d0, vval);
         const float qkscale = scale;
 
         float a[3];
@@ -3831,10 +4365,68 @@ extern "C" void ink_launch_kvq_append(const float* kcur, const float* vcur, cons
 
 extern "C" void ink_launch_kvq_write_batch(const float* k, const float* v, const InkKvQSlot* slot,
                                            int C, int pos0, void* stream) {
-    inkwell_kvq_write_batch<<<dim3(8), dim3(128), 0, (cudaStream_t)stream>>>(k, v, *slot, C, pos0);
+    if (pos0 == 0 && C >= 16 && slot->pkv_pat != nullptr) {
+        inkwell_pkv_mine_v<<<dim3(8), dim3(128), 0, (cudaStream_t)stream>>>(v, *slot, C);
+    }
+    int gy = 1;
+    if (slot->hp_cap == 0 && (!slot->is_swa || C <= slot->cap)) {
+        gy = C < 128 ? (C > 0 ? C : 1) : 128;
+    }
+    inkwell_kvq_write_batch<<<dim3(8, gy), dim3(128), 0, (cudaStream_t)stream>>>(k, v, *slot, C, pos0);
+}
+
+extern "C" void ink_launch_kvq_build_mf_summary(const InkKvQSlot* slot, int page0, int n_pages, void* stream) {
+    if (!slot || !slot->mf_k || !slot->mf_v || !slot->mf_m || n_pages <= 0) return;
+    if (page0 < 0) {
+        n_pages += page0;
+        page0 = 0;
+    }
+    n_pages = min(n_pages, slot->mf_pages - page0);
+    if (n_pages <= 0) return;
+    inkwell_kvq_build_mf_summary<<<dim3((unsigned)n_pages, 8), dim3(128), 0, (cudaStream_t)stream>>>(
+        *slot, page0, n_pages);
+}
+
+__global__ void inkwell_attn_mf_mxrec_reduce(const float* __restrict__ part, const float* __restrict__ mask,
+        const int* __restrict__ d_nkv, int chunk_len, int nh, float* __restrict__ mxrec) {
+    const int h = blockIdx.x;
+    const int lane = threadIdx.x;
+    if (h >= nh || lane >= 32) return;
+    const int n_kv = *d_nkv;
+    const int nchunks = (n_kv + chunk_len - 1) / chunk_len;
+    float m = mask[n_kv];
+    const int nrecent = min(4, nchunks);
+    for (int c = lane; c < nrecent; c += 32) {
+        m = fmaxf(m, __ldg(part + ((size_t)c * nh + h) * 130));
+    }
+    #pragma unroll
+    for (int o = 16; o > 0; o >>= 1) m = fmaxf(m, __shfl_xor_sync(0xffffffffu, m, o));
+    if (lane == 0) mxrec[h] = m;
 }
 
 #include "attn_kvq_gqa3.cuh"
+
+template<int FMTV>
+static inline void ink_launch_gqa3_v2_row_kernel(const InkKvQSlot* slot, const int* pos,
+        const void* Q, const void* bias, const void* mask, float* part, int nh, const int* d_nkv,
+        int q_s2, int b_s2, float scale, int chunk_len, int mask_zero, int bias_mode, int swa,
+        int rel_extent, const unsigned char* qbuf, const float* qscales, dim3 gp, bool use_pkv,
+        void* stream) {
+    const size_t smg0 = (size_t)(4 * 3 * 128 + 4 * 3 * 2 + 4 * 3 * 16) * 4;
+    if constexpr (FMTV == INK_KVQ_K8V4) {
+        if (use_pkv) {
+            inkwell_attn_kvq_gqa3_v2_row<FMTV, 8, true><<<gp, dim3(128), smg0 + (size_t)4 * 3 * 16 * 4,
+                (cudaStream_t)stream>>>(*slot, pos, (const float*)Q, (const float*)bias, (const float*)mask,
+                part, nh, d_nkv, q_s2, b_s2, scale, chunk_len, mask_zero, bias_mode, swa, rel_extent,
+                qbuf, qscales);
+            return;
+        }
+    }
+    inkwell_attn_kvq_gqa3_v2_row<FMTV, 8, false><<<gp, dim3(128), smg0, (cudaStream_t)stream>>>(
+        *slot, pos, (const float*)Q, (const float*)bias, (const float*)mask, part,
+        nh, d_nkv, q_s2, b_s2, scale, chunk_len, mask_zero, bias_mode, swa, rel_extent,
+        qbuf, qscales);
+}
 
 extern "C" int ink_launch_attn_kvq_dyn(const InkKvQSlot* slot, const int* pos, const int* d_nkv,
                                        const void* Q, const void* bias, const void* mask, void* out,
@@ -3852,7 +4444,8 @@ extern "C" int ink_launch_attn_kvq_dyn(const InkKvQSlot* slot, const int* pos, c
     const int use_dp4a = ink_kvq_dp4a_mode(fmt_dp4a);
     bool use_gqa3 = slot->hp_cap == 0 && nh / 8 == 3 && use_dp4a == 2 &&
         (slot->fmt == INK_KVQ_K8V4 || slot->fmt == INK_KVQ_K8V4G32) && getenv("INKWELL_NO_KVQ_GQA3") == nullptr &&
-        (slot->fmt != INK_KVQ_K8V4 || (slot->cap & 15) == 0);
+        (slot->fmt != INK_KVQ_K8V4 || (slot->cap & 15) == 0) &&
+        (slot->pkv_pat == nullptr || (slot->fmt == INK_KVQ_K8V4 && slot->pkv_idx != nullptr));
     const char* gqa3_chunk_env = getenv("INKWELL_KVQ_GQA3_CHUNK");
     if (use_gqa3 && gqa3_chunk_env) {
         const int gc = atoi(gqa3_chunk_env);
@@ -3863,6 +4456,17 @@ extern "C" int ink_launch_attn_kvq_dyn(const InkKvQSlot* slot, const int* pos, c
         }
     }
     if (use_gqa3 && slot->fmt == INK_KVQ_K8V4 && (chunk_len & 15) != 0) use_gqa3 = false;
+    if (g_mf_tau_cfg == -1e30f) g_mf_tau_cfg = inkwell_host_env_float("INKWELL_KVQ_MF_TAU", 0.0f);
+    if (g_mf_delta_cfg == -1e30f) g_mf_delta_cfg = inkwell_host_env_float("INKWELL_KVQ_MF_DELTA", 0.0f);
+    const float mf_tau = g_mf_tau_cfg;
+    const float mf_delta = g_mf_delta_cfg;
+    if (mf_tau > 0.f && !g_mf_mxrec) {
+        cudaMalloc((void**)&g_mf_mxrec, 32 * sizeof(float));
+    }
+    const bool use_mf = use_gqa3 && slot->fmt == INK_KVQ_K8V4 && !slot->is_swa &&
+        slot->mf_k != nullptr && mf_tau > 0.f && max_chunks > 4 && chunk_len == 256 &&
+        mask_zero && bias_mode == 0;
+    if (use_mf && !g_mf_mxrec) return 0;
     unsigned char* qbuf = nullptr;
     float* qscales = nullptr;
     if (use_dp4a) {
@@ -3870,17 +4474,16 @@ extern "C" int ink_launch_attn_kvq_dyn(const InkKvQSlot* slot, const int* pos, c
         if (!qbuf) return 0;
         qscales = (float*)(qbuf + (use_dp4a == 3 ? 3072 : (use_dp4a == 4 ? 4096 : 7168)));
         inkwell_kvq_quantq<<<dim3((unsigned)nh), 32, 0, (cudaStream_t)stream>>>(
-            (const float*)Q, (int)q_s2, (int)nh, qbuf, use_dp4a);
+            (const float*)Q, (int)q_s2, (int)nh, qbuf, use_dp4a,
+            ink_kvq_hadamard_fmt(slot->fmt) ? slot->hk_rot : 0);
     }
     const dim3 gp((unsigned)(max_chunks * ((use_qg3 || use_gqa3) ? 1 : nsub)), 8);
     const size_t smw = (INKWELL_ATTN_MAX_QG * 128 + 2 * INKWELL_ATTN_MAX_QG) * 4;
     #define INK_LAUNCH_KVQ_SPLIT(FMTV) \
         if (use_gqa3) { \
-            const size_t smg = (size_t)(4 * 3 * 128 + 4 * 3 * 2 + 4 * 3 * 16) * 4; \
-            inkwell_attn_kvq_gqa3_v2_row<FMTV, 8><<<gp, dim3(128), smg, (cudaStream_t)stream>>>( \
-                *slot, pos, (const float*)Q, (const float*)bias, (const float*)mask, part, \
-                (int)nh, d_nkv, (int)q_s2, (int)b_s2, scale, chunk_len, mask_zero, \
-                bias_mode, swa, rel_extent, qbuf, qscales); \
+            ink_launch_gqa3_v2_row_kernel<FMTV>(slot, pos, Q, bias, mask, part, (int)nh, d_nkv, \
+                (int)q_s2, (int)b_s2, scale, chunk_len, mask_zero, bias_mode, swa, rel_extent, \
+                qbuf, qscales, gp, slot->pkv_pat != nullptr && slot->pkv_idx != nullptr, stream); \
         } else if (slot->hp_cap > 0) { \
             if (use_dp4a == 2) { \
                 inkwell_attn_kvq_splitw<FMTV, true, 2><<<gp, dim3(64), smw, (cudaStream_t)stream>>>( \
@@ -3961,20 +4564,41 @@ extern "C" int ink_launch_attn_kvq_dyn(const InkKvQSlot* slot, const int* pos, c
                 (int)nh, d_nkv, (int)q_s2, (int)b_s2, scale, chunk_len, qper, nsub, mask_zero, \
                 bias_mode, swa, rel_extent, nullptr, nullptr); \
         }
-    switch (slot->fmt) {
-        case INK_KVQ_INT8: INK_LAUNCH_KVQ_SPLIT(INK_KVQ_INT8); break;
-        case INK_KVQ_FP8_E4M3: INK_LAUNCH_KVQ_SPLIT(INK_KVQ_FP8_E4M3); break;
-        case INK_KVQ_K8V4: INK_LAUNCH_KVQ_SPLIT(INK_KVQ_K8V4); break;
-        case INK_KVQ_K8V4G32: INK_LAUNCH_KVQ_SPLIT(INK_KVQ_K8V4G32); break;
-        case INK_KVQ_K8V6: INK_LAUNCH_KVQ_SPLIT(INK_KVQ_K8V6); break;
-        case INK_KVQ_K10V6: INK_LAUNCH_KVQ_SPLIT(INK_KVQ_K10V6); break;
-        case INK_KVQ_K4V2: INK_LAUNCH_KVQ_SPLIT(INK_KVQ_K4V2); break;
-        case INK_KVQ_FP8_E5M2: INK_LAUNCH_KVQ_SPLIT(INK_KVQ_FP8_E5M2); break;
-        default: return 0;
+    // Keep MF page summaries up to date on every 16-token boundary whenever MF
+    // buffers are allocated (even while chunk_len < 256), so switching to MF
+    // attention at n_kv > 16384 never reads unbuilt zero centroids.
+    if (slot->mf_k != nullptr && slot->fmt == INK_KVQ_K8V4 && !slot->is_swa && d_nkv != nullptr) {
+        inkwell_kvq_build_mf_tail<<<dim3(1, 8), dim3(128), 0, (cudaStream_t)stream>>>(*slot, d_nkv);
+    }
+    if (use_mf) {
+        const size_t smg = (size_t)(4 * 3 * 128 + 4 * 3 * 2 + 4 * 3 * 16) * 4;
+        inkwell_attn_kvq_gqa3_v2_row_mf_recent<<<dim3(4, 8), dim3(128), smg, (cudaStream_t)stream>>>(
+            *slot, pos, (const float*)Q, (const float*)bias, (const float*)mask, part,
+            (int)nh, d_nkv, (int)q_s2, (int)b_s2, scale, chunk_len, mask_zero,
+            bias_mode, swa, rel_extent, qbuf, qscales);
+        inkwell_attn_mf_mxrec_reduce<<<dim3(24), dim3(32), 0, (cudaStream_t)stream>>>(
+            part, (const float*)mask, d_nkv, chunk_len, (int)nh, g_mf_mxrec);
+        inkwell_attn_kvq_gqa3_v2_mf_old<<<dim3((unsigned)((max_chunks - 4 + INKWELL_KVQ_MF_CHUNK_MULT - 1) / INKWELL_KVQ_MF_CHUNK_MULT), 8), dim3(128), smg, (cudaStream_t)stream>>>(
+            *slot, pos, (const float*)Q, (const float*)bias, (const float*)mask, part,
+            (int)nh, d_nkv, (int)q_s2, (int)b_s2, scale, chunk_len, mask_zero,
+            bias_mode, swa, rel_extent, qbuf, qscales, g_mf_mxrec, mf_tau, mf_delta);
+    } else {
+        switch (slot->fmt) {
+            case INK_KVQ_INT8: INK_LAUNCH_KVQ_SPLIT(INK_KVQ_INT8); break;
+            case INK_KVQ_FP8_E4M3: INK_LAUNCH_KVQ_SPLIT(INK_KVQ_FP8_E4M3); break;
+            case INK_KVQ_K8V4: INK_LAUNCH_KVQ_SPLIT(INK_KVQ_K8V4); break;
+            case INK_KVQ_K8V4G32: INK_LAUNCH_KVQ_SPLIT(INK_KVQ_K8V4G32); break;
+            case INK_KVQ_K8V6: INK_LAUNCH_KVQ_SPLIT(INK_KVQ_K8V6); break;
+            case INK_KVQ_K10V6: INK_LAUNCH_KVQ_SPLIT(INK_KVQ_K10V6); break;
+            case INK_KVQ_K4V2: INK_LAUNCH_KVQ_SPLIT(INK_KVQ_K4V2); break;
+            case INK_KVQ_FP8_E5M2: INK_LAUNCH_KVQ_SPLIT(INK_KVQ_FP8_E5M2); break;
+            default: return 0;
+        }
     }
     #undef INK_LAUNCH_KVQ_SPLIT
     inkwell_attn_decode_reduce_dyn<<<dim3((unsigned)nh), 128, 0, (cudaStream_t)stream>>>(
-        part, (const float*)mask, (float*)out, (int)nh, d_nkv, 128, chunk_len);
+        part, (const float*)mask, (float*)out, (int)nh, d_nkv, 128, chunk_len, use_mf ? 1 : 0,
+        ink_kvq_hadamard_fmt(slot->fmt) ? slot->hv_rot : 0);
     return 1;
 }
 
@@ -4170,7 +4794,7 @@ extern "C" int ink_launch_attn_decode_split_dyn(const void* K, const void* V, co
             chunk_len, qper, nsub);
     }
     inkwell_attn_decode_reduce_dyn<<<dim3((unsigned)nh), 128, 0, st>>>(
-        part, (const float*)mask, (float*)out, (int)nh, d_nkv, (int)hd, chunk_len);
+        part, (const float*)mask, (float*)out, (int)nh, d_nkv, (int)hd, chunk_len, 0, 0);
     return 1;
 }
 
@@ -4629,6 +5253,13 @@ template <int KA, int H>
 __device__ __forceinline__ void sgemv_run(const uint32_t* __restrict__ tb, int tn, int tn_i,
                                           int tk_lo, int tk_hi, const float* __restrict__ xs,
                                           float& a0, float& a1);
+template <int KA, int H>
+__device__ __forceinline__ void sgemv_run_x2(const uint32_t* __restrict__ tb, int tn, int tn_i,
+                                             int tk_lo, int tk_hi,
+                                             const float* __restrict__ xs0,
+                                             const float* __restrict__ xs1,
+                                             float& a00, float& a01,
+                                             float& a10, float& a11);
 
 // ---- M=16-paired "C0c" core (port of opt/kbench/exl3_math2 r2::gemv_m16 MODE 0) ----
 // 16 lanes per tile (sub = threadIdx.x & 15), 2-way in-block tk split
@@ -5089,6 +5720,149 @@ __global__ void __launch_bounds__(256) inkwell_exl3_gemv_sf(
     }
 }
 
+__global__ void __launch_bounds__(256) inkwell_exl3_gemv_sf_x2(
+                                       const uint32_t* __restrict__ trel,
+                                       const float* __restrict__ xh0,
+                                       const float* __restrict__ xh1,
+                                       const uint16_t* __restrict__ svh,
+                                       float* __restrict__ y0,
+                                       float* __restrict__ y1,
+                                       float* __restrict__ t0,
+                                       float* __restrict__ t1,
+                                       int* __restrict__ ctr,
+                                       int tk, int tn, int ka, int halfk) {
+    const int n = tn * 16;
+    const int tkc = (tk + gridDim.y - 1) / gridDim.y;
+    const int tk_lo = blockIdx.y * tkc;
+    const int tk_hi = min(tk_lo + tkc, tk);
+    const int kk = ka * 2 + halfk;
+    extern __shared__ float4 xsm16[];
+    float* xs0 = (float*)xsm16;
+    float* xs1 = xs0 + tk * 16;
+    float* strip0 = xs1 + tk * 16;
+    float* strip1 = strip0 + 128;
+    float* red = strip1 + 128;
+    __shared__ unsigned int ticket;
+    const int e_lo = tk_lo * 16, e_hi = tk_hi * 16;
+    float sx0l = 0.f, sx1l = 0.f;
+    for (int e = e_lo + threadIdx.x; e < e_hi; e += 256) {
+        const float v0 = xh0[e];
+        const float v1 = xh1[e];
+        sx0l += v0;
+        sx1l += v1;
+        xs0[e] = v0;
+        xs1[e] = v1;
+    }
+#pragma unroll
+    for (int s = 16; s; s >>= 1) {
+        sx0l += __shfl_xor_sync(0xffffffffu, sx0l, s);
+        sx1l += __shfl_xor_sync(0xffffffffu, sx1l, s);
+    }
+    if ((threadIdx.x & 31) == 0) {
+        red[threadIdx.x >> 5] = sx0l;
+        red[8 + (threadIdx.x >> 5)] = sx1l;
+    }
+    __syncthreads();
+    float sx0 = 0.f, sx1 = 0.f;
+#pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        sx0 += red[i];
+        sx1 += red[8 + i];
+    }
+    const int tn_i = blockIdx.x * 8 + (threadIdx.x >> 5);
+    const bool live = tn_i < tn;
+    float a00 = 0.f, a01 = 0.f, a10 = 0.f, a11 = 0.f;
+    if (tk_hi > tk_lo && live) {
+        switch (kk) {
+            case 3:  sgemv_run_x2<1, 1>(trel, tn, tn_i, tk_lo, tk_hi, xs0, xs1, a00, a01, a10, a11); break;
+            case 4:  sgemv_run_x2<2, 0>(trel, tn, tn_i, tk_lo, tk_hi, xs0, xs1, a00, a01, a10, a11); break;
+            case 5:  sgemv_run_x2<2, 1>(trel, tn, tn_i, tk_lo, tk_hi, xs0, xs1, a00, a01, a10, a11); break;
+            case 6:  sgemv_run_x2<3, 0>(trel, tn, tn_i, tk_lo, tk_hi, xs0, xs1, a00, a01, a10, a11); break;
+            case 7:  sgemv_run_x2<3, 1>(trel, tn, tn_i, tk_lo, tk_hi, xs0, xs1, a00, a01, a10, a11); break;
+            case 8:  sgemv_run_x2<4, 0>(trel, tn, tn_i, tk_lo, tk_hi, xs0, xs1, a00, a01, a10, a11); break;
+            case 10: sgemv_run_x2<5, 0>(trel, tn, tn_i, tk_lo, tk_hi, xs0, xs1, a00, a01, a10, a11); break;
+            default: __trap();
+        }
+    }
+    a00 += __shfl_xor_sync(0xffffffffu, a00, 1); a01 += __shfl_xor_sync(0xffffffffu, a01, 1);
+    a10 += __shfl_xor_sync(0xffffffffu, a10, 1); a11 += __shfl_xor_sync(0xffffffffu, a11, 1);
+    a00 += __shfl_xor_sync(0xffffffffu, a00, 2); a01 += __shfl_xor_sync(0xffffffffu, a01, 2);
+    a10 += __shfl_xor_sync(0xffffffffu, a10, 2); a11 += __shfl_xor_sync(0xffffffffu, a11, 2);
+    const int lane = threadIdx.x & 31;
+    const float KINV = __half2float(__ushort_as_half(0x1eee));
+    const float KOFF = 1024.f * KINV + __half2float(__ushort_as_half(0xc931));
+    const float off0 = KOFF * sx0;
+    const float off1 = KOFF * sx1;
+    const bool wr = live && ((lane & 3) == 0);
+    const int scol = (threadIdx.x >> 5) * 16 + (lane >> 2);
+    if (gridDim.y == 1) {
+        if (threadIdx.x < 128) {
+            strip0[threadIdx.x] = 0.f;
+            strip1[threadIdx.x] = 0.f;
+        }
+        __syncthreads();
+        if (wr) {
+            strip0[scol]     = fmaf(KINV, a00, off0);
+            strip0[scol + 8] = fmaf(KINV, a01, off0);
+            strip1[scol]     = fmaf(KINV, a10, off1);
+            strip1[scol + 8] = fmaf(KINV, a11, off1);
+        }
+        __syncthreads();
+    } else {
+        if (wr) {
+            const int col = blockIdx.x * 128 + scol;
+            float* d0 = &t0[(size_t)blockIdx.y * n + col];
+            float* d1 = &t1[(size_t)blockIdx.y * n + col];
+            d0[0] = fmaf(KINV, a00, off0); d0[8] = fmaf(KINV, a01, off0);
+            d1[0] = fmaf(KINV, a10, off1); d1[8] = fmaf(KINV, a11, off1);
+        }
+        __threadfence();
+        __syncthreads();
+        if (threadIdx.x == 0) ticket = atomicAdd(&ctr[blockIdx.x], 1u);
+        __syncthreads();
+        if (ticket != gridDim.y - 1) return;
+        __threadfence();
+        if (threadIdx.x == 0) ctr[blockIdx.x] = 0;
+        const int c = blockIdx.x * 128 + threadIdx.x;
+        if (threadIdx.x < 128) {
+            float v0 = 0.f, v1 = 0.f;
+            if (c < n) {
+                for (int z = 0; z < (int)gridDim.y; ++z) {
+                    v0 += __ldcg(&t0[(size_t)z * n + c]);
+                    v1 += __ldcg(&t1[(size_t)z * n + c]);
+                }
+            }
+            strip0[threadIdx.x] = v0;
+            strip1[threadIdx.x] = v1;
+        }
+        __syncthreads();
+    }
+    {
+        const int c = blockIdx.x * 128 + threadIdx.x;
+        const bool live128 = threadIdx.x < 128;
+        for (int s = 1; s < 128; s <<= 1) {
+            const float u0 = !live128 ? 0.f
+                          : (threadIdx.x & s) ? strip0[threadIdx.x - s] - strip0[threadIdx.x]
+                                              : strip0[threadIdx.x] + strip0[threadIdx.x + s];
+            const float u1 = !live128 ? 0.f
+                          : (threadIdx.x & s) ? strip1[threadIdx.x - s] - strip1[threadIdx.x]
+                                              : strip1[threadIdx.x] + strip1[threadIdx.x + s];
+            __syncthreads();
+            if (live128) {
+                strip0[threadIdx.x] = u0;
+                strip1[threadIdx.x] = u1;
+            }
+            __syncthreads();
+        }
+        if (live128 && c < n) {
+            y0[c] = strip0[threadIdx.x] * 0.08838834764831845f
+                  * __half2float(__ushort_as_half(svh[c]));
+            y1[c] = strip1[threadIdx.x] * 0.08838834764831845f
+                  * __half2float(__ushort_as_half(svh[c]));
+        }
+    }
+}
+
 // Batched-token GEMV (spec-decode verify): one weight stream feeds NTOK=8
 // activation sets. t layout: [nky][ntok][n]; xh: [ntok][tk*16].
 __global__ void inkwell_exl3_gemv_dp4a_ntok(const uint32_t* __restrict__ trel,
@@ -5290,6 +6064,61 @@ static bool ch2dense_try_launch(dim3 grid, cudaStream_t stream,
                                 const uint32_t* trel, const float* xh, const uint16_t* svh,
                                 float* y, float* t, int* ctr,
                                 int tk, int tn, int ka, int halfk, int pw16);
+// Target block count for dense EXL3 SGEMV split-K:
+// keep 32 on small GPUs (<=16 SMs, e.g. GTX 1060 = 10 SMs) for bit-exact
+// parity with tuned Pascal, and scale to 4*sm_count (capped at 256) on
+// wider GPUs (e.g. RTX 2060 = 30 -> 120, RTX 5080/4090/5090 -> 256) to
+// avoid tail-wave stalls across high-SM Turing/Ampere/Ada/Blackwell GPUs.
+static int ink_gpu_sm_count() {
+    static int sm = -1;
+    if (sm < 0) {
+        int dev = 0, cnt = 0;
+        if (cudaGetDevice(&dev) == cudaSuccess &&
+            cudaDeviceGetAttribute(&cnt, cudaDevAttrMultiProcessorCount, dev) == cudaSuccess &&
+            cnt > 0) {
+            sm = cnt;
+        } else {
+            sm = 0;
+        }
+    }
+    return sm;
+}
+
+static int ink_sgemv_dense_tgt() {
+    static int tgt = -1;
+    if (tgt < 0) {
+        if (const char* e = getenv("INKWELL_SGEMV_DENSE_TGT")) {
+            tgt = atoi(e);
+        } else {
+            const int sm = ink_gpu_sm_count();
+            if (sm > 16) {
+                tgt = sm * 4;
+                if (tgt > 256) tgt = 256;
+            } else {
+                tgt = 32;
+            }
+        }
+        if (tgt < 1) tgt = 1;
+    }
+    return tgt;
+}
+
+// Default split-K for MoE EXL3 SGEMV (144 base blocks for GU and Down):
+// keep 1 on <48-SM GPUs (GTX 1060, RTX 2060/3060/4060) and use 2 (288 blocks)
+// on >=48-SM GPUs (RTX 3080/3090/4080/4090/5070/5080/5090) to saturate SMs.
+static int ink_sgemv_moe_nky() {
+    static int nky = -1;
+    if (nky < 0) {
+        if (const char* e = getenv("INKWELL_SGEMV_NKY")) {
+            nky = atoi(e);
+        } else {
+            nky = (ink_gpu_sm_count() >= 48) ? 2 : 1;
+        }
+        if (nky < 1) nky = 1;
+    }
+    return nky;
+}
+
 static void exl3_gemv_tail(const void* trel, const void* svh, float* y,
                            long long k, long long n, long long ka, long long halfk,
                            float* scratch, void* stream) {
@@ -5298,7 +6127,7 @@ static void exl3_gemv_tail(const void* trel, const void* svh, float* y,
       if (!no_s && k <= SGEMV_DENSE_MAXK) {
         const int nb = (tn + 7) / 8;
         int nky = 1;
-        { static int tgt = -1; if (tgt < 0) { const char* e = getenv("INKWELL_SGEMV_DENSE_TGT"); tgt = e ? atoi(e) : 32; }
+        { const int tgt = ink_sgemv_dense_tgt();
           while (nb * nky < tgt && nky < 8 && nky * 2 <= tk) nky *= 2; }
         // fused path: gemv_sf absorbs memset + had_out.
         // killswitch INKWELL_NO_SGEMV_FUSE -> the 3-launch chain below.
@@ -5349,6 +6178,73 @@ extern "C" void ink_launch_exl3_gemv(const void* trel, const void* suh, const vo
     exl3_gemv_tail(trel, svh, y, k, n, ka, halfk, scratch, stream);
 }
 
+extern "C" void ink_launch_exl3_gemv_x2(const void* trel, const void* suh, const void* svh,
+                                        const float* x0, const float* x1,
+                                        float* y0, float* y1,
+                                        long long k, long long n, long long ka, long long halfk,
+                                        float* scratch, void* stream) {
+    auto fallback = [&]() {
+        ink_launch_exl3_gemv(trel, suh, svh, x0, y0, k, n, ka, halfk, scratch, stream);
+        ink_launch_exl3_gemv(trel, suh, svh, x1, y1, k, n, ka, halfk, scratch, stream);
+    };
+    const int tk = (int)(k / 16), tn = (int)(n / 16);
+    const int nb = (tn + 7) / 8;
+    int nky = 1;
+    { const int tgt = ink_sgemv_dense_tgt();
+      while (nb * nky < tgt && nky < 8 && nky * 2 <= tk) nky *= 2; }
+    const int kk = (int)(ka * 2 + halfk);
+    static int no_s = -1, no_f = -1;
+    if (no_s < 0) { const char* e = getenv("INKWELL_NO_SGEMV_DENSE"); no_s = e ? atoi(e) : 0; }
+    if (no_f < 0) { const char* e = getenv("INKWELL_NO_SGEMV_FUSE"); no_f = e ? atoi(e) : 0; }
+    if (no_s || no_f || k > SGEMV_DENSE_MAXK || (n % 16) != 0 ||
+            ((ink_pw16_mask() >> kk) & 1) || (nky > 1 && nb > 512)) {
+        fallback();
+        return;
+    }
+    const size_t need = 512 + (size_t)2 * k + (size_t)2 * nky * n;
+    static float* g_x2_scratch = nullptr;
+    static size_t g_x2_cap = 0;
+    if (!g_x2_scratch) {
+        if (cudaMalloc((void**)&g_x2_scratch, need * sizeof(float)) != cudaSuccess) {
+            g_x2_scratch = nullptr;
+            fallback();
+            return;
+        }
+        g_x2_cap = need;
+        if (cudaMemset(g_x2_scratch, 0, 512 * sizeof(float)) != cudaSuccess) {
+            fallback();
+            return;
+        }
+    }
+    if (g_x2_cap < need) {
+        fallback();
+        return;
+    }
+    float* xh0 = g_x2_scratch + 512;
+    float* xh1 = xh0 + k;
+    float* t0 = xh1 + k;
+    float* t1 = t0 + (size_t)nky * n;
+    int* ctr = (int*)g_x2_scratch;
+    { static int hm = -1; if (hm < 0) { hm = getenv("INKWELL_NO_HADMERGE") ? 0 : 1; }
+      if (hm) {
+          HadNArgs a; a.n = 2; a.k = (int)k;
+          a.x[0] = x0; a.x[1] = x1;
+          a.suh[0] = (const uint16_t*)suh; a.suh[1] = (const uint16_t*)suh;
+          a.xh[0] = xh0; a.xh[1] = xh1;
+          inkwell_exl3_had_in_n<<<dim3((unsigned)(k / 128), 2), 128, 512, (cudaStream_t)stream>>>(a);
+      } else {
+          inkwell_exl3_had_in<<<(unsigned)(k / 128), 128, 512, (cudaStream_t)stream>>>(
+              x0, (const uint16_t*)suh, xh0, (int)k);
+          inkwell_exl3_had_in<<<(unsigned)(k / 128), 128, 512, (cudaStream_t)stream>>>(
+              x1, (const uint16_t*)suh, xh1, (int)k);
+      } }
+    dim3 gsz((unsigned)nb, (unsigned)nky, 1);
+    const size_t shmem = (size_t)(2 * tk * 16 + 256 + 16) * sizeof(float);
+    inkwell_exl3_gemv_sf_x2<<<gsz, 256, shmem, (cudaStream_t)stream>>>(
+        (const uint32_t*)trel, xh0, xh1, (const uint16_t*)svh,
+        y0, y1, t0, t1, ctr, tk, tn, (int)ka, (int)halfk);
+}
+
 extern "C" void ink_launch_exl3_gemv_gated(const void* trel, const void* suh, const void* svh,
                                            const float* a, const float* gate, float* y,
                                            long long k, long long n, long long ka, long long halfk,
@@ -5374,30 +6270,6 @@ extern "C" void ink_launch_exl3_dbg_had(const float* x, const void* suh, float* 
 // ===================== EXL3 MoE (per-slot expert descriptors) =====================
 // desc[expert] = 4 u64: {trellis ptr, suh ptr, svh ptr, ka | halfk<<8}
 // All pointers are pinned host-mapped (zero-copy readable on sm_61).
-
-// 128-dim Hadamard via 4 in-register elems/lane + 5 warp-shuffle levels.
-// Element e = lane*4+i inside the warp's 128-block; same butterfly order as
-// the old smem version but with zero __syncthreads and no smem traffic.
-__device__ __forceinline__ void had128_warp(float* __restrict__ v, int ebase) {
-#pragma unroll
-    for (int s = 1; s < 4; s <<= 1) {
-        float u[4];
-#pragma unroll
-        for (int i = 0; i < 4; ++i)
-            u[i] = (i & s) ? v[i ^ s] - v[i] : v[i] + v[i ^ s];
-#pragma unroll
-        for (int i = 0; i < 4; ++i) v[i] = u[i];
-    }
-#pragma unroll
-    for (int s = 4; s < 128; s <<= 1) {
-        const int mask = s >> 2;
-#pragma unroll
-        for (int i = 0; i < 4; ++i) {
-            const float o = __shfl_xor_sync(0xffffffffu, v[i], mask);
-            v[i] = ((ebase + i) & s) ? o - v[i] : v[i] + o;
-        }
-    }
-}
 
 __global__ void inkwell_exl3_had_in_moe(const uint64_t* __restrict__ descs,
                                         const uint64_t* __restrict__ descs2,
@@ -6053,6 +6925,53 @@ __device__ __forceinline__ void sgemv_run(const uint32_t* __restrict__ tb, int t
         for (int j = 0; j < 8; ++j) f[j] = (float)(int)ink_bytesum_u32(pp[j], 0u);
         a0 = fmaf(xa.x, f[0], a0); a0 = fmaf(xa.y, f[1], a0); a0 = fmaf(xc.x, f[2], a0); a0 = fmaf(xc.y, f[3], a0);
         a1 = fmaf(xa.x, f[4], a1); a1 = fmaf(xa.y, f[5], a1); a1 = fmaf(xc.x, f[6], a1); a1 = fmaf(xc.y, f[7], a1);
+    }
+}
+
+template <int KA, int H>
+__device__ __forceinline__ void sgemv_run_x2(const uint32_t* __restrict__ tb, int tn, int tn_i,
+                                             int tk_lo, int tk_hi,
+                                             const float* __restrict__ xs0,
+                                             const float* __restrict__ xs1,
+                                             float& a00, float& a01,
+                                             float& a10, float& a11) {
+    constexpr int NW = 8 * KA + 4 * H;
+    const int t = threadIdx.x & 31;
+    const int R = 32 * NW;
+    int B = (H ? (8 * t + 1) * KA + ((8 * t + 1) >> 1) : (8 * t + 1) * KA) - 16;
+    if (B < 0) B += R;
+    const int w0 = B >> 5, o = B & 31;
+    const int w1 = (w0 + 1 == NW) ? 0 : w0 + 1;
+    const int w2 = (w1 + 1 == NW) ? 0 : w1 + 1;
+    const int r0 = 2 * (t & 3);
+    const size_t stride = (size_t)tn * NW;
+    const uint32_t* p = tb + (size_t)tn_i * NW;
+#pragma unroll 4
+    for (int a = tk_lo; a < tk_hi; ++a) {
+        const uint32_t* q = p + (size_t)a * stride;
+        const int kb = a * 16 + r0;
+        const uint32_t W0 = __ldg(q + w0), W1 = __ldg(q + w1), W2 = __ldg(q + w2);
+        const uint32_t hi = __funnelshift_l(W1, W0, o), lo = __funnelshift_l(W2, W1, o);
+        uint32_t pp[8];
+#define SG_D(j) ((j) * KA + H * (((j) + 1) >> 1))
+        pp[0] = sgemv_mul16(sgemv_win<SG_D(0)>(hi, lo)); pp[1] = sgemv_mul16(sgemv_win<SG_D(1)>(hi, lo));
+        pp[2] = sgemv_mul16(sgemv_win<SG_D(2)>(hi, lo)); pp[3] = sgemv_mul16(sgemv_win<SG_D(3)>(hi, lo));
+        pp[4] = sgemv_mul16(sgemv_win<SG_D(4)>(hi, lo)); pp[5] = sgemv_mul16(sgemv_win<SG_D(5)>(hi, lo));
+        pp[6] = sgemv_mul16(sgemv_win<SG_D(6)>(hi, lo)); pp[7] = sgemv_mul16(sgemv_win<SG_D(7)>(hi, lo));
+#undef SG_D
+        const float2 xa0 = *(const float2*)&xs0[kb], xc0 = *(const float2*)&xs0[kb + 8];
+        const float2 xa1 = *(const float2*)&xs1[kb], xc1 = *(const float2*)&xs1[kb + 8];
+        float f[8];
+#pragma unroll
+        for (int j = 0; j < 8; ++j) f[j] = (float)(int)ink_bytesum_u32(pp[j], 0u);
+        a00 = fmaf(xa0.x, f[0], a00); a10 = fmaf(xa1.x, f[0], a10);
+        a00 = fmaf(xa0.y, f[1], a00); a10 = fmaf(xa1.y, f[1], a10);
+        a00 = fmaf(xc0.x, f[2], a00); a10 = fmaf(xc1.x, f[2], a10);
+        a00 = fmaf(xc0.y, f[3], a00); a10 = fmaf(xc1.y, f[3], a10);
+        a01 = fmaf(xa0.x, f[4], a01); a11 = fmaf(xa1.x, f[4], a11);
+        a01 = fmaf(xa0.y, f[5], a01); a11 = fmaf(xa1.y, f[5], a11);
+        a01 = fmaf(xc0.x, f[6], a01); a11 = fmaf(xc1.x, f[6], a11);
+        a01 = fmaf(xc0.y, f[7], a01); a11 = fmaf(xc1.y, f[7], a11);
     }
 }
 
@@ -7616,8 +8535,7 @@ extern "C" void ink_launch_exl3_moe(const void* descs_g, const void* descs_u, co
     else inkwell_exl3_had_in_moe<<<gin, 128, 0, st>>>(G, U, ids, x, xh, (float*)gu, 2 * NG, KG, nullptr, 0, nullptr, nullptr);
     int nky = 1;
     { const char* e = getenv("INKWELL_MOE_NKY"); if (e) nky = atoi(e); if (nky < 1) nky = 1; }
-    int nky_s = 1;
-    { const char* e = getenv("INKWELL_SGEMV_NKY"); if (e) nky_s = atoi(e); if (nky_s < 1) nky_s = 1; }
+    int nky_s = ink_sgemv_moe_nky();
     static int no_sgemv = -1;
     if (no_sgemv < 0) no_sgemv = getenv("INKWELL_NO_SGEMV") ? atoi(getenv("INKWELL_NO_SGEMV")) : 0;
     const bool sg = !no_sgemv;                  // stream-decode gemv replaces v1+v2 serial
@@ -7771,8 +8689,7 @@ extern "C" void ink_launch_exl3_moe_cached(const void* descs_g, const void* desc
     const bool hadvec = !ink_no_hadvec() && nslots == 8;
     int nky = 1;
     { const char* e = getenv("INKWELL_MOE_NKY"); if (e) nky = atoi(e); if (nky < 1) nky = 1; }
-    int nky_s = 1;
-    { const char* e = getenv("INKWELL_SGEMV_NKY"); if (e) nky_s = atoi(e); if (nky_s < 1) nky_s = 1; }
+    int nky_s = ink_sgemv_moe_nky();
     static int no_sgemv = -1;
     if (no_sgemv < 0) no_sgemv = getenv("INKWELL_NO_SGEMV") ? atoi(getenv("INKWELL_NO_SGEMV")) : 0;
     const bool sg = !no_sgemv;                  // stream-decode gemv replaces v1+v2 serial
@@ -8608,7 +9525,8 @@ extern "C" void ink_launch_exl3_gemv_mz(
           fuse = !(getenv("INKWELL_NO_DENSE_FUSE") || getenv("INKWELL_NO_SGEMV_DENSE") || getenv("INKWELL_NO_SGEMV_FUSE"));
       }
       if (fuse && nz > 1 && nz <= GEMV_SF_BATCH_MAXP && ink_pw16_mask() == 0) {
-          static int tgt = -1; if (tgt < 0) { const char* e = getenv("INKWELL_SGEMV_DENSE_TGT"); tgt = e ? atoi(e) : 32; }
+          int tgt = ink_sgemv_dense_tgt();
+          if (tgt > 128) tgt = 128;
           GemvSfBatchArgs ba = {};
           bool ok = true;
           int maxnb = 0;

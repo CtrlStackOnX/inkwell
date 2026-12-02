@@ -68,6 +68,15 @@ pub struct KvQSlot {
     pub krow: i32,
     pub vrow: i32,
     pub mrow: i32,
+    pub hv_rot: i32,
+    pub hk_rot: i32,
+    pub mf_k: *mut u8,
+    pub mf_v: *mut u8,
+    pub mf_m: *mut u8,
+    pub mf_pages: i32,
+    pub pkv_pat: *mut f32,
+    pub pkv_idx: *mut u8,
+    pub pkv_npat: *mut i32,
 }
 
 #[repr(C)]
@@ -97,6 +106,7 @@ extern "C" {
     fn ink_launch_attn_decode_dyn(K: *const c_void, V: *const c_void, Q: *const f32, bias: *const f32, mask: *const f32, out: *mut f32, nh: i64, hkv: i64, d_nkv: *const i32, hd: i64, cap: i64, k_s1: i64, k_s2: i64, v_s1: i64, v_s2: i64, q_s2: i64, b_s2: i64, scale: f32, kv16: i32, use_split: i32, allow_gqa: i32, chunk_len: i32, split_min: i64, stream: *mut c_void);
     fn ink_launch_kvq_append(kcur: *const f32, vcur: *const f32, pos: *const i32, slot: *const KvQSlot, dep: *mut f32, stream: *mut c_void);
     fn ink_launch_kvq_write_batch(k: *const f32, v: *const f32, slot: *const KvQSlot, c: i32, pos0: i32, stream: *mut c_void);
+    fn ink_launch_kvq_build_mf_summary(slot: *const KvQSlot, page0: i32, n_pages: i32, stream: *mut c_void);
     fn ink_launch_attn_kvq_dyn(slot: *const KvQSlot, pos: *const i32, d_nkv: *const i32, q: *const c_void, bias: *const c_void, mask: *const c_void, out: *mut c_void, nh: i64, cap: i64, q_s2: i64, b_s2: i64, scale: f32, chunk_len: i32, mask_zero: i32, bias_mode: i32, swa: i32, rel_extent: i32, stream: *mut c_void) -> i32;
     fn ink_launch_mmvq_iq2_s_moe_i8(wp: *const *const c_void, x: *const f32, y: *mut f32, nrows: i64, ncols: i64, x_stride: i64, nslots: i32, stream: *mut c_void);
     fn ink_launch_mmvq_iq2_xs_moe_i8(wp: *const *const c_void, x: *const f32, y: *mut f32, nrows: i64, ncols: i64, x_stride: i64, nslots: i32, stream: *mut c_void);
@@ -106,6 +116,7 @@ extern "C" {
     fn ink_launch_mmvq_nvfp4_moe_i8(wp: *const *const c_void, x: *const f32, y: *mut f32, nrows: i64, ncols: i64, x_stride: i64, nslots: i32, stream: *mut c_void);
     fn ink_launch_situ_pair(gu: *const f32, sgu: *const f32, hid: *mut f32, beta: f32, lin_beta: f32, ncols: i64, nslots: i64, stream: *mut c_void);
     fn ink_launch_exl3_gemv(trel: *const c_void, suh: *const c_void, svh: *const c_void, x: *const f32, y: *mut f32, k: i64, n: i64, ka: i64, halfk: i64, scratch: *mut f32, stream: *mut c_void);
+    fn ink_launch_exl3_gemv_x2(trel: *const c_void, suh: *const c_void, svh: *const c_void, x0: *const f32, x1: *const f32, y0: *mut f32, y1: *mut f32, k: i64, n: i64, ka: i64, halfk: i64, scratch: *mut f32, stream: *mut c_void);
     fn ink_launch_exl3_gemv_gated(trel: *const c_void, suh: *const c_void, svh: *const c_void, a: *const f32, gate: *const f32, y: *mut f32, k: i64, n: i64, ka: i64, halfk: i64, scratch: *mut f32, stream: *mut c_void);
     fn ink_launch_exl3_gemv_ntok(trel: *const c_void, suh: *const c_void, svh: *const c_void, x: *const f32, y: *mut f32, k: i64, n: i64, ka: i64, halfk: i64, scratch: *mut f32, stream: *mut c_void);
     fn ink_launch_exl3_moe(dg: *const c_void, du: *const c_void, dd: *const c_void, ids: *const i32, x: *const f32, xh: *mut f32, gu: *mut f32, hid: *mut f32, dn: *mut f32, w: *const f32, out: *mut f32, nslots: i32, stream: *mut c_void, staging: *mut c_void, sdescs_g: *mut c_void, sdescs_u: *mut c_void, sdescs_d: *mut c_void, on_dev: i32, v2_descs_ok: i32, conv_w: *const f32, conv_res: *const f32, conv_state: *mut f32, conv_region_off: i32, conv_scale: f32);
@@ -134,6 +145,7 @@ extern "C" {
     fn ink_launch_conv_step(x_in: *const f32, state: *mut f32, region_off: i32, w: *const f32, dyn_p: *const f32, ch: i32, n_heads: i32, scale: f32, out: *mut f32, snap: *mut f32, stream: *mut c_void);
     fn ink_launch_conv_step_add(x_in: *const f32, state: *mut f32, region_off: i32, w: *const f32, dyn_p: *const f32, residual: *const f32, ch: i32, n_heads: i32, scale: f32, out: *mut f32, snap: *mut f32, stream: *mut c_void);
     fn ink_launch_ctrl_apply(g3: *const f32, cur: *const f32, msg: *const f32, y: *mut f32, n: i32, ng: i32, stream: *mut c_void);
+    fn ink_launch_loopcd_logits(z_r: *const f32, z_ref: *const f32, out: *mut f32, n: i32, omega: f32, adaptive: i32, softcap: f32, ctrl_mask: *const u32, stream: *mut c_void);
     fn ink_launch_rms2cat(x0: *const f32, x1: *const f32, y: *mut f32, n: i32, eps: f32, stream: *mut c_void);
     fn ink_launch_gf_apply(x: *const c_void, x_is_bf16: i32, y: *const f32, cur: *const f32, msg: *const f32, dst: *mut f32, n: i32, fo: i32, stream: *mut c_void);
     fn ink_launch_rms2down(x0: *const f32, x1: *const f32, w: *const c_void, w_is_bf16: i32, dst: *mut f32, n: i32, nrows: i32, eps: f32, stream: *mut c_void);
@@ -149,8 +161,10 @@ extern "C" {
     fn ink_launch_attn_qkvr_prep(proj: *const f32, nmax: i32, dynkv: *const f32,
         kw: *const f32, vw: *const f32, qw: *const f32, rw: *const f32,
         tau: *const f32, state: *mut f32, k_region_off: i32, v_region_off: i32,
-        out: *mut f32, kvpos: *const i32, kdst: *mut c_void, vdst: *mut c_void, kvcap: i32,
-        hd: i32, nh: i32, hkv: i32, nrel: i32,
+        out: *mut f32, kvpos: *const i32, kdst: *mut c_void, vdst: *mut c_void,
+        kvq_kq: *mut u8, kvq_vq: *mut u8, kvq_meta: *mut u8,
+        kvq_pkv_pat: *mut f32, kvq_pkv_idx: *mut u8, kvq_pkv_npat: *mut i32, kvq_cap: i32, kvq_is_swa: i32, kvq_hv_rot: i32, kvq_hk_rot: i32,
+        kvcap: i32, hd: i32, nh: i32, hkv: i32, nrel: i32,
         conv_scale: f32, qk_thr: f32, rel_thr: f32,
         sink_w: *const c_void, sink_inp: *const f32, sink_rel_bias: *const c_void,
         sink_pos: *const c_void, sink_dnkv: *const i32,
@@ -754,6 +768,14 @@ pub unsafe fn kvq_write_batch_async(k: *const f32, v: *const f32, slot: *const K
     unsafe { ink_launch_kvq_write_batch(k, v, slot, c, pos0, stream()) };
 }
 
+/// Build mean-field page summaries for a quantized KV cache pass.
+///
+/// # Safety
+/// Device pointers must remain live for the stream operation.
+pub unsafe fn kvq_build_mf_summary_async(slot: *const KvQSlot, page0: i32, n_pages: i32) {
+    unsafe { ink_launch_kvq_build_mf_summary(slot, page0, n_pages, stream()) };
+}
+
 /// Dynamic-n_kv split-K decode attention over quantized KV.
 ///
 /// # Safety
@@ -991,6 +1013,17 @@ pub unsafe fn exl3_gemv_async(trel: *const c_void, suh: *const c_void, svh: *con
     unsafe { ink_launch_exl3_gemv(trel, suh, svh, x, y, k as i64, n as i64, ka as i64, halfk as i64, scratch, stream()) };
 }
 
+/// Two-input EXL3 trellis GEMV sharing one weight stream: row 0 is `x0`'s
+/// output and row 1 is `x1`'s output.
+///
+/// # Safety
+/// Raw device pointers; launched on the ggml cuda stream.
+pub unsafe fn exl3_gemv_x2_async(trel: *const c_void, suh: *const c_void, svh: *const c_void,
+    x0: *const f32, x1: *const f32, y0: *mut f32, y1: *mut f32,
+    k: usize, n: usize, ka: usize, halfk: bool, scratch: *mut f32) {
+    unsafe { ink_launch_exl3_gemv_x2(trel, suh, svh, x0, x1, y0, y1, k as i64, n as i64, ka as i64, halfk as i64, scratch, stream()) };
+}
+
 /// EXL3 GEMV whose input is the elementwise product `a * sigmoid(gate)`,
 /// evaluated exactly before the input Hadamard.
 ///
@@ -1036,6 +1069,12 @@ extern "C" {
 /// Raw device pointers; launched on the current stream.
 pub unsafe fn argmax_async(x: *const c_void, n: usize, out: *mut u32, ctr: *mut u32) {
     unsafe { ink_launch_argmax(x.cast(), n as i32, out, ctr, stream()) };
+}
+#[expect(missing_docs, reason = "stream-ordered raw-device-pointer FFI wrapper")]
+#[expect(clippy::cast_possible_truncation, clippy::cast_possible_wrap, reason = "vocab < i32::MAX")]
+pub unsafe fn loopcd_logits_async(z_r: *const f32, z_ref: *const f32, out: *mut f32,
+    n: usize, omega: f32, adaptive: i32, softcap: f32, ctrl_mask: *const u32) {
+    unsafe { ink_launch_loopcd_logits(z_r, z_ref, out, n as i32, omega, adaptive, softcap, ctrl_mask, stream()) };
 }
 /// Record `e` on stream `s`.
 ///
@@ -1086,15 +1125,18 @@ pub unsafe fn conv_step_add_async(x_in: *const f32, state: *mut f32, region_off:
 pub unsafe fn attn_qkvr_prep_async(proj: *const f32, nmax: i32, dynkv: *const f32,
     kw: *const f32, vw: *const f32, qw: *const f32, rw: *const f32,
     tau: *const f32, state: *mut f32, k_region_off: i32, v_region_off: i32,
-    out: *mut f32, kvpos: *const i32, kdst: *mut c_void, vdst: *mut c_void, kvcap: i32,
-    hd: i32, nh: i32, hkv: i32, nrel: i32,
+    out: *mut f32, kvpos: *const i32, kdst: *mut c_void, vdst: *mut c_void,
+    kvq_kq: *mut u8, kvq_vq: *mut u8, kvq_meta: *mut u8,
+        kvq_pkv_pat: *mut f32, kvq_pkv_idx: *mut u8, kvq_pkv_npat: *mut i32, kvq_cap: i32, kvq_is_swa: i32, kvq_hv_rot: i32, kvq_hk_rot: i32,
+    kvcap: i32, hd: i32, nh: i32, hkv: i32, nrel: i32,
     conv_scale: f32, qk_thr: f32, rel_thr: f32,
     sink_w: *const c_void, sink_inp: *const f32, sink_rel_bias: *const c_void,
     sink_pos: *const c_void, sink_dnkv: *const i32,
     sink_bias_off: i32, sink_ystride: i32, sink_nkv_static: i32, sink_ncols2: i32,
     sink_mode: i32, sink_swa: i32, sink_rel_extent: i32) {
     unsafe { ink_launch_attn_qkvr_prep(proj, nmax, dynkv, kw, vw, qw, rw, tau, state,
-        k_region_off, v_region_off, out, kvpos, kdst, vdst, kvcap, hd, nh, hkv, nrel,
+        k_region_off, v_region_off, out, kvpos, kdst, vdst, kvq_kq, kvq_vq, kvq_meta,
+        kvq_pkv_pat, kvq_pkv_idx, kvq_pkv_npat, kvq_cap, kvq_is_swa, kvq_hv_rot, kvq_hk_rot, kvcap, hd, nh, hkv, nrel,
         conv_scale, qk_thr, rel_thr, sink_w, sink_inp, sink_rel_bias, sink_pos, sink_dnkv,
         sink_bias_off, sink_ystride, sink_nkv_static, sink_ncols2,
         sink_mode, sink_swa, sink_rel_extent, stream()) };

@@ -258,6 +258,51 @@ __device__ __forceinline__ float df_bf16_hi(unsigned int u) {
     return __uint_as_float(u & 0xffff0000u);
 }
 
+__device__ __forceinline__ int df_k8v4_tile_rem(int cap, int tile) {
+    return max(0, min(16, cap - tile * 16));
+}
+__device__ __forceinline__ int df_k8v4_row_units(int rem, int s) {
+    return s < rem ? (s + 8 < rem ? 2 : 1) : 0;
+}
+__device__ __forceinline__ int df_k8v4_units_before(int rem, int s) {
+    int u = 0;
+    #pragma unroll
+    for (int z = 0; z < 8; ++z) if (z < s) u += df_k8v4_row_units(rem, z);
+    return u;
+}
+__device__ __forceinline__ int df_k8v4_dim_unit(int cap, int qrow, int sl) {
+    const int tile = qrow >> 4;
+    const int t = qrow & 15;
+    const int rem = df_k8v4_tile_rem(cap, tile);
+    const int s = t & 7;
+    const int half = t >> 3;
+    const int cnt = df_k8v4_row_units(rem, s);
+    return df_k8v4_units_before(rem, s) * 16 + sl * cnt + half;
+}
+__device__ __forceinline__ int df_k8v4_row_unit(int cap, int qrow) {
+    const int tile = qrow >> 4;
+    const int t = qrow & 15;
+    const int rem = df_k8v4_tile_rem(cap, tile);
+    return df_k8v4_units_before(rem, t & 7) + (t >> 3);
+}
+__device__ __forceinline__ unsigned char* df_k8v4_kptr_mut(unsigned char* kq, int cap, int qrow, int hk, int d) {
+    const int tile = qrow >> 4;
+    const int unit = df_k8v4_dim_unit(cap, qrow, d >> 3);
+    return kq + (size_t)hk * cap * 128 + (size_t)tile * 2048 + unit * 8 + (d & 7);
+}
+__device__ __forceinline__ unsigned char* df_k8v4_vptr_mut(unsigned char* vq, int cap, int qrow, int hk, int d) {
+    const int tile = qrow >> 4;
+    const int unit = df_k8v4_dim_unit(cap, qrow, d >> 2);
+    return vq + (size_t)hk * cap * 64 + (size_t)tile * 1024 + unit * 4 + (d & 3);
+}
+__device__ __forceinline__ unsigned char* df_k8v4_mptr_mut(unsigned char* meta, int cap, int qrow, int hk) {
+    const int tile = qrow >> 4;
+    return meta + (size_t)hk * cap * 12 + (size_t)tile * 192 + df_k8v4_row_unit(cap, qrow) * 12;
+}
+__device__ __forceinline__ float df_kvq_half_as_float(unsigned int x) {
+    return __half2float(__ushort_as_half((unsigned short)x));
+}
+
 __global__ void __launch_bounds__(256) inkwell_attn_qkvr_prep(
         const float* __restrict__ proj, int nmax,
         const float* __restrict__ dynkv,
@@ -267,6 +312,9 @@ __global__ void __launch_bounds__(256) inkwell_attn_qkvr_prep(
         float* __restrict__ state, int k_region_off, int v_region_off,
         float* __restrict__ out,
         const int* __restrict__ kvpos, __half* __restrict__ kdst, __half* __restrict__ vdst,
+        unsigned char* kvq_kq, unsigned char* kvq_vq, unsigned char* kvq_meta,
+        float* kvq_pkv_pat, uint8_t* kvq_pkv_idx, int* kvq_pkv_npat,
+        int kvq_cap, int kvq_is_swa, int kvq_hv_rot, int kvq_hk_rot,
         int kvcap, int hd, int nh, int hkv, int nrel,
         float conv_scale, float qk_thr, float rel_thr,
         const __nv_bfloat16* __restrict__ sink_w,
@@ -280,6 +328,13 @@ __global__ void __launch_bounds__(256) inkwell_attn_qkvr_prep(
     __shared__ float s_sr[16];
     __shared__ float s_sinkbuf[32];
     __shared__ float s_sink;
+    __shared__ float s_kmx[128];
+    __shared__ float s_ksc[2];
+    __shared__ float s_vmin[128];
+    __shared__ float s_vmax[128];
+    __shared__ float s_vsc[2];
+    __shared__ float s_vmn[2];
+    __shared__ unsigned char s_qv[128];
     const int b = blockIdx.x;
     const int i = threadIdx.x;
     if (b < nh) {
@@ -308,12 +363,49 @@ __global__ void __launch_bounds__(256) inkwell_attn_qkvr_prep(
         __syncthreads();
         const float c = i < hd ? s_conv[i] : 0.f;
         const float f = df_clip_factor(c, qk_thr);
+        float y = 0.f;
         if (i < hd) {
-            const float y = c * f;
+            y = c * f;
             out[(size_t)nh * hd + (size_t)h * hd + i] = y;
             if (kdst) {
                 const int pos = kvpos[0];
                 kdst[((size_t)h * kvcap + pos) * hd + i] = __float2half(y);
+            }
+        }
+        if (kvq_kq) {
+            const int pos = kvpos[0];
+            const int qrow = kvq_is_swa ? pos % kvq_cap : pos;
+            if (kvq_hk_rot) {
+                if (i < 128) s_conv[i] = y;
+                __syncthreads();
+                ink_had128_smem(s_conv, i, i < 128);
+                if (i < 128) y = s_conv[i];
+            }
+            if (i < 128) s_kmx[i] = fabsf(y);
+            __syncthreads();
+            for (int s = 32; s > 0; s >>= 1) {
+                if (i < 128) {
+                    const int r = i & 63;
+                    if (r < s) s_kmx[i] = fmaxf(s_kmx[i], s_kmx[i + s]);
+                }
+                __syncthreads();
+            }
+            if (i == 0 || i == 64) {
+                const float den = __fdiv_rn(s_kmx[i], 127.f);
+                s_ksc[i >> 6] = df_kvq_half_as_float((unsigned int)__half_as_ushort(__float2half_rn(den)));
+            }
+            __syncthreads();
+            if (i < 128) {
+                const int kg = i >> 6;
+                const float den = s_ksc[kg] == 0.f ? 1.f : s_ksc[kg];
+                int q = (int)nearbyintf(__fdiv_rn(y, den));
+                q = min(127, max(-127, q));
+                df_k8v4_kptr_mut(kvq_kq, kvq_cap, qrow, h, i)[0] = (unsigned char)(q & 0xff);
+            }
+            if (i == 127) {
+                __half* mh = (__half*)df_k8v4_mptr_mut(kvq_meta, kvq_cap, qrow, h);
+                mh[0] = __float2half_rn(s_ksc[0]);
+                mh[1] = __float2half_rn(s_ksc[1]);
             }
         }
         return;
@@ -339,6 +431,102 @@ __global__ void __launch_bounds__(256) inkwell_attn_qkvr_prep(
                 __half* d = vdst + ((size_t)h * kvcap + pos) * hd + 4 * i;
                 d[0] = __float2half(r.x); d[1] = __float2half(r.y);
                 d[2] = __float2half(r.z); d[3] = __float2half(r.w);
+            }
+            if (kvq_vq) *(float4*)(s_conv + 4 * i) = r;
+        }
+        if (kvq_vq) {
+            __syncthreads();
+            if (kvq_hv_rot) ink_had128_smem(s_conv, i, i < 128);
+            const int pos = kvpos[0];
+            const int qrow = kvq_is_swa ? pos % kvq_cap : pos;
+            if (kvq_pkv_pat != nullptr && kvq_pkv_idx != nullptr &&
+                    kvq_pkv_npat != nullptr && kvq_pkv_npat[h] > 0) {
+                if (i < 128) {
+                    s_vmin[i] = s_conv[i];
+                    s_vmax[i] = s_conv[i];
+                }
+                __syncthreads();
+                for (int st = 64; st > 0; st >>= 1) {
+                    if (i < st) {
+                        s_vmin[i] = fminf(s_vmin[i], s_vmin[i + st]);
+                        s_vmax[i] = fmaxf(s_vmax[i], s_vmax[i + st]);
+                    }
+                    __syncthreads();
+                }
+                const float raw_range = s_vmax[0] - s_vmin[0];
+                __syncthreads();
+                const float* pbase = kvq_pkv_pat + (size_t)h * 16 * 128;
+                int best_p = 0;
+                float best_range = 1e30f;
+                for (int p = 0; p < 16; ++p) {
+                    if (i < 128) {
+                        const float diff = s_conv[i] - pbase[p * 128 + i];
+                        s_vmin[i] = diff;
+                        s_vmax[i] = diff;
+                    }
+                    __syncthreads();
+                    for (int st = 64; st > 0; st >>= 1) {
+                        if (i < st) {
+                            s_vmin[i] = fminf(s_vmin[i], s_vmin[i + st]);
+                            s_vmax[i] = fmaxf(s_vmax[i], s_vmax[i + st]);
+                        }
+                        __syncthreads();
+                    }
+                    const float d_mm = s_vmax[0] - s_vmin[0];
+                    if (d_mm < best_range) {
+                        best_range = d_mm;
+                        best_p = p;
+                    }
+                    __syncthreads();
+                }
+                if (best_range <= 0.90f * raw_range) {
+                    if (i < 128) s_conv[i] -= pbase[best_p * 128 + i];
+                    if (i == 0) kvq_pkv_idx[(size_t)qrow * 8 + h] = (uint8_t)best_p;
+                } else {
+                    if (i == 0) kvq_pkv_idx[(size_t)qrow * 8 + h] = 255u;
+                }
+                __syncthreads();
+            }
+            if (i < 128) {
+                const float v = s_conv[i];
+                s_vmin[i] = v;
+                s_vmax[i] = v;
+            }
+            __syncthreads();
+            for (int st = 32; st > 0; st >>= 1) {
+                if (i < 128) {
+                    const int r = i & 63;
+                    if (r < st) {
+                        s_vmin[i] = fminf(s_vmin[i], s_vmin[i + st]);
+                        s_vmax[i] = fmaxf(s_vmax[i], s_vmax[i + st]);
+                    }
+                }
+                __syncthreads();
+            }
+            if (i < 128 && (i & 63) == 0) {
+                const int vg = i >> 6;
+                s_vsc[vg] = df_kvq_half_as_float((unsigned int)__half_as_ushort(__float2half_rn(__fdiv_rn(s_vmax[i] - s_vmin[i], 15.f))));
+                s_vmn[vg] = df_kvq_half_as_float((unsigned int)__half_as_ushort(__float2half_rn(s_vmin[i])));
+            }
+            __syncthreads();
+            if (i < 128) {
+                const int vg = i >> 6;
+                const float den = s_vsc[vg] == 0.f ? 1.f : s_vsc[vg];
+                int q = (int)nearbyintf(__fdiv_rn(s_conv[i] - s_vmn[vg], den));
+                q = min(15, max(0, q));
+                s_qv[i] = (unsigned char)q;
+            }
+            __syncthreads();
+            if (i < 64) {
+                df_k8v4_vptr_mut(kvq_vq, kvq_cap, qrow, h, i)[0] =
+                    (unsigned char)(s_qv[2 * i] | (s_qv[2 * i + 1] << 4));
+            }
+            if (i == 127) {
+                __half* mh = (__half*)df_k8v4_mptr_mut(kvq_meta, kvq_cap, qrow, h);
+                mh[2] = __float2half_rn(s_vsc[0]);
+                mh[3] = __float2half_rn(s_vmn[0]);
+                mh[4] = __float2half_rn(s_vsc[1]);
+                mh[5] = __float2half_rn(s_vmn[1]);
             }
         }
         return;
@@ -395,7 +583,7 @@ __global__ void __launch_bounds__(256) inkwell_attn_qkvr_prep(
         const float4 r2 = ((const float4*)s_sr)[2];
         const float4 r3 = ((const float4*)s_sr)[3];
         const int nkv = sink_dnkv ? *sink_dnkv : sink_nkv_static;
-        const int pos = (sink_mode >= 0) ? *sink_pos : 0;
+        const int pos = (sink_mode >= 0 && sink_mode != 3) ? *sink_pos : 0;
         float* kq_b = out + sink_bias_off;
         for (int j = i; j < nkv; j += 256) {
             int rp2;
@@ -413,10 +601,12 @@ __global__ void __launch_bounds__(256) inkwell_attn_qkvr_prep(
                 }
             } else if (sink_mode == 2) {
                 rp2 = nkv - 1 - j;
+            } else if (sink_mode == 3) {
+                rp2 = j;
             } else {
                 rp2 = pos - j;
             }
-            if (sink_mode >= 0) rp2 = min(rp2, sink_rel_extent);
+            if (sink_mode >= 0 && sink_mode != 3) rp2 = min(rp2, sink_rel_extent);
             const uint4* rb = (const uint4*)(sink_rel_bias + (size_t)rp2 * 16);
             const uint4 q0 = __ldg(&rb[0]);
             const uint4 q1 = __ldg(&rb[1]);
@@ -446,7 +636,10 @@ extern "C" void ink_launch_attn_qkvr_prep(
         const float* proj, int nmax, const float* dynkv,
         const float* kw, const float* vw, const float* qw, const float* rw,
         const float* tau, float* state, int k_region_off, int v_region_off,
-        float* out, const int* kvpos, void* kdst, void* vdst, int kvcap,
+        float* out, const int* kvpos, void* kdst, void* vdst,
+        unsigned char* kvq_kq, unsigned char* kvq_vq, unsigned char* kvq_meta,
+        float* kvq_pkv_pat, uint8_t* kvq_pkv_idx, int* kvq_pkv_npat,
+        int kvq_cap, int kvq_is_swa, int kvq_hv_rot, int kvq_hk_rot, int kvcap,
         int hd, int nh, int hkv, int nrel,
         float conv_scale, float qk_thr, float rel_thr,
         const void* sink_w, const float* sink_inp, const void* sink_rel_bias,
@@ -455,7 +648,9 @@ extern "C" void ink_launch_attn_qkvr_prep(
         int sink_mode, int sink_swa, int sink_rel_extent, void* stream) {
     inkwell_attn_qkvr_prep<<<2 * nh + 2 * hkv, 256, 0, (cudaStream_t)stream>>>(
         proj, nmax, dynkv, kw, vw, qw, rw, tau, state, k_region_off, v_region_off,
-        out, kvpos, (__half*)kdst, (__half*)vdst, kvcap, hd, nh, hkv, nrel,
+        out, kvpos, (__half*)kdst, (__half*)vdst, kvq_kq, kvq_vq, kvq_meta,
+        kvq_pkv_pat, kvq_pkv_idx, kvq_pkv_npat,
+        kvq_cap, kvq_is_swa, kvq_hv_rot, kvq_hk_rot, kvcap, hd, nh, hkv, nrel,
         conv_scale, qk_thr, rel_thr,
         (const __nv_bfloat16*)sink_w, sink_inp, (const __nv_bfloat16*)sink_rel_bias,
         (const int*)sink_pos, sink_dnkv,

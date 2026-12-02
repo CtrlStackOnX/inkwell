@@ -344,7 +344,9 @@ impl Engine {
                     .map_err(|e| format!("failed to open safetensors repo {model_path}: {e}"))?
             };
             inkwell_run::prof::mark("strepo_done");
-            Runner::load_st(&repo, &cfg, max_ctx_i64)
+            let mut r = Runner::load_st(&repo, &cfg, max_ctx_i64);
+            r.set_loopcd_ctrl_mask(&tokenizer.control_token_mask(cfg.vocab_unpadded as usize));
+            r
         } else {
             let gg = gg_opt.as_ref().expect("standalone gguf loaded");
             Runner::load(gg, &cfg, max_ctx_i64)

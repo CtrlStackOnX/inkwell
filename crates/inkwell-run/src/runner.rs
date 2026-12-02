@@ -96,6 +96,60 @@ fn attn_chunk_len(regime: u8) -> i32 {
     i32::try_from(v).expect("attention chunk length fits i32")
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LoopCdMode {
+    Off,
+    Hidden,
+    Logits,
+    Adaptive,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct LoopCdCfg {
+    mode: LoopCdMode,
+    omega: f32,
+    ref_pass: usize,
+}
+
+fn loopcd_cfg(np: usize) -> LoopCdCfg {
+    static CFG: std::sync::OnceLock<LoopCdCfg> = std::sync::OnceLock::new();
+    let mut cfg = *CFG.get_or_init(|| {
+        let mode_s = std::env::var("INKWELL_LOOPCD_MODE")
+            .unwrap_or_else(|_| "off".into())
+            .trim()
+            .to_ascii_lowercase();
+        let mode = match mode_s.as_str() {
+            "" | "off" => LoopCdMode::Off,
+            "hidden" => LoopCdMode::Hidden,
+            "logits" => LoopCdMode::Logits,
+            "adaptive" => LoopCdMode::Adaptive,
+            other => panic!("unknown INKWELL_LOOPCD_MODE={other}; expected off|hidden|logits|adaptive"),
+        };
+        let omega_default = match mode {
+            LoopCdMode::Hidden => 0.40,
+            LoopCdMode::Logits | LoopCdMode::Adaptive => 0.50,
+            LoopCdMode::Off => 0.0,
+        };
+        let omega = match std::env::var("INKWELL_LOOPCD_OMEGA") {
+            Ok(v) => v.parse::<f32>().unwrap_or(f32::NAN),
+            Err(_) => omega_default,
+        };
+        let ref_default = match mode {
+            LoopCdMode::Hidden => 1,
+            LoopCdMode::Logits | LoopCdMode::Adaptive | LoopCdMode::Off => 0,
+        };
+        let ref_pass = std::env::var("INKWELL_LOOPCD_REF").ok()
+            .and_then(|v| v.parse::<i128>().ok())
+            .unwrap_or(i128::from(ref_default))
+            .max(0) as usize;
+        LoopCdCfg { mode, omega, ref_pass }
+    });
+    cfg.ref_pass = cfg.ref_pass.min(np.saturating_sub(1));
+    if cfg.omega == 0.0 || !cfg.omega.is_finite() {
+        cfg.mode = LoopCdMode::Off;
+    }
+    cfg
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum KvFormat {
@@ -157,6 +211,7 @@ struct KvQPass {
     buf: inkwell_cuda::DevBuf,
     desc: inkwell_cuda::KvQSlot,
     bytes: usize,
+    mf_bytes: usize,
 }
 
 #[derive(Debug)]
@@ -200,8 +255,29 @@ impl KvQ {
         let hp_cap = if local > 0 { sinks + local } else { 0 };
         let qbytes = cap as usize * (krow + vrow + mrow);
         let hp_one = 8 * hp_cap as usize * 128 * 2;
-        let total = qbytes + 2 * hp_one + 512;
-        let buf = inkwell_cuda::DevBuf::new_bytes(total);
+        let pkv_enabled = std::env::var("INKWELL_KVQ_PKV").is_ok_and(|v| v == "1")
+            && matches!(fmt, KvFormat::K8V4 | KvFormat::K4V2) && hp_cap == 0;
+        let base_total = qbytes + 2 * hp_one + 512;
+        let pkv_pat_bytes = if pkv_enabled { 8 * 16 * 128 * 4 } else { 0 };
+        let pkv_idx_bytes = if pkv_enabled { cap as usize * 8 } else { 0 };
+        let pkv_npat_bytes = if pkv_enabled { 8 * 4 } else { 0 };
+        let pkv_pat_off = if pkv_enabled { (base_total + 255) & !255 } else { base_total };
+        let pkv_idx_off = pkv_pat_off + pkv_pat_bytes;
+        let pkv_npat_off = if pkv_enabled { (pkv_idx_off + pkv_idx_bytes + 255) & !255 } else { pkv_idx_off };
+        let total = if pkv_enabled { (pkv_npat_off + pkv_npat_bytes + 255) & !255 } else { base_total };
+        // MF page attention is opt-in via INKWELL_KVQ_MF_TAU (> 0); default off preserves >=0.983 decode EAR.
+        let mf_tau_default = 0.0f32;
+        let mf_enabled = std::env::var("INKWELL_KVQ_MF_TAU").ok()
+            .and_then(|v| v.parse::<f32>().ok()).unwrap_or(mf_tau_default) > 0.0
+            && !pkv_enabled && !is_swa && fmt == KvFormat::K8V4 && cap >= 4096;
+        let mf_pages = if mf_enabled { cap / 16 } else { 0 };
+        let mf_bytes = if mf_enabled { mf_pages as usize * (1024 + 512 + 96) } else { 0 };
+        let mf_off = if mf_enabled { (total + 255) & !255 } else { total };
+        let hv_env = std::env::var("INKWELL_KVQ_HV").ok();
+        let hv = if fmt == KvFormat::K8V4 { hv_env.as_deref() != Some("0") } else { hv_env.as_deref() == Some("1") };
+        let hk = std::env::var("INKWELL_KVQ_HK").is_ok_and(|v| v == "1");
+        let rot_fmt = matches!(fmt, KvFormat::K8V4 | KvFormat::K8V4G32 | KvFormat::K8V6 | KvFormat::Int8);
+        let buf = inkwell_cuda::DevBuf::new_bytes(mf_off + mf_bytes);
         buf.zero();
         let base = buf.dev_ptr() as usize;
         let mut off = 0usize;
@@ -212,11 +288,30 @@ impl KvQ {
         let khp = base + off; off += hp_one;
         off = (off + 255) & !255;
         let vhp = base + off;
-        Box::new(KvQPass { buf, bytes: total, desc: inkwell_cuda::KvQSlot {
+        let pkv_pat = base + pkv_pat_off;
+        let pkv_idx = base + pkv_idx_off;
+        let pkv_npat = base + pkv_npat_off;
+        if pkv_enabled {
+            unsafe { inkwell_cuda::memset_dev_async((pkv_idx as *mut u8).cast(), 255, pkv_idx_bytes) };
+            inkwell_cuda::DevBuf::sync();
+        }
+        let mf_k = base + mf_off;
+        let mf_v = mf_k + mf_pages as usize * 1024;
+        let mf_m = mf_v + mf_pages as usize * 512;
+        Box::new(KvQPass { buf, bytes: total, mf_bytes, desc: inkwell_cuda::KvQSlot {
             kq: kq as *mut u8, vq: vq as *mut u8, meta: if mrow == 0 { std::ptr::null_mut() } else { meta as *mut u8 },
             khp: if hp_cap == 0 { std::ptr::null_mut() } else { khp as *mut u8 }, vhp: if hp_cap == 0 { std::ptr::null_mut() } else { vhp as *mut u8 },
             cap: cap as i32, hp_cap, swa: swa as i32, sinks, local, is_swa: i32::from(is_swa), fmt: fmt.code(),
             krow: krow as i32, vrow: vrow as i32, mrow: mrow as i32,
+            hv_rot: i32::from(rot_fmt && hp_cap == 0 && hv && !pkv_enabled),
+            hk_rot: i32::from(rot_fmt && hp_cap == 0 && hk),
+            mf_k: if mf_enabled { mf_k as *mut u8 } else { std::ptr::null_mut() },
+            mf_v: if mf_enabled { mf_v as *mut u8 } else { std::ptr::null_mut() },
+            mf_m: if mf_enabled { mf_m as *mut u8 } else { std::ptr::null_mut() },
+            mf_pages: mf_pages as i32,
+            pkv_pat: if pkv_enabled { pkv_pat as *mut f32 } else { std::ptr::null_mut() },
+            pkv_idx: if pkv_enabled { pkv_idx as *mut u8 } else { std::ptr::null_mut() },
+            pkv_npat: if pkv_enabled { pkv_npat as *mut i32 } else { std::ptr::null_mut() },
         }})
     }
 
@@ -229,7 +324,7 @@ impl KvQ {
                 let p = Self::new_pass(fmt, cap, is_swa, sinks, local, if is_swa { cap } else { 0 });
                 let (kr, vr, mr) = fmt.rows();
                 quant_bytes += cap as usize * (kr + vr + mr);
-                hp_bytes += p.bytes - cap as usize * (kr + vr + mr);
+                hp_bytes += p.bytes - cap as usize * (kr + vr + mr) + p.mf_bytes;
                 passes.push(Some(p));
             } else { passes.push(None); }
         }
@@ -314,6 +409,9 @@ pub struct Runner {
     /// unembed as EXL3 (REXL3)
     output_exl3: Option<usize>,
     cfg: InklingConfig,
+    loopcd_args: Option<Box<LoopCdArgs>>,
+    /// control/special-token bitmask for LoopCD logits protection (None = off)
+    loopcd_ctrl_mask: Option<inkwell_cuda::DevBuf>,
     layers: Vec<L>,
     // globals
     tok_embd: Ptr, embd_src: (*const u8, i32, usize), embd_dev: *mut std::ffi::c_void, embd_row: Ptr, tok_norm: Ptr, output: Ptr, output_norm: Ptr, output_res_query: Ptr,
@@ -467,6 +565,28 @@ pub fn exl3_cb_addr() -> usize {
     exl3_cb as usize
 }
 
+/// `ggml_custom_op_t`: two EXL3 trellis GEMVs fused over one weight read.
+///
+/// # Safety
+/// `userdata` = `&Exl3W`; `dst->src[0..2]` are f32 device vectors. `dst` is
+/// `[n, 2]`, with row 0 for src0 and row 1 for src1.
+unsafe extern "C" fn exl3_x2_cb(dst: *mut std::ffi::c_void, _ith: i32, _nth: i32, ud: *mut std::ffi::c_void) {
+    let w = unsafe { &*ud.cast::<Exl3W>() };
+    unsafe { inkwell_cuda::set_stream(inkwell_ggml::cuda_stream()) };
+    let x0 = unsafe { inkwell_ggml::ink_tensor_data(inkwell_ggml::ink_tensor_src(dst, 0)) } as *const f32;
+    let x1 = unsafe { inkwell_ggml::ink_tensor_data(inkwell_ggml::ink_tensor_src(dst, 1)) } as *const f32;
+    let y0 = unsafe { inkwell_ggml::ink_tensor_data(dst) } as *mut f32;
+    let y1 = unsafe { y0.add(w.n) };
+    unsafe {
+        inkwell_cuda::exl3_gemv_x2_async(w.trel.dev_ptr(), w.suh.dev_ptr(), w.svh.dev_ptr(),
+            x0, x1, y0, y1, w.k, w.n, w.ka, w.halfk, w.scratch.dev_ptr().cast());
+    }
+}
+
+fn exl3_x2_cb_addr() -> usize {
+    exl3_x2_cb as usize
+}
+
 /// `ggml_custom_op_t`: EXL3 GEMV fed by `src0 * sigmoid(src1)` without a
 /// materialized gated intermediate.
 ///
@@ -529,6 +649,29 @@ unsafe extern "C" fn exl3_ntok_cb(dst: *mut std::ffi::c_void, _ith: i32, _nth: i
 #[must_use]
 pub fn exl3_ntok_cb_addr() -> usize {
     exl3_ntok_cb as usize
+}
+
+#[derive(Debug)]
+struct LoopCdArgs {
+    omega: f32,
+    adaptive: i32,
+    softcap: f32,
+    ctrl_mask: *const u32,
+    vocab_valid: usize,
+}
+
+unsafe extern "C" fn loopcd_logits_cb(dst: *mut std::ffi::c_void, _ith: i32, _nth: i32, ud: *mut std::ffi::c_void) {
+    let a = unsafe { &*ud.cast::<LoopCdArgs>() };
+    unsafe { inkwell_cuda::set_stream(inkwell_ggml::cuda_stream()) };
+    let z_r = unsafe { inkwell_ggml::ink_tensor_data(inkwell_ggml::ink_tensor_src(dst, 0)) as *const f32 };
+    let z_ref = unsafe { inkwell_ggml::ink_tensor_data(inkwell_ggml::ink_tensor_src(dst, 1)) as *const f32 };
+    let out = unsafe { inkwell_ggml::ink_tensor_data(dst) as *mut f32 };
+    let n = (unsafe { inkwell_ggml::ink_tensor_ne(dst, 0) } as usize).min(a.vocab_valid);
+    unsafe { inkwell_cuda::loopcd_logits_async(z_r, z_ref, out, n, a.omega, a.adaptive, a.softcap, a.ctrl_mask) };
+}
+
+fn loopcd_logits_cb_addr() -> usize {
+    loopcd_logits_cb as *const () as usize
 }
 
 /// `ggml_custom_op_t`: device→device copy of src[0] into `*(ud as *mut *mut c_void)`.
@@ -630,6 +773,16 @@ struct QkvrPrepArgs {
     kvpos: *const i32,
     kdst: *mut std::ffi::c_void,
     vdst: *mut std::ffi::c_void,
+    kvq_kq: *mut u8,
+    kvq_vq: *mut u8,
+    kvq_meta: *mut u8,
+    kvq_pkv_pat: *mut f32,
+    kvq_pkv_idx: *mut u8,
+    kvq_pkv_npat: *mut i32,
+    kvq_cap: i32,
+    kvq_is_swa: i32,
+    kvq_hv_rot: i32,
+    kvq_hk_rot: i32,
     kvcap: i32,
     k_region_off: i32,
     v_region_off: i32,
@@ -673,7 +826,9 @@ unsafe extern "C" fn qkvr_prep_cb(dst: *mut std::ffi::c_void, _ith: i32, _nth: i
         inkwell_cuda::attn_qkvr_prep_async(src(0), a.nmax, opt_src(a.dyn_src),
             a.kw, a.vw, a.qw, a.rw, opt_src(a.tau_src),
             a.state, a.k_region_off, a.v_region_off,
-            inkwell_ggml::ink_tensor_data(dst).cast(), a.kvpos, a.kdst, a.vdst, a.kvcap,
+            inkwell_ggml::ink_tensor_data(dst).cast(), a.kvpos, a.kdst, a.vdst,
+            a.kvq_kq, a.kvq_vq, a.kvq_meta, a.kvq_pkv_pat, a.kvq_pkv_idx, a.kvq_pkv_npat,
+            a.kvq_cap, a.kvq_is_swa, a.kvq_hv_rot, a.kvq_hk_rot, a.kvcap,
             a.hd, a.nh, a.hkv, a.nrel, a.conv_scale, a.qk_thr, a.rel_thr,
             a.sink_w, sink_inp, a.sink_rel, a.sink_pos, a.sink_nkv,
             a.sink_bias_off, a.sink_ystride, a.sink_nkv_static, a.sink_ncols2,
@@ -1190,8 +1345,8 @@ fn plan_dynamic_expert_placement(
 }
 
 /// Distribute `budget_mib` across streamed (`!on_dev`) layers weighted by
-/// per-token visits (3x for loop layers 6..18, 1x for outer layers), aligned to
-/// 4 MiB granules and capped at each layer's usable kslot limit (`kmax <= 64`).
+/// per-token visits and layer size, aligned to 4 MiB granules and capped at
+/// each layer's usable kslot limit (`kmax <= 64`).
 fn plan_dynamic_cache_mb(
     on_dev: &[bool; 24],
     totals: &[usize; 24],
@@ -1211,13 +1366,21 @@ fn plan_dynamic_cache_mb(
         }
         // kslot claimed mask is u64 (at most 64 resident experts per layer).
         let max_kslot_bytes = 64usize.saturating_mul(3).saturating_mul(max_slots[il]);
-        let cap_mib = (totals[il].min(max_kslot_bytes) >> 20) & !3usize;
+        let est_64_bytes = totals[il].saturating_mul(9) / 16;
+        let cap_mib = (totals[il].min(max_kslot_bytes).min(est_64_bytes) >> 20) & !3usize;
         if cap_mib == 0 {
             continue;
         }
         caps[il] = cap_mib;
-        weights[il] = if (6..18).contains(&il) { 3 } else { 1 };
-        total_w += weights[il];
+        let visit_weight = if (6..18).contains(&il) {
+            20usize
+        } else if il < 6 {
+            13usize
+        } else {
+            10usize
+        };
+        weights[il] = visit_weight.saturating_mul((totals[il] >> 20).max(1));
+        total_w = total_w.saturating_add(weights[il]);
     }
     if total_w == 0 {
         return (0, out);
@@ -1265,6 +1428,58 @@ fn process_vram_bytes(baseline_free: usize) -> (usize, &'static str) {
         .and_then(|v| v.parse().ok()).unwrap_or(300) << 20;
     let (free_now, _) = inkwell_cuda::mem_info();
     (base + baseline_free.saturating_sub(free_now), "meminfo-baseline")
+}
+
+/// Build the control/special-token protection bitmask for LoopCD-Logits/Adaptive:
+/// one bit per vocab id, set for GGUF CONTROL/USER_DEFINED token types, `<|...|>`
+/// special tokens, and the bos/eos ids. Returns `None` when protection is disabled
+/// (`INKWELL_LOOPCD_PROTECT_CTRL=0`), the loopcd mode is not logits-space, or the
+/// tokenizer metadata is absent.
+fn build_loopcd_ctrl_mask(gg: &GgufFile, vocab_unpadded: usize) -> Option<inkwell_cuda::DevBuf> {
+    if std::env::var("INKWELL_LOOPCD_PROTECT_CTRL").is_ok_and(|v| v == "0") {
+        return None;
+    }
+    if !matches!(loopcd_cfg(3).mode, LoopCdMode::Logits | LoopCdMode::Adaptive) {
+        return None;
+    }
+    let inkwell_gguf::MetaValue::Arr(toks) = gg.meta.get("tokenizer.ggml.tokens")? else {
+        return None;
+    };
+    let vocab = toks.len().min(vocab_unpadded);
+    let mut bits = vec![0u32; vocab_unpadded.div_ceil(32)];
+    let types = match gg.meta.get("tokenizer.ggml.token_type") {
+        Some(inkwell_gguf::MetaValue::Arr(a)) => Some(a),
+        _ => None,
+    };
+    for (i, t) in toks.iter().take(vocab).enumerate() {
+        let mut ctrl = false;
+        if let Some(tt) = types {
+            // GGUF token_type: 3 = CONTROL, 4 = USER_DEFINED
+            if matches!(tt.get(i), Some(inkwell_gguf::MetaValue::I32(v)) if *v == 3 || *v == 4) {
+                ctrl = true;
+            }
+        }
+        if let inkwell_gguf::MetaValue::Str(st) = t {
+            if st.starts_with("<|") && st.ends_with("|>") {
+                ctrl = true;
+            }
+        }
+        if ctrl {
+            bits[i >> 5] |= 1u32 << (i & 31);
+        }
+    }
+    for key in ["tokenizer.ggml.eos_token_id", "tokenizer.ggml.bos_token_id"] {
+        if let Some(inkwell_gguf::MetaValue::U32(id)) = gg.meta.get(key) {
+            let id = *id as usize;
+            if id < vocab {
+                bits[id >> 5] |= 1u32 << (id & 31);
+            }
+        }
+    }
+    let mut dev = inkwell_cuda::DevBuf::new_bytes(bits.len() * 4);
+    let bytes = unsafe { std::slice::from_raw_parts(bits.as_ptr().cast::<u8>(), bits.len() * 4) };
+    dev.write_bytes(bytes);
+    Some(dev)
 }
 
 impl Runner {
@@ -1581,6 +1796,8 @@ impl Runner {
         }
         std::mem::forget(kv_buf); // keep alive — TODO: store in struct
 
+        let loopcd_ctrl_mask = build_loopcd_ctrl_mask(gg, cfg.vocab_unpadded as usize);
+
         Self {
             sched_cpu: Some((sched, cpu)),
             conv_args: std::cell::UnsafeCell::new(Vec::new()),
@@ -1591,7 +1808,7 @@ impl Runner {
             in_buf: None,
             rt, sched, dev_buf, cpu_buf, w, pinned, expert_dev: Vec::new(), moe_args,
             exl3_w: Vec::new(), exl3_blk: Vec::new(), moe_args_exl3: Vec::new(), output_exl3: None,
-            cfg: cfg.clone(), layers,
+            cfg: cfg.clone(), loopcd_args: None, loopcd_ctrl_mask, layers,
             tok_embd, embd_src, embd_dev, embd_row, tok_norm, output, output_norm, output_res_query,
             msg_query_packed: Ptr(std::ptr::null_mut()), out_head,
             k_arena, v_arena, conv_state, kvq, conv_snap: Vec::new(), block_feats: None, feat_ud: std::cell::RefCell::new(Vec::new()), feat_ops: std::cell::RefCell::new(Vec::new()), max_ctx, swa, swa_oracle, swa_legacy_min, visits,
@@ -1839,6 +2056,12 @@ impl Runner {
             full_bytes + swa_bytes + conv_bytes
         };
         let mut dynamic_cache_reserve_bytes = 0usize;
+        let long_ctx_6gb_joint = is_6gb_profile
+            && max_ctx >= 16384
+            && std::env::var_os("INKWELL_NO_JOINTPLACE").is_none()
+            && std::env::var("INKWELL_DEV_LAYERS").is_err()
+            && std::env::var("INKWELL_DEV_EXPERT_MB").is_err()
+            && std::env::var_os("INKWELL_NO_LONG_JOINT").is_none();
         let place_plan: Option<Vec<bool>> = if std::env::var_os("INKWELL_PLACE_INDEX").is_some() {
             None
         } else {
@@ -1849,7 +2072,10 @@ impl Runner {
                 && std::env::var_os("INKWELL_NO_JOINTPLACE").is_none()
                 && std::env::var("INKWELL_DEV_LAYERS").is_err()
                 && std::env::var("INKWELL_DEV_EXPERT_MB").is_err();
-            if joint_default {
+            if long_ctx_6gb_joint {
+                let on: &[usize] = if max_ctx >= 32768 { &[6, 12] } else { &[6, 12, 13, 14, 15] };
+                for &il in on { plan[il] = true; }
+            } else if joint_default {
                 // Joint placement/cache optimum replayed on the short-context
                 // routing trace: keeping these layers resident frees more cache
                 // bytes than it costs, and lowers miss traffic by ~13% without reducing resident expert bytes.
@@ -1910,7 +2136,7 @@ impl Runner {
             Some(plan)
         };
 
-        let joint_place_active = is_6gb_profile && place_plan.as_ref().map_or(false, |p| {
+        let joint_place_active = !long_ctx_6gb_joint && is_6gb_profile && place_plan.as_ref().map_or(false, |p| {
             [3usize, 6, 7, 8, 10, 11, 12, 14, 16, 17].iter().all(|&i| p[i])
                 && std::env::var_os("INKWELL_NO_JOINTPLACE").is_none()
                 && std::env::var("INKWELL_DEV_LAYERS").is_err()
@@ -2457,7 +2683,9 @@ impl Runner {
             } else if is_6gb_profile {
                 let res = std::env::var("INKWELL_RUNTIME_RESERVE_MB").ok()
                     .and_then(|v| v.parse().ok()).unwrap_or(56);
-                (5080usize, res)
+                let headroom_mib = if max_ctx > 8192 { 360usize } else { 240usize };
+                let cap = (vram_baseline_free >> 20).saturating_sub(headroom_mib).min(5080);
+                (cap, res)
             } else {
                 // Dynamic GPU-agnostic cap for > 6 GiB VRAM: size directly from
                 // remaining free VRAM after dense weights, resident experts, KV
@@ -2476,7 +2704,7 @@ impl Runner {
                 .saturating_sub(reserve_bytes) >> 20;
             let dyn_table: [usize; 24];
             let (table_mib, table): (usize, &[usize; 24]) = if vramcap && budgeted {
-                if !is_6gb_profile && explicit_cap_mib.is_none() {
+                if (!is_6gb_profile && explicit_cap_mib.is_none()) || long_ctx_6gb_joint {
                     let mut on_dev_mask = [false; 24];
                     let mut max_slots = [0usize; 24];
                     for a in &moe_args_exl3 {
@@ -2659,7 +2887,7 @@ impl Runner {
             rt, sched, dev_buf, cpu_buf,
             w: HashMap::new(), pinned, expert_dev,
             moe_args: Vec::new(), exl3_w, exl3_blk, moe_args_exl3, output_exl3,
-            cfg: cfg.clone(), layers,
+            cfg: cfg.clone(), loopcd_args: None, loopcd_ctrl_mask: None, layers,
             tok_embd, embd_src, embd_dev, embd_row, tok_norm, output, output_norm, output_res_query,
             msg_query_packed, out_head,
             k_arena, v_arena, conv_state, kvq, conv_snap: Vec::new(), block_feats: None, feat_ud: std::cell::RefCell::new(Vec::new()), feat_ops: std::cell::RefCell::new(Vec::new()), max_ctx, swa, swa_oracle, swa_legacy_min, visits, n_full,
@@ -2671,6 +2899,41 @@ impl Runner {
 // ============ forward ============
 
 impl Runner {
+    /// Install a host-built control/special-token bitmask for LoopCD-Logits/Adaptive
+    /// (1 bit per vocab id, covering `0..self.cfg.vocab_unpadded`). Must be called
+    /// once at load time before any graph is built or captured (ggml's CUDA graph
+    /// cache retains the callback userdata/mask pointers across replays).
+    pub fn set_loopcd_ctrl_mask(&mut self, bits: &[u32]) {
+        assert!(
+            self.loopcd_args.is_none() && self.step_gcache.is_none(),
+            "set_loopcd_ctrl_mask is load-time-only and cannot be called after inference starts"
+        );
+        if std::env::var("INKWELL_LOOPCD_PROTECT_CTRL").is_ok_and(|v| v == "0") {
+            return;
+        }
+        if !matches!(loopcd_cfg(3).mode, LoopCdMode::Logits | LoopCdMode::Adaptive) {
+            return;
+        }
+        let need_words = (self.cfg.vocab_unpadded as usize).div_ceil(32);
+        let mut padded = vec![0u32; need_words];
+        let copy_n = bits.len().min(need_words);
+        padded[..copy_n].copy_from_slice(&bits[..copy_n]);
+        let bytes = padded.len() * std::mem::size_of::<u32>();
+        let mut dev = inkwell_cuda::DevBuf::new_bytes(bytes);
+        dev.write_bytes(unsafe { std::slice::from_raw_parts(padded.as_ptr().cast::<u8>(), bytes) });
+        self.loopcd_ctrl_mask = Some(dev);
+    }
+
+    /// Reject token ids outside the model embedding table before any graph or
+    /// state lookup.
+    fn check_token_id(&self, id: u32, what: &str) {
+        assert!(
+            id < self.cfg.vocab_unpadded,
+            "{what} token id {id} out of model vocab bounds ({})",
+            self.cfg.vocab_unpadded
+        );
+    }
+
     /// Reject batch positions that would index outside the allocated KV arenas.
     fn check_ctx_span(&self, pos: i64, n: i64, what: &str) {
         let end = pos.checked_add(n).expect("context position overflow");
@@ -2727,6 +2990,33 @@ impl Runner {
                     exl3_cb_addr(), (e as *const Exl3W).cast_mut().cast()) })
             }
             None => t::mmq(c, w.expect(key), x),
+        }
+    }
+
+    fn decode_lm_head(&self, x: Ptr) -> Ptr {
+        let c = self.cur_ctx;
+        if let Some(oi) = self.output_exl3 {
+            let e = &*self.exl3_w[oi];
+            let mut args = [x.0];
+            Ptr(unsafe { inkwell_ggml::custom_4d(c.0, F32, [e.n as i64, 1, 1, 1], &mut args,
+                exl3_cb_addr(), (e as *const Exl3W).cast_mut().cast()) })
+        } else {
+            t::mmq(c, self.output, x)
+        }
+    }
+
+    fn decode_lm_head_x2(&self, x0: Ptr, x1: Ptr) -> (Ptr, Ptr) {
+        let c = self.cur_ctx;
+        if let Some(oi) = self.output_exl3 {
+            let e = &*self.exl3_w[oi];
+            let n = e.n as i64;
+            let mut args = [x0.0, x1.0];
+            let pair = Ptr(unsafe { inkwell_ggml::custom_4d(c.0, F32, [n, 2, 1, 1], &mut args,
+                exl3_x2_cb_addr(), (e as *const Exl3W).cast_mut().cast()) });
+            let stride = t::nb(pair, 1);
+            (t::view2(c, pair, n, 1, stride, 0), t::view2(c, pair, n, 1, stride, stride))
+        } else {
+            (t::mmq(c, self.output, x0), t::mmq(c, self.output, x1))
         }
     }
 
@@ -3359,19 +3649,22 @@ impl Runner {
             && l.attn_q_clip.is_none_or(|x| unsafe { inkwell_ggml::ink_is_contiguous(x.0) != 0 })
             && l.attn_rel_clip.is_none_or(|x| unsafe { inkwell_ggml::ink_is_contiguous(x.0) != 0 });
         let mut qkvr_bias = None;
+        let mut qkvr_packed = None;
+        let mut qkvr_kvqwrite = false;
         let (q, k, v, r, qkvr_fused) = if qkvr_active {
             let qkvr_total = hd * nh + 2 * hd * hkv + n_rel * nh;
             let qkvr_sink_w = l.attn_sink_proj.expect("sink");
             let qkvr_rel_w = l.attn_rel_bias_pad.or(l.attn_rel_bias).expect("relbias");
             let qkvr_sink = std::env::var_os("INKWELL_NO_QKVR_SINK").is_none()
                 && std::env::var_os("INKWELL_NO_SINKRELBIAS").is_none()
-                && !use_kvq && step.dyn_nkv
+                && ((!use_kvq && step.dyn_nkv) || (use_kvq && step.direct_relbias))
                 && unsafe {
                     inkwell_ggml::ink_tensor_type(qkvr_sink_w.0) == BF16
                         && inkwell_ggml::ink_tensor_type(qkvr_rel_w.0) == BF16
                         && inkwell_ggml::ink_tensor_ne(qkvr_rel_w.0, 0) == n_rel
                 };
-            let bias_len = if qkvr_sink { n_kv * nh } else { 0 };
+            let sink_rows = if use_kvq { i64::from(self.cfg.rel_extent) + 1 } else { n_kv };
+            let bias_len = if qkvr_sink { sink_rows * nh } else { 0 };
             let total = qkvr_total + bias_len;
             let mut args: Vec<*mut std::ffi::c_void> = vec![q.0];
             let mut next = 1i32;
@@ -3385,12 +3678,16 @@ impl Runner {
             let tau_src = if is_swa { -1 } else { take(step_tau(step)) };
             let rel_pos = if is_swa { step.rel_pos_swa } else { step.rel_pos_full };
             let (sink_mode, sink_pos_t, sink_nkv_t) = if qkvr_sink {
-                let nkv_dev = if is_swa { step.n_kv_swa_dev } else { step.n_kv_full_dev }.expect("dyn n_kv scalar");
-                if step.direct_relbias {
-                    let mode = if !is_swa { 0 } else if self.swa_legacy_min { 2 } else { 1 };
-                    (mode, step.pos, nkv_dev)
+                if use_kvq {
+                    (3, Ptr(std::ptr::null_mut()), Ptr(std::ptr::null_mut()))
                 } else {
-                    (-1, rel_pos, nkv_dev)
+                    let nkv_dev = if is_swa { step.n_kv_swa_dev } else { step.n_kv_full_dev }.expect("dyn n_kv scalar");
+                    if step.direct_relbias {
+                        let mode = if !is_swa { 0 } else if self.swa_legacy_min { 2 } else { 1 };
+                        (mode, step.pos, nkv_dev)
+                    } else {
+                        (-1, rel_pos, nkv_dev)
+                    }
                 }
             } else {
                 (0, rel_pos, rel_pos)
@@ -3400,19 +3697,39 @@ impl Runner {
                     take(inputs[0]),
                     unsafe { inkwell_ggml::ink_tensor_data(qkvr_sink_w.0) as *const std::ffi::c_void },
                     unsafe { inkwell_ggml::ink_tensor_data(qkvr_rel_w.0) as *const std::ffi::c_void },
-                    unsafe { inkwell_ggml::ink_tensor_data(sink_pos_t.0) as *const std::ffi::c_void },
-                    unsafe { inkwell_ggml::ink_tensor_data(sink_nkv_t.0) as *const i32 },
+                    if sink_mode == 3 { std::ptr::null() } else { unsafe { inkwell_ggml::ink_tensor_data(sink_pos_t.0) as *const std::ffi::c_void } },
+                    if sink_mode == 3 { std::ptr::null() } else { unsafe { inkwell_ggml::ink_tensor_data(sink_nkv_t.0) as *const i32 } },
                     unsafe { inkwell_ggml::ink_tensor_ne(qkvr_sink_w.0, 0) as i32 / 2 },
                 )
             } else {
                 (-1, std::ptr::null(), std::ptr::null(), std::ptr::null(), std::ptr::null(), 0)
             };
+            qkvr_kvqwrite = use_kvq && std::env::var_os("INKWELL_NO_QKVR_KVQWRITE").is_none() && {
+                let pass = self.kvq.as_ref().expect("kvq").passes[slot].as_ref().expect("kvq slot");
+                pass.desc.fmt == KvFormat::K8V4.code() && pass.desc.hp_cap == 0
+            };
+            let (kvq_kq, kvq_vq, kvq_meta, kvq_pkv_pat, kvq_pkv_idx, kvq_pkv_npat, kvq_cap, kvq_is_swa, kvq_hv_rot, kvq_hk_rot) = if qkvr_kvqwrite {
+                let desc = self.kvq.as_ref().expect("kvq").passes[slot].as_ref().expect("kvq slot").desc;
+                (desc.kq, desc.vq, desc.meta, desc.pkv_pat, desc.pkv_idx, desc.pkv_npat, desc.cap, desc.is_swa, desc.hv_rot, desc.hk_rot)
+            } else {
+                (std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null_mut(), 0, 0, 0, 0)
+            };
             let conv_scale = 1.0 / ((if is_swa { 1.0 } else { 2.0 }) * 4.0f32 + 1.0).sqrt();
             let ud = Box::leak(Box::new(QkvrPrepArgs {
                 state: unsafe { inkwell_ggml::ink_tensor_data(self.conv_state[slot].0) }.cast(),
-                kvpos: if qkvr_kvwrite { unsafe { inkwell_ggml::ink_tensor_data(kv_idx.0) }.cast() } else { std::ptr::null() },
+                kvpos: if qkvr_kvwrite { unsafe { inkwell_ggml::ink_tensor_data(kv_idx.0) }.cast() } else if qkvr_kvqwrite { unsafe { inkwell_ggml::ink_tensor_data(step.pos.0) }.cast() } else { std::ptr::null() },
                 kdst: if qkvr_kvwrite { unsafe { inkwell_ggml::ink_tensor_data(self.k_arena[slot].0) } } else { std::ptr::null_mut() },
                 vdst: if qkvr_kvwrite { unsafe { inkwell_ggml::ink_tensor_data(self.v_arena[slot].0) } } else { std::ptr::null_mut() },
+                kvq_kq,
+                kvq_vq,
+                kvq_meta,
+                kvq_pkv_pat,
+                kvq_pkv_idx,
+                kvq_pkv_npat,
+                kvq_cap,
+                kvq_is_swa,
+                kvq_hv_rot,
+                kvq_hk_rot,
                 kvcap: if qkvr_kvwrite { t::ne(self.k_arena[slot], 1) as i32 } else { 0 },
                 k_region_off: 0,
                 v_region_off: gqa as i32,
@@ -3436,8 +3753,8 @@ impl Runner {
                 sink_pos,
                 sink_nkv,
                 sink_bias_off: if qkvr_sink { qkvr_total as i32 } else { 0 },
-                sink_ystride: n_kv as i32,
-                sink_nkv_static: n_kv as i32,
+                sink_ystride: sink_rows as i32,
+                sink_nkv_static: sink_rows as i32,
                 sink_ncols2,
                 sink_mode,
                 sink_swa: self.swa as i32,
@@ -3445,9 +3762,10 @@ impl Runner {
             }));
             let packed = Ptr(unsafe { inkwell_ggml::custom_4d(c.0, F32, [total, 1, 1, 1], &mut args,
                 qkvr_prep_cb as usize, (ud as *mut QkvrPrepArgs).cast()) });
+            qkvr_packed = Some(packed);
             if qkvr_sink {
                 qkvr_bias = Some(t::reshape4(c,
-                    t::view1(c, packed, bias_len, qkvr_total * 4), n_kv, 1, nh, 1));
+                    t::view1(c, packed, bias_len, qkvr_total * 4), sink_rows, 1, nh, 1));
             }
             let koff = hd * nh * 4;
             let voff = koff + hd * hkv * 4;
@@ -3492,8 +3810,12 @@ impl Runner {
         // device scalar; the fallback keeps master's 64-token padded shapes.
         let direct_kvwrite = qkvr_fused && qkvr_kvwrite;
         let (k_upd, v_upd, kvq_dep) = if use_kvq {
-            let dep = self.kvq_append_op(c, k, v, step.pos, slot);
-            (Ptr(std::ptr::null_mut()), Ptr(std::ptr::null_mut()), Some(dep))
+            if qkvr_fused && qkvr_kvqwrite {
+                (Ptr(std::ptr::null_mut()), Ptr(std::ptr::null_mut()), qkvr_packed)
+            } else {
+                let dep = self.kvq_append_op(c, k, v, step.pos, slot);
+                (Ptr(std::ptr::null_mut()), Ptr(std::ptr::null_mut()), Some(dep))
+            }
         } else if direct_kvwrite {
             (self.k_arena[slot], self.v_arena[slot], None)
         } else {
@@ -3811,6 +4133,7 @@ impl Runner {
     /// # Panics
     /// On graph/alloc/compute failure.
     pub fn step(&mut self, id: u32, pos: i64) -> Vec<f32> {
+        self.check_token_id(id, "decode");
         self.step_impl(id, pos, false)
     }
 
@@ -3955,6 +4278,13 @@ impl Runner {
 
         // driver: prelude, n_passes loop, tail
         let (start, end, np) = (6usize, 18usize, 3usize);
+        let loopcd = loopcd_cfg(np);
+        let own_head = self.out_head.is_some();
+        let loopcd_hidden_on = loopcd.mode == LoopCdMode::Hidden && !own_head;
+        let loopcd_logits_on = matches!(loopcd.mode, LoopCdMode::Logits | LoopCdMode::Adaptive) && !skip_head && !own_head;
+        let loopcd_on = loopcd_hidden_on || loopcd_logits_on;
+        let mut loopcd_ref_cur: Option<Ptr> = None;
+        let mut loopcd_ref_blocks: Option<Vec<Ptr>> = None;
         let mut blocks: Vec<Ptr> = Vec::new();
         let mut stores: Vec<Ptr> = Vec::new();
         let mut vi = 0usize;
@@ -3997,6 +4327,15 @@ impl Runner {
                 }
                 vi += 1;
             }
+            if loopcd_on && pass == loopcd.ref_pass {
+                loopcd_ref_cur = Some(cur);
+                loopcd_ref_blocks = Some(blocks.clone());
+            }
+        }
+        if loopcd_on && loopcd.mode == LoopCdMode::Hidden {
+            let omega = loopcd.omega;
+            let ref_cur = loopcd_ref_cur.expect("loopcd hidden reference pass");
+            cur = t::add(c, t::scale(c, cur, 1.0 + omega), t::scale(c, ref_cur, -omega));
         }
         for il in end..24 {
             let (_il_v, slot) = self.visits[vi];
@@ -4010,19 +4349,33 @@ impl Runner {
         cur = self.norm(cur, self.output_norm);
         self.dump("result_norm", cur);
         let head_in = cur;
-        let own_head = self.out_head.is_some();
         if !skip_head && !own_head {
-            cur = if let Some(oi) = self.output_exl3 {
-                let e = &*self.exl3_w[oi];
-                let mut args = [cur.0];
-                Ptr(unsafe { inkwell_ggml::custom_4d(c.0, F32, [e.n as i64, 1, 1, 1], &mut args,
-                    exl3_cb_addr(), (e as *const Exl3W).cast_mut().cast()) })
+            if loopcd_on && matches!(loopcd.mode, LoopCdMode::Logits | LoopCdMode::Adaptive) {
+                let ref_cur = loopcd_ref_cur.expect("loopcd logits reference pass");
+                let ref_blocks = loopcd_ref_blocks.as_ref().expect("loopcd logits reference blocks");
+                let ref_h = t::reshape2(c, self.mix(ref_blocks, ref_cur, self.output_res_query), n_embd, 1);
+                let ref_h = self.norm(ref_h, self.output_norm);
+                let (z_r, z_ref) = self.decode_lm_head_x2(cur, ref_h);
+                let n = t::ne(z_r, 0);
+                let adaptive = i32::from(loopcd.mode == LoopCdMode::Adaptive);
+                let ctrl_mask = self.loopcd_ctrl_mask.as_ref()
+                    .map_or(std::ptr::null(), |b| b.dev_ptr().cast::<u32>().cast_const());
+                let ud = self.loopcd_args.get_or_insert_with(|| Box::new(LoopCdArgs {
+                    omega: loopcd.omega,
+                    adaptive,
+                    softcap: self.cfg.softcap,
+                    ctrl_mask,
+                    vocab_valid: self.cfg.vocab_unpadded as usize,
+                })).as_ref() as *const LoopCdArgs;
+                let mut args = [z_r.0, z_ref.0];
+                cur = Ptr(unsafe { inkwell_ggml::custom_4d(c.0, F32, [n, 1, 1, 1], &mut args,
+                    loopcd_logits_cb_addr(), (ud as *mut LoopCdArgs).cast()) });
             } else {
-                t::mmq(c, self.output, cur)
-            };
-            if self.cfg.softcap != 0.0 {
-                let cap = self.cfg.softcap;
-                cur = t::scale(c, t::tanh(c, t::scale(c, cur, 1.0 / cap)), cap);
+                cur = self.decode_lm_head(cur);
+                if self.cfg.softcap != 0.0 {
+                    let cap = self.cfg.softcap;
+                    cur = t::scale(c, t::tanh(c, t::scale(c, cur, 1.0 / cap)), cap);
+                }
             }
         }
         t::output(cur);
@@ -4153,6 +4506,7 @@ impl Runner {
     /// Host-dequantize embd row `id` and upload it (embd stays quantized,
     /// ~230 MiB not 1.85 GiB).
     fn upload_embd_row(&self, id: u32) {
+        self.check_token_id(id, "embed");
         let (src, ty, stride) = self.embd_src;
         let mut row = vec![0f32; 2304];
         if ty == -2 {
@@ -4419,6 +4773,7 @@ impl Runner {
     /// On sched compute failure.
     pub fn step_id(&mut self, id: u32, pos: i64) -> u32 {
         self.check_ctx_span(pos, 1, "decode");
+        self.check_token_id(id, "decode");
         static NO_GA: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         if *NO_GA.get_or_init(|| std::env::var_os("INKWELL_NO_GARGMAX").is_some()) {
             return host_argmax(&self.step_impl(id, pos, true));
@@ -4491,6 +4846,7 @@ impl Runner {
     /// same graph nodes in the same order.
     pub fn step_prompt_state(&mut self, id: u32, pos: i64) {
         self.check_ctx_span(pos, 1, "prompt decode");
+        self.check_token_id(id, "prompt decode");
         static CACHING: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         let caching = *CACHING.get_or_init(|| std::env::var_os("INKWELL_NO_GCACHE").is_none());
         if caching {
@@ -5015,9 +5371,15 @@ impl Runner {
         let tensors: Vec<Ptr> = self.k_arena.iter().chain(self.v_arena.iter()).chain(self.conv_state.iter())
             .copied().filter(|x| !x.is_null()).collect();
         let qpasses: Vec<&KvQPass> = self.kvq.as_ref().map_or_else(Vec::new, |q| q.passes.iter().flatten().map(|p| &**p).collect());
+        let has_k8v4_hv = self.kvq.as_ref().is_some_and(|q| q.format == KvFormat::K8V4 && qpasses.iter().any(|p| p.desc.hv_rot != 0));
+        let has_any_hk = qpasses.iter().any(|p| p.desc.hk_rot != 0);
+        let has_other_hv = self.kvq.as_ref().is_some_and(|q| q.format != KvFormat::K8V4 && qpasses.iter().any(|p| p.desc.hv_rot != 0));
+        assert!(!has_any_hk, "state snapshots do not support H128-K8 rotated KV; run with INKWELL_KVQ_HK=0");
+        assert!(!has_other_hv, "state snapshots do not support H128-V4 rotated non-K8V4 KV; run with INKWELL_KVQ_HV=0");
         let mut f = std::fs::File::create(path).expect("create state snapshot");
         use std::io::Write as _;
-        f.write_all(b"INKWST03").expect("write state magic");
+        let magic = if has_k8v4_hv { b"INKWST04" } else { b"INKWST03" };
+        f.write_all(magic).expect("write state magic");
         f.write_all(&((tensors.len() + qpasses.len()) as u64).to_le_bytes()).expect("write state count");
         for x in tensors {
             let n = t::nbytes(x);
@@ -5034,8 +5396,22 @@ impl Runner {
         }
     }
 
-    /// Load state written by [`Runner::save_state`].
-    pub fn load_state(&self, path: &str) {
+    fn build_kvq_mf_summaries(&self, pos: i64) {
+        if let Some(q) = self.kvq.as_ref() {
+            for pass in q.passes.iter().flatten() {
+                if pass.desc.mf_pages > 0 {
+                    let n_pages = (pos / 16).clamp(0, i64::from(pass.desc.mf_pages)) as i32;
+                    if n_pages > 0 {
+                        unsafe { inkwell_cuda::kvq_build_mf_summary_async(&pass.desc, 0, n_pages) };
+                    }
+                }
+            }
+        }
+    }
+
+    /// Load state written by [`Runner::save_state`]. `pos` is the next decode
+    /// position, equal to the number of tokens already present in the cache.
+    pub fn load_state(&self, path: &str, pos: i64) {
         let tensors: Vec<Ptr> = self.k_arena.iter().chain(self.v_arena.iter()).chain(self.conv_state.iter())
             .copied().filter(|x| !x.is_null()).collect();
         let qpasses: Vec<&KvQPass> = self.kvq.as_ref().map_or_else(Vec::new, |q| q.passes.iter().flatten().map(|p| &**p).collect());
@@ -5044,11 +5420,20 @@ impl Runner {
         let mut magic = [0u8; 8];
         f.read_exact(&mut magic).expect("read state magic");
         let has_k8v4 = self.kvq.as_ref().is_some_and(|q| q.format == KvFormat::K8V4 && !qpasses.is_empty());
+        let has_k8v4_hv = self.kvq.as_ref().is_some_and(|q| q.format == KvFormat::K8V4 && qpasses.iter().any(|p| p.desc.hv_rot != 0));
+        let has_any_hk = qpasses.iter().any(|p| p.desc.hk_rot != 0);
+        let has_other_hv = self.kvq.as_ref().is_some_and(|q| q.format != KvFormat::K8V4 && qpasses.iter().any(|p| p.desc.hv_rot != 0));
+        assert!(!has_any_hk, "state snapshots do not support H128-K8 rotated KV; run with INKWELL_KVQ_HK=0");
+        assert!(!has_other_hv, "state snapshots do not support H128-V4 rotated non-K8V4 KV; run with INKWELL_KVQ_HV=0");
         if &magic == b"INKWST02" {
             assert!(!has_k8v4,
                 "state snapshot uses legacy INKWST02 token-major K8V4 layout; re-capture or convert to INKWST03 with opt/kvq64/front4e/transpose_state.py");
+        } else if &magic == b"INKWST03" {
+            assert!(!has_k8v4_hv, "state snapshot uses INKWST03 unrotated K8V4; re-capture or run with INKWELL_KVQ_HV=0");
+        } else if &magic == b"INKWST04" {
+            assert!(has_k8v4_hv, "state snapshot uses INKWST04 H128-V4 rotated K8V4; run with INKWELL_KVQ_HV=1");
         } else {
-            assert_eq!(&magic, b"INKWST03", "state snapshot magic");
+            panic!("state snapshot magic");
         }
         let mut u64b = [0u8; 8];
         f.read_exact(&mut u64b).expect("read state count");
@@ -5068,7 +5453,10 @@ impl Runner {
             let mut v = vec![0u8; n];
             f.read_exact(&mut v).expect("read quantized state");
             unsafe { inkwell_cuda::memcpy_h2d_async(q.buf.dev_ptr(), v.as_ptr().cast(), n) };
+            inkwell_cuda::DevBuf::sync();
         }
+        self.build_kvq_mf_summaries(pos);
+        inkwell_cuda::DevBuf::sync();
     }
 
     /// Verify forward: run `ids[NT]` at positions `pos..pos+NT` through the full
@@ -5080,6 +5468,9 @@ impl Runner {
     /// On graph/alloc/compute failure.
     pub fn step_block(&mut self, ids: &[u32; NT], pos: i64) -> Vec<f32> {
         self.check_ctx_span(pos, NT as i64, "speculative decode");
+        for &id in ids {
+            self.check_token_id(id, "speculative decode");
+        }
         assert!(self.kvq.is_none(), "quantized KV formats do not yet support step_block/speculative verification");
         if self.block_feats.is_none() {
             self.block_feats = Some(inkwell_cuda::DevBuf::new_bytes(4 * NT * 2304 * 4));
@@ -6351,6 +6742,13 @@ impl Runner {
                         snap_start, snap_len, cap as i32, swa, pos0 as i32 - 1);
                 }
                 inkwell_cuda::kvq_write_batch_async(a.ptr("kout").cast_const(), a.ptr("vout").cast_const(), qdesc, c as i32, pos0 as i32);
+                if pass.desc.mf_pages > 0 {
+                    let page0 = (pos0 / 16) as i32;
+                    let page1 = ((pos0 + c as i64) / 16).min(i64::from(pass.desc.mf_pages)) as i32;
+                    if page1 > page0 {
+                        inkwell_cuda::kvq_build_mf_summary_async(qdesc, page0, page1 - page0);
+                    }
+                }
                 assert!(!(a.exact_attn_ws.is_some() && pf_exact_attn_enabled()), "quantized KV does not yet support INKWELL_PF_EXACT_ATTN");
                 inkwell_cuda::flash_prefill_gqa3_snap_kvq_async(qdesc, q.cast_const(), r.cast_const(),
                     a.ptr("rel").cast_const(), a.ptr("sink").cast_const(), a.ptr("attn"), c as i32, pos0 as i32,
@@ -6546,6 +6944,21 @@ impl Runner {
     /// final row's unpadded logits. State writes match serial teacher forcing.
     pub fn prefill_chunked(&mut self, ids: &[u32], pos0: i64) -> Vec<f32> {
         self.check_ctx_span(pos0, ids.len() as i64, "prefill");
+        for &id in ids {
+            self.check_token_id(id, "prefill");
+        }
+        if loopcd_cfg(3).mode == LoopCdMode::Hidden && self.out_head.is_none() {
+            let mut last_logits = Vec::new();
+            for (idx, &tok) in ids.iter().enumerate() {
+                let p = pos0 + idx as i64;
+                if idx + 1 == ids.len() {
+                    last_logits = self.step(tok, p);
+                } else {
+                    self.step_prompt_state(tok, p);
+                }
+            }
+            return last_logits;
+        }
         let configured_cmax = std::env::var("INKWELL_PREFILL_CHUNK").ok().and_then(|v| v.parse().ok()).unwrap_or(1024).clamp(1, 1024);
         // Size the arena to the prompt actually being encoded.  Long configured
         // chunks are useful for p512+, but they made a 63-token prompt allocate
@@ -6894,8 +7307,8 @@ mod vram_plan_tests {
     fn dynamic_cache_distributes_by_visit_weight_and_respects_caps() {
         let mut on_dev = [true; 24];
         on_dev[0] = false;
-        on_dev[9] = false;  // loop layer (3x weight)
-        on_dev[15] = false; // loop layer (3x weight)
+        on_dev[9] = false;  // loop layer
+        on_dev[15] = false; // loop layer
         on_dev[23] = false;
         let totals = [300usize << 20; 24];
         let max_slots = [1usize << 20; 24]; // 64*3*1MiB = 192 MiB cap per layer
@@ -6908,5 +7321,32 @@ mod vram_plan_tests {
             assert_eq!(tbl[il] % 4, 0, "granule alignment");
             assert!(tbl[il] <= 192, "kslot u64 cap");
         }
+    }
+
+    #[test]
+    fn dynamic_cache_long_ctx_joint_streams_all_layers() {
+        let mut on_dev = [false; 24];
+        on_dev[6] = true;
+        on_dev[12] = true;
+        let totals_mib: [usize; 24] = [
+            220, 210, 197, 230, 215, 225, 300, 310, 290, 280, 305, 320,
+            315, 300, 330, 340, 360, 360, 260, 250, 240, 255, 245, 235,
+        ];
+        let totals = totals_mib.map(|mib| mib << 20);
+        let max_slots = [2usize << 20; 24];
+        let (sum, tbl) = plan_dynamic_cache_mb(&on_dev, &totals, &max_slots, 2660);
+        assert!(sum <= 2660, "cache allocation exceeds budget: {sum}");
+        for il in 0..24 {
+            assert_eq!(tbl[il] % 4, 0, "granule alignment");
+            if on_dev[il] {
+                assert_eq!(tbl[il], 0, "on_dev layer L{il} should get 0 cache");
+            } else {
+                assert!(tbl[il] > 0, "streamed layer L{il} should get cache: {tbl:?}");
+            }
+        }
+        let min_loop = (6..18).filter(|&il| !on_dev[il]).map(|il| tbl[il]).min().unwrap();
+        let max_tail = (18..24).map(|il| tbl[il]).max().unwrap();
+        assert!(min_loop > max_tail, "streamed loop layers should outweigh tail layers: {tbl:?}");
+        assert!(tbl[17] > tbl[8], "larger loop layers should receive more cache: {tbl:?}");
     }
 }
