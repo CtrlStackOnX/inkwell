@@ -294,7 +294,7 @@ fn avx2() -> bool {
 #[target_feature(enable = "avx2")]
 unsafe fn scan_topk_avx2(logits: &[f32], start: usize, cand: &mut Vec<(u32, f32)>) {
     use core::arch::x86_64::{
-        _mm256_cmp_ps, _mm256_loadu_ps, _mm256_movemask_ps, _mm256_set1_ps, _CMP_GT_OQ,
+        _mm256_cmp_ps, _mm256_loadu_ps, _mm256_movemask_ps, _mm256_set1_ps, _CMP_GE_OQ, _CMP_GT_OQ,
         _CMP_UNORD_Q,
     };
     let mut cutoff = cand[cand.len() - 1].1;
@@ -302,7 +302,11 @@ unsafe fn scan_topk_avx2(logits: &[f32], start: usize, cand: &mut Vec<(u32, f32)
     let mut i = start;
     while i + 8 <= logits.len() {
         let v = unsafe { _mm256_loadu_ps(logits.as_ptr().add(i)) };
-        let gt = _mm256_movemask_ps(_mm256_cmp_ps(v, thresh, _CMP_GT_OQ));
+        let gt = if cutoff.to_bits() == (-0.0f32).to_bits() {
+            _mm256_movemask_ps(_mm256_cmp_ps(v, thresh, _CMP_GE_OQ))
+        } else {
+            _mm256_movemask_ps(_mm256_cmp_ps(v, thresh, _CMP_GT_OQ))
+        };
         let unord = _mm256_movemask_ps(_mm256_cmp_ps(v, v, _CMP_UNORD_Q));
         if unord != 0 {
             // NaNs are rare and not ordered IEEE values, but total_cmp admits
@@ -322,7 +326,7 @@ unsafe fn scan_topk_avx2(logits: &[f32], start: usize, cand: &mut Vec<(u32, f32)
                 bits &= bits - 1;
                 let j = i + lane;
                 let l = logits[j];
-                if l > cutoff {
+                if better_total(l, cutoff) {
                     insert_topk(cand, j, l);
                     cutoff = cand[cand.len() - 1].1;
                 }
@@ -346,14 +350,18 @@ unsafe fn scan_topk_avx2(logits: &[f32], start: usize, cand: &mut Vec<(u32, f32)
 #[target_feature(enable = "sse2")]
 unsafe fn scan_topk_sse2(logits: &[f32], start: usize, cand: &mut Vec<(u32, f32)>) {
     use core::arch::x86_64::{
-        _mm_cmpgt_ps, _mm_cmpunord_ps, _mm_loadu_ps, _mm_movemask_ps, _mm_set1_ps,
+        _mm_cmpge_ps, _mm_cmpgt_ps, _mm_cmpunord_ps, _mm_loadu_ps, _mm_movemask_ps, _mm_set1_ps,
     };
     let mut cutoff = cand[cand.len() - 1].1;
     let mut thresh = _mm_set1_ps(cutoff);
     let mut i = start;
     while i + 4 <= logits.len() {
         let v = unsafe { _mm_loadu_ps(logits.as_ptr().add(i)) };
-        let gt = _mm_movemask_ps(_mm_cmpgt_ps(v, thresh));
+        let gt = if cutoff.to_bits() == (-0.0f32).to_bits() {
+            _mm_movemask_ps(_mm_cmpge_ps(v, thresh))
+        } else {
+            _mm_movemask_ps(_mm_cmpgt_ps(v, thresh))
+        };
         let unord = _mm_movemask_ps(_mm_cmpunord_ps(v, v));
         if unord != 0 {
             for lane in 0..4 {
@@ -371,7 +379,7 @@ unsafe fn scan_topk_sse2(logits: &[f32], start: usize, cand: &mut Vec<(u32, f32)
                 bits &= bits - 1;
                 let j = i + lane;
                 let l = logits[j];
-                if l > cutoff {
+                if better_total(l, cutoff) {
                     insert_topk(cand, j, l);
                     cutoff = cand[cand.len() - 1].1;
                 }
@@ -639,6 +647,31 @@ mod tests {
                     assert_eq!(a.0, b.0);
                     assert_eq!(a.1.to_bits(), b.1.to_bits());
                 }
+            }
+        }
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn signed_zero_top_k_matches_scalar_in_sse2_and_avx2() {
+        // Both full-vector and tail positions for +0.0 beating -0.0
+        for logits in [
+            vec![-0.0f32, 0.0, -1.0, -2.0, -3.0],
+            vec![-0.0f32, -1.0, -2.0, -3.0, -4.0, -5.0, -6.0, 0.0, -7.0],
+        ] {
+            let mut cand_scalar = vec![(0u32, logits[0])];
+            scan_topk_scalar(&logits, 1, &mut cand_scalar);
+
+            let mut cand_sse2 = vec![(0u32, logits[0])];
+            unsafe { scan_topk_sse2(&logits, 1, &mut cand_sse2) };
+            assert_eq!(cand_sse2[0].0, cand_scalar[0].0);
+            assert_eq!(cand_sse2[0].1.to_bits(), cand_scalar[0].1.to_bits());
+
+            if avx2() {
+                let mut cand_avx2 = vec![(0u32, logits[0])];
+                unsafe { scan_topk_avx2(&logits, 1, &mut cand_avx2) };
+                assert_eq!(cand_avx2[0].0, cand_scalar[0].0);
+                assert_eq!(cand_avx2[0].1.to_bits(), cand_scalar[0].1.to_bits());
             }
         }
     }
