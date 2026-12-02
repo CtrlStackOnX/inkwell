@@ -1,5 +1,5 @@
 #!/usr/bin/env sh
-# Verify that release ELF binaries stay x86-64 baseline-safe (no unguarded AVX/AVX2/FMA/BMI2).
+# Verify that release ELF binaries stay x86-64 baseline-safe (no unguarded AVX/AVX2/FMA/BMI/SSE4.2).
 # Usage: scripts/check-baseline-isa.sh <inkwell-binary> <lib-dir>
 set -eu
 
@@ -12,45 +12,83 @@ BIN="$1"
 LIBDIR="$2"
 FAIL=0
 
+[ -f "$BIN" ] || { echo "FAIL: binary not found: $BIN" >&2; exit 1; }
+[ -d "$LIBDIR" ] || { echo "FAIL: lib dir not found: $LIBDIR" >&2; exit 1; }
+
+TMP_DIS="$(mktemp)"
+trap 'rm -f "$TMP_DIS"' EXIT INT TERM
+
+# Baseline x86-64 permits SSE/SSE2 only. Reject VEX/EVEX (v*), BMI1/2, FMA,
+# SSE4.2 (crc32, pcmp*str*, popcnt), lzcnt, movbe, adcx/adox, rdseed.
+NON_BASELINE_RE='^(v[a-z][a-z0-9]*|pext|pdep|shlx|shrx|sarx|bzhi|mulx|rorx|andn|bextr|blsi|blsmsk|blsr|tzcnt|lzcnt|popcnt|crc32|pcmpestri|pcmpestrm|pcmpistri|pcmpistrm|movbe|adcx|adox|rdseed)$'
+
+disassemble() {
+  f="$1"
+  if ! objdump -d --no-show-raw-insn "$f" > "$TMP_DIS"; then
+    echo "FAIL: objdump failed on $f" >&2
+    return 1
+  fi
+  if ! grep -qE '^[[:space:]]+[0-9a-f]+:' "$TMP_DIS"; then
+    echo "FAIL: no instructions disassembled from $f" >&2
+    return 1
+  fi
+  return 0
+}
+
 check_lib() {
   f="$1"
-  [ -f "$f" ] || return 0
-  bad="$(objdump -d --no-show-raw-insn "$f" | awk '
+  if ! disassemble "$f"; then
+    FAIL=1
+    return 0
+  fi
+  bad="$(awk -v re="$NON_BASELINE_RE" '
     /^[[:space:]]+[0-9a-f]+:/ {
-      m=$2
-      if (m ~ /^(pext|pdep|shlx|shrx|sarx|bzhi|mulx|rorx|vfmadd|vfmsub|vfnmadd|vfnmsub|vmovdqu|vmovdqa|vpadd|vpxor|vzeroupper|vperm|vinsert|vextract|vbroadcast|vadd|vmul|vsub|vdiv|vcvt)/) bad++
+      if ($2 ~ re) bad++
     }
     END { print bad+0 }
-  ')"
+  ' "$TMP_DIS")"
   if [ "$bad" -ne 0 ]; then
-    echo "FAIL: $f contains $bad x86-64-v3 (AVX/FMA/BMI2) instructions" >&2
+    echo "FAIL: $f contains $bad non-baseline x86-64 instructions" >&2
     FAIL=1
   else
-    echo "OK: $f (0 AVX/FMA/BMI2 instructions)"
+    echo "OK: $f (0 non-baseline x86-64 instructions)"
   fi
 }
 
+LIB_COUNT=0
 for lib in "$LIBDIR"/libggml-cpu.so* "$LIBDIR"/libggml-base.so* "$LIBDIR"/libggml-cuda.so* "$LIBDIR"/libggml.so*; do
-  [ -f "$lib" ] && [ ! -L "$lib" ] && check_lib "$lib"
+  if [ -f "$lib" ] && [ ! -L "$lib" ]; then
+    LIB_COUNT=$((LIB_COUNT + 1))
+    check_lib "$lib"
+  fi
 done
 
-# For the Rust inkwell binary, AVX2 instructions are permitted ONLY inside
-# explicitly runtime-dispatched symbols (CPUID-guarded via is_x86_feature_detected!).
-unguarded="$(objdump -d --no-show-raw-insn "$BIN" | awk '
-  /^[0-9a-f]+ <.*>:/ { fn=$0 }
-  /^[[:space:]]+[0-9a-f]+:[[:space:]]+(pext|pdep|shlx|shrx|sarx|bzhi|mulx|rorx|vfmadd|vfmsub|vfnmadd|vfnmsub|vmovdqu|vmovdqa|vpadd|vpxor|vzeroupper|vperm)/ {
-    if (fn !~ /(avx2|AVX2|__mm256|aho_corasick.*dfa.*build_from_noncontiguous)/) {
-      print fn
-    }
-  }
-' | sort -u)"
+if [ "$LIB_COUNT" -eq 0 ]; then
+  echo "FAIL: no libggml*.so* regular files found in $LIBDIR" >&2
+  FAIL=1
+fi
 
-if [ -n "$unguarded" ]; then
-  echo "FAIL: $BIN has unguarded AVX/FMA/BMI2 instructions in:" >&2
-  echo "$unguarded" >&2
+# For the Rust inkwell binary, non-baseline instructions are permitted ONLY
+# inside explicitly runtime-dispatched symbols (CPUID-guarded via is_x86_feature_detected!).
+if ! disassemble "$BIN"; then
   FAIL=1
 else
-  echo "OK: $BIN (all AVX2 instructions are runtime-dispatched)"
+  unguarded="$(awk -v re="$NON_BASELINE_RE" '
+    /^[0-9a-f]+ <.*>:/ { fn=$0 }
+    /^[[:space:]]+[0-9a-f]+:/ {
+      if ($2 ~ re && fn !~ /(avx2|AVX2|__mm256|sse4|SSE4|aho_corasick.*dfa.*build_from_noncontiguous)/) {
+        print fn " [" $2 "]"
+      }
+    }
+  ' "$TMP_DIS" | sort -u)"
+
+  if [ -n "$unguarded" ]; then
+    echo "FAIL: $BIN has unguarded non-baseline x86-64 instructions in:" >&2
+    echo "$unguarded" >&2
+    FAIL=1
+  else
+    echo "OK: $BIN (all non-baseline instructions are runtime-dispatched)"
+  fi
 fi
 
 exit "$FAIL"

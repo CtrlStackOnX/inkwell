@@ -27,6 +27,9 @@ SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 [ -d "$GGML_LIB" ] || { echo "error: ggml lib dir not found: $GGML_LIB" >&2; exit 1; }
 [ -d "$CUDA_LIB" ] || { echo "error: CUDA lib dir not found: $CUDA_LIB" >&2; exit 1; }
 
+mkdir -p "$OUT_DIR"
+OUT_DIR="$(cd "$OUT_DIR" && pwd)"
+
 ASSET="inkwell-${TAG}-linux-x86_64-cuda12.tar.gz"
 STAGE="$OUT_DIR/stage-${TAG}"
 rm -rf "$STAGE"
@@ -73,11 +76,15 @@ echo "OK: $STAGE/inkwell has \$ORIGIN/lib RPATH/RUNPATH"
 # Verify baseline x86-64 ISA safety (no unguarded AVX/FMA/BMI2).
 "$SCRIPT_DIR/check-baseline-isa.sh" "$STAGE/inkwell" "$STAGE/lib"
 
-# Smoke-test the staged binary with an empty LD_LIBRARY_PATH from a neutral dir.
-(
-  cd /
-  env -u LD_LIBRARY_PATH "$STAGE/inkwell" --version
-)
+# Smoke-test the staged binary with an empty LD_LIBRARY_PATH from a neutral dir,
+# and verify its compiled version matches the requested release tag.
+EXP_VER="${TAG#v}"
+GOT_VER="$(cd / && env -u LD_LIBRARY_PATH "$STAGE/inkwell" --version)"
+echo "$GOT_VER"
+if [ "$GOT_VER" != "inkwell $EXP_VER" ]; then
+  echo "error: staged binary reports '$GOT_VER', expected 'inkwell $EXP_VER' for tag '$TAG'" >&2
+  exit 1
+fi
 
 mkdir -p "$OUT_DIR"
 tar -C "$STAGE" -czf "$OUT_DIR/$ASSET" .
