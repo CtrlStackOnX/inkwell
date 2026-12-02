@@ -193,7 +193,10 @@ struct HfAddedToken {
     normalized: bool,
 }
 
-fn validate_hf_pre_tokenizer(val: &serde_json::Value) -> Result<(), TokError> {
+fn validate_hf_pre_tokenizer<'a>(
+    val: &'a serde_json::Value,
+    split_pattern: &mut Option<&'a str>,
+) -> Result<(), TokError> {
     let ty = val.get("type").and_then(|v| v.as_str()).unwrap_or("");
     match ty {
         "ByteLevel" => {
@@ -211,11 +214,21 @@ fn validate_hf_pre_tokenizer(val: &serde_json::Value) -> Result<(), TokError> {
         "Split" => {
             let behavior = val.get("behavior").and_then(|v| v.as_str()).unwrap_or("");
             let invert = val.get("invert").and_then(|v| v.as_bool()).unwrap_or(false);
-            if behavior != "Isolated" || invert {
+            let Some(regex) = val
+                .get("pattern")
+                .and_then(|p| p.get("Regex"))
+                .and_then(|r| r.as_str())
+            else {
+                return Err(TokError::BadFormat(
+                    "unsupported Split pre_tokenizer (expected Regex pattern)",
+                ));
+            };
+            if behavior != "Isolated" || invert || split_pattern.is_some() {
                 return Err(TokError::BadFormat(
                     "unsupported Split pre_tokenizer behavior",
                 ));
             }
+            *split_pattern = Some(regex);
             Ok(())
         }
         "Sequence" => {
@@ -223,7 +236,7 @@ fn validate_hf_pre_tokenizer(val: &serde_json::Value) -> Result<(), TokError> {
                 return Err(TokError::BadFormat("malformed Sequence pre_tokenizer"));
             };
             for step in steps {
-                validate_hf_pre_tokenizer(step)?;
+                validate_hf_pre_tokenizer(step, split_pattern)?;
             }
             Ok(())
         }
@@ -233,7 +246,7 @@ fn validate_hf_pre_tokenizer(val: &serde_json::Value) -> Result<(), TokError> {
     }
 }
 
-fn validate_hf_pipeline(parsed: &HfTokenizerJson) -> Result<(), TokError> {
+fn validate_hf_pipeline(parsed: &HfTokenizerJson) -> Result<Option<&str>, TokError> {
     if let Some(ref norm) = parsed.normalizer {
         if !norm.is_null() {
             return Err(TokError::BadFormat(
@@ -241,9 +254,10 @@ fn validate_hf_pipeline(parsed: &HfTokenizerJson) -> Result<(), TokError> {
             ));
         }
     }
+    let mut split_pattern = None;
     if let Some(ref pre) = parsed.pre_tokenizer {
         if !pre.is_null() {
-            validate_hf_pre_tokenizer(pre)?;
+            validate_hf_pre_tokenizer(pre, &mut split_pattern)?;
         }
     }
     if let Some(ref dec) = parsed.decoder {
@@ -256,7 +270,7 @@ fn validate_hf_pipeline(parsed: &HfTokenizerJson) -> Result<(), TokError> {
             }
         }
     }
-    Ok(())
+    Ok(split_pattern)
 }
 
 #[derive(Deserialize)]
@@ -295,6 +309,7 @@ impl Tokenizer {
         merge_ranks: FxHashMap<(u32, u32), (u32, u32)>,
         eos_id_opt: Option<u32>,
         extra_special_ids: &[u32],
+        split_pattern: &str,
     ) -> Result<Self, TokError> {
         let (byte_to_char, char_to_byte) = byte_maps();
         let mut byte_token = [u32::MAX; 256];
@@ -332,7 +347,7 @@ impl Tokenizer {
             merge_ranks,
             byte_token,
             char_to_byte,
-            split_re: Regex::new(GPT4O_PATTERN).map_err(|e| TokError::Regex(Box::new(e)))?,
+            split_re: Regex::new(split_pattern).map_err(|e| TokError::Regex(Box::new(e)))?,
             eos_id,
             special_tokens,
         })
@@ -418,7 +433,7 @@ impl Tokenizer {
             Some(MetaValue::U32(id)) => Some(*id),
             _ => None,
         };
-        Self::finalize(tokens, token_to_id, merge_ranks, eos_id, &[])
+        Self::finalize(tokens, token_to_id, merge_ranks, eos_id, &[], GPT4O_PATTERN)
     }
 
     /// Build from a Hugging Face `tokenizer.json` (and optional sibling
@@ -439,7 +454,7 @@ impl Tokenizer {
                 return Err(TokError::BadFormat("expected BPE tokenizer.json"));
             }
         }
-        validate_hf_pipeline(&parsed)?;
+        let split_pattern = validate_hf_pipeline(&parsed)?.unwrap_or(GPT4O_PATTERN).to_owned();
 
         let max_vocab_id = parsed.model.vocab.values().copied().max();
         let max_added_id = parsed.added_tokens.iter().map(|t| t.id).max();
@@ -535,7 +550,7 @@ impl Tokenizer {
                 token_to_id.get(tok.as_str()).copied()
             });
 
-        Self::finalize(tokens, token_to_id, merge_ranks, eos_id, &extra_special_ids)
+        Self::finalize(tokens, token_to_id, merge_ranks, eos_id, &extra_special_ids, &split_pattern)
     }
 
     /// End-of-sequence / end-of-turn token id.
@@ -550,30 +565,50 @@ impl Tokenizer {
         self.token_to_id.get(token).copied()
     }
 
-    /// Encode text while recognizing `<|...|>` special tokens verbatim.
+    /// Encode text while recognizing special tokens verbatim.
     #[must_use]
     pub fn encode_with_special(&self, text: &str) -> Vec<u32> {
         let mut out = Vec::with_capacity(text.len() / 4 + 8);
+        let all_angle = self
+            .special_tokens
+            .iter()
+            .all(|(tok, _)| tok.starts_with("<|"));
         let mut rest = text;
         while !rest.is_empty() {
-            // Scan once for the next `<|` instead of running one full-string
-            // search per special token (60 tokens on inkling). At each marker,
-            // the length-sorted table gives the longest verbatim match.
             let mut next_match: Option<(usize, usize, u32)> = None;
-            let mut search = 0usize;
-            while let Some(rel) = rest[search..].find("<|") {
-                let pos = search + rel;
-                if let Some((tok, id)) = self
-                    .special_tokens
-                    .iter()
-                    .find(|(tok, _)| rest[pos..].starts_with(tok.as_ref()))
-                {
-                    next_match = Some((pos, tok.len(), *id));
-                    break;
+            if all_angle {
+                // Fast path: scan once for `<|` instead of searching per special token.
+                let mut search = 0usize;
+                while let Some(rel) = rest[search..].find("<|") {
+                    let pos = search + rel;
+                    if let Some((tok, id)) = self
+                        .special_tokens
+                        .iter()
+                        .find(|(tok, _)| rest[pos..].starts_with(tok.as_ref()))
+                    {
+                        next_match = Some((pos, tok.len(), *id));
+                        break;
+                    }
+                    search = pos + 2;
+                    if search >= rest.len() {
+                        break;
+                    }
                 }
-                search = pos + 2;
-                if search >= rest.len() {
-                    break;
+            } else {
+                // General path: earliest match across all special tokens (longest on tie,
+                // since `special_tokens` is sorted by descending byte length).
+                for (tok, id) in &self.special_tokens {
+                    if let Some(pos) = rest.find(tok.as_ref()) {
+                        let better = match next_match {
+                            None => true,
+                            Some((best_pos, best_len, _)) => {
+                                pos < best_pos || (pos == best_pos && tok.len() > best_len)
+                            }
+                        };
+                        if better {
+                            next_match = Some((pos, tok.len(), *id));
+                        }
+                    }
                 }
             }
             match next_match {

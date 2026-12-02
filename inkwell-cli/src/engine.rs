@@ -232,6 +232,23 @@ fn load_tokenizer_from_path(path: &Path) -> Result<Tokenizer, String> {
 /// 3. `<dir>/Inkling-2-Mini-UD-IQ2_XXS.gguf` (legacy GGUF sidecar)
 /// 4. `~/models/inkling/tokenizer.json` or `~/models/inkling/Inkling-2-Mini-UD-IQ2_XXS.gguf`
 pub fn load_tokenizer_for_dir(dir: &Path) -> Result<Tokenizer, String> {
+    load_tokenizer_for_dir_with_limit(dir, None)
+}
+
+fn load_tokenizer_for_dir_with_limit(dir: &Path, max_vocab: Option<u32>) -> Result<Tokenizer, String> {
+    let validate_vocab = |path: &Path, tok: Tokenizer| -> Result<Tokenizer, String> {
+        if let Some(limit) = max_vocab {
+            if tok.n_tokens() > limit {
+                return Err(format!(
+                    "tokenizer {} vocabulary size ({}) exceeds model embedding table ({limit})",
+                    path.display(),
+                    tok.n_tokens(),
+                ));
+            }
+        }
+        Ok(tok)
+    };
+
     if let Ok(env_path) = std::env::var("INKWELL_TOK_GGUF") {
         if !env_path.trim().is_empty() {
             let p = Path::new(&env_path);
@@ -241,14 +258,14 @@ pub fn load_tokenizer_for_dir(dir: &Path) -> Result<Tokenizer, String> {
                     p.display()
                 ));
             }
-            return load_tokenizer_from_path(p);
+            return load_tokenizer_from_path(p).and_then(|tok| validate_vocab(p, tok));
         }
     }
 
     let mut errors = Vec::new();
     for cand in auto_tokenizer_candidates(dir) {
         if cand.is_file() {
-            match load_tokenizer_from_path(&cand) {
+            match load_tokenizer_from_path(&cand).and_then(|tok| validate_vocab(&cand, tok)) {
                 Ok(tok) => return Ok(tok),
                 Err(e) => errors.push(e),
             }
@@ -285,9 +302,10 @@ impl Engine {
         let p = Path::new(model_path);
         let is_dir = p.is_dir();
         let (gg_opt, tokenizer, cfg) = if is_dir {
-            let tokenizer = load_tokenizer_for_dir(p)?;
+            let cfg = InklingConfig::rexl3();
+            let tokenizer = load_tokenizer_for_dir_with_limit(p, Some(cfg.vocab_unpadded))?;
             inkwell_run::prof::mark("tokenizer_done");
-            (None, tokenizer, InklingConfig::rexl3())
+            (None, tokenizer, cfg)
         } else {
             let gg = {
                 let _g = inkwell_run::prof::guard("gguf_open");
