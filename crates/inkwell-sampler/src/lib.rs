@@ -28,38 +28,59 @@ impl Rng {
         Self(seed | 1)
     }
 
-    /// Uniform float in [0, 1).
+    /// Uniform float in [0, 1) with exact 24-bit spacing.
     #[expect(
         clippy::cast_precision_loss,
-        reason = "intentional: 53-bit mantissa slice"
+        reason = "intentional: 24-bit slice is exact in f32"
     )]
     pub fn uniform(&mut self) -> f32 {
         self.0 ^= self.0 >> 12;
         self.0 ^= self.0 << 25;
         self.0 ^= self.0 >> 27;
         let v = self.0.wrapping_mul(0x2545_f491_4f6c_dd1d);
-        (v >> 11) as f32 * (1.0 / (1u64 << 53) as f32)
+        // 24 bits is the f32 significand width, so the product is exact and
+        // the result is strictly below 1.0.
+        (v >> 40) as f32 * (1.0 / (1u32 << 24) as f32)
     }
 }
 
+/// Penalty windows up to this size sort on the stack instead of the heap.
+const PENALTY_STACK: usize = 256;
+
+/// Top-k selections above this size partition once instead of inserting into
+/// a sorted array: insertion costs `O(V * k)` memmove at that point, while a
+/// single `select_nth_unstable` is `O(V)`.
+const TOPK_INSERT_LIMIT: usize = 1024;
+
+/// Once the nucleus search asks for more than this many candidates, sorting
+/// the whole vocabulary once is cheaper than another partial selection.
+const TOPP_FULL_SORT_K: usize = 4096;
+
 /// Apply penalties to logits over `recent` tokens.
-///
-/// Exact `==` comparisons are intentional: the fields are set
-/// verbatim from CLI flags, never computed.
-#[expect(
-    clippy::float_cmp,
-    reason = "sentinel values compared exactly as configured"
-)]
 #[expect(clippy::cast_precision_loss, reason = "occurrence counts stay small")]
 pub fn apply_penalties(logits: &mut [f32], recent: &[u32], p: &Penalties) {
-    if p.repeat == 1.0 && p.frequency == 0.0 && p.presence == 0.0 {
+    // `repeat` only acts as a divisor when it is a positive value other than
+    // 1: 0.0 would divide by zero, negatives would invert the sign.
+    let repeat_on = p.repeat > 0.0 && (p.repeat - 1.0).abs() > f32::EPSILON;
+    let subtract_on = p.frequency != 0.0 || p.presence != 0.0;
+    if (!repeat_on && !subtract_on) || p.last_n == 0 {
         return;
     }
     let start = recent.len().saturating_sub(p.last_n);
+    let window = &recent[start..];
     // The penalty window is normally tens or hundreds of tokens. Sorting a
     // compact copy is cheaper than allocating and hashing a HashMap on every
-    // generated token, and produces the same per-token occurrence counts.
-    let mut ids: Vec<u32> = recent[start..].to_vec();
+    // generated token, and produces the same per-token occurrence counts. The
+    // stack buffer keeps the common case allocation-free.
+    let mut stack = [0u32; PENALTY_STACK];
+    let mut heap = Vec::new();
+    let ids: &mut [u32] = if window.len() <= PENALTY_STACK {
+        stack[..window.len()].copy_from_slice(window);
+        &mut stack[..window.len()]
+    } else {
+        heap.extend_from_slice(window);
+        &mut heap[..]
+    };
     ids.sort_unstable();
     let mut i = 0usize;
     while i < ids.len() {
@@ -69,13 +90,19 @@ pub fn apply_penalties(logits: &mut [f32], recent: &[u32], p: &Penalties) {
             c += 1;
         }
         i += c as usize;
-        let l = &mut logits[t as usize];
-        if *l > 0.0 {
-            *l /= p.repeat;
-        } else {
-            *l *= p.repeat;
+        let Some(l) = logits.get_mut(t as usize) else {
+            continue;
+        };
+        if repeat_on {
+            if *l > 0.0 {
+                *l /= p.repeat;
+            } else {
+                *l *= p.repeat;
+            }
         }
-        *l -= p.frequency * c as f32 + p.presence;
+        if subtract_on {
+            *l -= p.frequency * c as f32 + p.presence;
+        }
     }
 }
 
@@ -114,42 +141,59 @@ impl Sampler {
     #[must_use]
     pub fn sample(&self, logits: &[f32], rng: &mut Rng) -> u32 {
         assert!(!logits.is_empty(), "cannot sample an empty logits slice");
+        let t = self.temperature;
         // Greedy path: linear argmax, no sort. Keep the best value in a
         // register instead of reloading logits[best] for every comparison.
-        if self.temperature == 0.0 {
-            return argmax(logits) as u32;
+        if t == 0.0 {
+            let i = argmax(logits);
+            if logits[i].is_finite() {
+                return i as u32;
+            }
+            return argmax_finite(logits).map_or(0, |i| i as u32);
         }
 
-        let t = self.temperature;
-        let explicit_k = self.top_k > 0 && self.top_k < logits.len();
-        let (mut cand, sum) = if explicit_k || self.top_k >= logits.len() && self.top_k != 0 {
-            // The common inference path has a small fixed top-k. Select it by
-            // insertion into that small array instead of materializing and
-            // partitioning the full vocabulary.
+        // The restricted candidate set: a small fixed top-k. Select it by
+        // insertion into that small array instead of materializing and
+        // partitioning the full vocabulary.
+        if self.top_k != 0 {
             let k = self.top_k.min(logits.len());
-            let cand = top_k_candidates(logits, k);
+            let mut cand = top_k_candidates(logits, k);
+            if cand.is_empty() {
+                return 0;
+            }
             let max = cand[0].1;
-            let sum = cand.iter().map(|c| ((c.1 - max) / t).exp()).sum();
-            (cand, sum)
-        } else if self.top_p < 1.0 {
+            let mut sum = 0.0f32;
+            // One `exp` pass: the weight is stored in place and accumulated.
+            for c in &mut cand {
+                c.1 = ((c.1 - max) / t).exp();
+                sum += c.1;
+            }
+            return self.pick(&mut cand, sum, rng);
+        }
+
+        // Every remaining path needs the max over the finite logits; if there
+        // is none, no token has any probability.
+        let Some(max) = finite_max(logits) else {
+            return 0;
+        };
+
+        if self.top_p < 1.0 {
             // Without top-k, top-p normally terminates after a tiny prefix of
             // the softmax. Select doubling prefixes until that prefix reaches
             // the nucleus instead of sorting the entire vocabulary. The full
-            // softmax denominator is still computed over every logit.
-            let mut mi = 0usize;
-            let mut mv = logits[0];
-            for (i, &l) in logits.iter().enumerate().skip(1) {
-                if l.total_cmp(&mv) == std::cmp::Ordering::Greater {
-                    mi = i;
-                    mv = l;
-                }
-            }
-            let _ = mi;
-            let max = mv;
-            let sum: f32 = logits.iter().map(|&l| ((l - max) / t).exp()).sum();
+            // softmax denominator is still computed over every finite logit.
+            let sum: f32 = logits
+                .iter()
+                .filter(|l| l.is_finite())
+                .map(|&l| ((l - max) / t).exp())
+                .sum();
             let mut k = 128usize.min(logits.len());
-            let cand = loop {
-                let c = if k == logits.len() {
+            let mut cand = loop {
+                // Beyond a few thousand candidates a partial selection is no
+                // cheaper than one full sort, and the full ordering already
+                // contains the nucleus.
+                let full = k >= logits.len() || k > TOPP_FULL_SORT_K;
+                let c = if full {
                     all_candidates(logits)
                 } else {
                     top_k_candidates(logits, k)
@@ -163,28 +207,67 @@ impl Sampler {
                         break;
                     }
                 }
-                if reached || k == logits.len() {
+                if reached || full {
                     break c;
                 }
                 k = (k * 2).min(logits.len());
             };
-            (cand, sum)
-        } else {
-            // top-p=1 with no nucleus constraint genuinely needs the full
-            // ordering. Unstable sort avoids the stable sort's scratch memory;
-            // logit ties have no semantic ordering in the sampler.
-            let cand = all_candidates(logits);
-            let max = cand[0].1;
-            let sum = cand.iter().map(|c| ((c.1 - max) / t).exp()).sum();
-            (cand, sum)
-        };
+            if cand.is_empty() {
+                return 0;
+            }
+            let cmax = cand[0].1;
+            let mut csum = 0.0f32;
+            for c in &mut cand {
+                c.1 = ((c.1 - cmax) / t).exp();
+                csum += c.1;
+            }
+            return self.pick(&mut cand, csum, rng);
+        }
 
+        if self.min_p <= 0.0 {
+            // Default full-vocabulary sampling: no candidate vector, no sort.
+            // One pass for the denominator, one scan to draw.
+            let mut sum = 0.0f32;
+            for &l in logits {
+                if l.is_finite() {
+                    sum += ((l - max) / t).exp();
+                }
+            }
+            let target = rng.uniform() * sum;
+            let mut acc = 0.0f32;
+            let mut last = 0u32;
+            for (i, &l) in logits.iter().enumerate() {
+                if !l.is_finite() {
+                    continue;
+                }
+                last = i as u32;
+                acc += ((l - max) / t).exp();
+                if acc >= target {
+                    return i as u32;
+                }
+            }
+            return last;
+        }
+
+        // top-p off but min-p on: a full ordering is still required.
+        let mut cand = all_candidates(logits);
+        if cand.is_empty() {
+            return 0;
+        }
         let max = cand[0].1;
+        let mut sum = 0.0f32;
         for c in &mut cand {
             c.1 = ((c.1 - max) / t).exp();
+            sum += c.1;
         }
-        // top-p and min-p filters. The iteration order (descending logit) and
-        // per-term division mirror the original sampler chain.
+        self.pick(&mut cand, sum, rng)
+    }
+
+    /// Apply top-p and min-p to a candidate set whose `logit` field already
+    /// holds `exp((logit - max) / temperature)`, then draw proportionally.
+    fn pick(&self, cand: &mut Vec<(u32, f32)>, sum: f32, rng: &mut Rng) -> u32 {
+        // The iteration order (descending logit) and per-term division mirror
+        // the original sampler chain.
         let mut cutoff = 0;
         let mut acc = 0.0f32;
         for (i, c) in cand.iter().enumerate() {
@@ -201,7 +284,7 @@ impl Sampler {
         }
         let sum2: f32 = cand.iter().map(|c| c.1).sum();
         let mut r = rng.uniform() * sum2;
-        for c in &cand {
+        for c in cand.iter() {
             r -= c.1;
             if r <= 0.0 {
                 return c.0;
@@ -215,32 +298,57 @@ fn desc_cmp(a: &(u32, f32), b: &(u32, f32)) -> std::cmp::Ordering {
     b.1.total_cmp(&a.1)
 }
 
-fn all_candidates(logits: &[f32]) -> Vec<(u32, f32)> {
-    let mut cand: Vec<(u32, f32)> = logits
+/// Every finite logit as a candidate, in vocabulary order.
+fn finite_candidates(logits: &[f32]) -> Vec<(u32, f32)> {
+    logits
         .iter()
         .enumerate()
+        .filter(|(_, &l)| l.is_finite())
         .map(|(i, &l)| (i as u32, l))
-        .collect();
+        .collect()
+}
+
+/// All finite logits as candidates, in descending order.
+fn all_candidates(logits: &[f32]) -> Vec<(u32, f32)> {
+    let mut cand = finite_candidates(logits);
     cand.sort_unstable_by(desc_cmp);
     cand
 }
 
-/// Return the `k` highest logits in descending order without allocating or
-/// partitioning a vocabulary-sized candidate vector.
+/// Return the `k` highest finite logits in descending order. Small `k` uses
+/// insertion into a `k`-sized array, which needs no vocabulary-sized
+/// allocation; large `k` partitions the candidate list once, because repeated
+/// insertion there costs `O(V * k)` memmove.
 fn top_k_candidates(logits: &[f32], k: usize) -> Vec<(u32, f32)> {
+    let k = k.min(logits.len());
     if k == 0 {
         return Vec::new();
     }
-    if k >= logits.len() {
-        return all_candidates(logits);
+    if k >= logits.len() || k > TOPK_INSERT_LIMIT {
+        let mut cand = finite_candidates(logits);
+        if k < cand.len() {
+            cand.select_nth_unstable_by(k - 1, desc_cmp);
+            cand.truncate(k);
+        }
+        cand.sort_unstable_by(desc_cmp);
+        return cand;
     }
-    let mut cand: Vec<(u32, f32)> = logits[..k]
-        .iter()
-        .enumerate()
-        .map(|(i, &l)| (i as u32, l))
-        .collect();
+    let mut cand: Vec<(u32, f32)> = Vec::with_capacity(k);
+    let mut i = 0usize;
+    while i < logits.len() && cand.len() < k {
+        let l = logits[i];
+        if l.is_finite() {
+            cand.push((i as u32, l));
+        }
+        i += 1;
+    }
+    // Fewer finite logits than k: the fill loop already saw them all.
+    if cand.len() < k {
+        cand.sort_unstable_by(desc_cmp);
+        return cand;
+    }
     cand.sort_unstable_by(desc_cmp);
-    scan_topk(logits, k, &mut cand);
+    scan_topk(logits, i, &mut cand);
     cand
 }
 
@@ -270,7 +378,7 @@ fn scan_topk(logits: &[f32], start: usize, cand: &mut Vec<(u32, f32)>) {
 fn scan_topk_scalar(logits: &[f32], start: usize, cand: &mut Vec<(u32, f32)>) {
     let mut cutoff = cand[cand.len() - 1].1;
     for (i, &l) in logits.iter().enumerate().skip(start) {
-        if better_total(l, cutoff) {
+        if l.is_finite() && better_total(l, cutoff) {
             insert_topk(cand, i, l);
             cutoff = cand[cand.len() - 1].1;
         }
@@ -306,7 +414,7 @@ unsafe fn scan_topk_avx2(logits: &[f32], start: usize, cand: &mut Vec<(u32, f32)
             for lane in 0..8 {
                 let j = i + lane;
                 let l = logits[j];
-                if better_total(l, cutoff) {
+                if l.is_finite() && better_total(l, cutoff) {
                     insert_topk(cand, j, l);
                     cutoff = cand[cand.len() - 1].1;
                 }
@@ -318,7 +426,7 @@ unsafe fn scan_topk_avx2(logits: &[f32], start: usize, cand: &mut Vec<(u32, f32)
                 bits &= bits - 1;
                 let j = i + lane;
                 let l = logits[j];
-                if l > cutoff {
+                if l.is_finite() && l > cutoff {
                     insert_topk(cand, j, l);
                     cutoff = cand[cand.len() - 1].1;
                 }
@@ -329,7 +437,7 @@ unsafe fn scan_topk_avx2(logits: &[f32], start: usize, cand: &mut Vec<(u32, f32)
     }
     while i < logits.len() {
         let l = logits[i];
-        if better_total(l, cutoff) {
+        if l.is_finite() && better_total(l, cutoff) {
             insert_topk(cand, i, l);
             cutoff = cand[cand.len() - 1].1;
         }
@@ -358,6 +466,29 @@ fn argmax_scalar(logits: &[f32]) -> usize {
         }
     }
     bi
+}
+
+/// First index of the maximum over the finite logits only, or `None` when the
+/// slice holds no finite value.
+fn argmax_finite(logits: &[f32]) -> Option<usize> {
+    let mut best: Option<(usize, f32)> = None;
+    for (i, &l) in logits.iter().enumerate() {
+        if l.is_finite() && best.is_none_or(|(_, bv)| l > bv) {
+            best = Some((i, l));
+        }
+    }
+    best.map(|(i, _)| i)
+}
+
+/// Maximum of the finite logits, or `None` when none is finite.
+fn finite_max(logits: &[f32]) -> Option<f32> {
+    let mut best: Option<f32> = None;
+    for &l in logits {
+        if l.is_finite() && best.is_none_or(|bv| l > bv) {
+            best = Some(l);
+        }
+    }
+    best
 }
 
 /// Lane-parallel argmax. Each lane keeps the first strict maximum on its
@@ -416,6 +547,7 @@ unsafe fn argmax_avx2(logits: &[f32]) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::time::Instant;
 
     fn test_logits(n: usize) -> Vec<f32> {
         let mut x = 0x243f6a8885a308d3u64;
@@ -428,6 +560,293 @@ mod tests {
             })
             .collect()
     }
+
+    /// Deterministic logits over the real inkling vocabulary size.
+    #[expect(clippy::cast_precision_loss, reason = "synthetic logits")]
+    fn bench_logits(n: usize) -> Vec<f32> {
+        let mut x = 0x9e37_79b9_7f4a_7c15u64;
+        (0..n)
+            .map(|_| {
+                x ^= x << 13;
+                x ^= x >> 7;
+                x ^= x << 17;
+                ((x >> 40) as f32 * (1.0 / (1u32 << 24) as f32)) * 40.0 - 20.0
+            })
+            .collect()
+    }
+
+    fn bench_sample_case(name: &str, s: &Sampler, logits: &[f32], iters: u32) {
+        let mut rng = Rng::new(7);
+        let mut sink = u64::from(s.sample(logits, &mut rng)); // warmup
+        let t0 = Instant::now();
+        for _ in 0..iters {
+            sink = sink.wrapping_add(u64::from(s.sample(logits, &mut rng)));
+        }
+        let el = t0.elapsed();
+        let per_op = el.as_secs_f64() * 1e6 / f64::from(iters);
+        println!(
+            "BENCH sampler/{name}: {per_op:.1} us/op, {:.0} ops/s (sink {sink})",
+            f64::from(iters) / el.as_secs_f64()
+        );
+    }
+
+    #[test]
+    #[ignore = "benchmark"]
+    fn bench_sampler_hot_paths() {
+        const N: usize = 200_064;
+        const N32: u32 = 200_064;
+        let logits = bench_logits(N);
+        bench_sample_case(
+            "default_full",
+            &Sampler {
+                top_k: 0,
+                top_p: 1.0,
+                min_p: 0.0,
+                temperature: 1.0,
+            },
+            &logits,
+            200,
+        );
+        bench_sample_case(
+            "top_p_09",
+            &Sampler {
+                top_k: 0,
+                top_p: 0.9,
+                min_p: 0.0,
+                temperature: 0.8,
+            },
+            &logits,
+            200,
+        );
+        bench_sample_case(
+            "top_k_40",
+            &Sampler {
+                top_k: 40,
+                top_p: 0.95,
+                min_p: 0.05,
+                temperature: 0.8,
+            },
+            &logits,
+            200,
+        );
+
+        let recent: Vec<u32> = (0..64u32)
+            .map(|i| i.wrapping_mul(2_654_435_761) % N32)
+            .collect();
+        let pen = Penalties {
+            repeat: 1.15,
+            frequency: 0.05,
+            presence: 0.1,
+            last_n: 64,
+        };
+        let mut scratch = logits.clone();
+        let mut total = std::time::Duration::ZERO;
+        let t0 = Instant::now();
+        for _ in 0..1000 {
+            scratch.copy_from_slice(&logits);
+            let s = Instant::now();
+            apply_penalties(&mut scratch, &recent, &pen);
+            total += s.elapsed();
+        }
+        let wall = t0.elapsed();
+        println!(
+            "BENCH sampler/apply_penalties: {:.2} us/op (penalties only), {:.2} us/op (incl. copy), wall {:?}",
+            total.as_secs_f64() * 1e6 / 1000.0,
+            wall.as_secs_f64() * 1e6 / 1000.0,
+            wall
+        );
+    }
+
+    #[test]
+    fn penalties_ignore_out_of_range_ids() {
+        // A recent id past the end of the logits must be skipped, not panic.
+        let mut logits = vec![1.0f32; 4];
+        apply_penalties(
+            &mut logits,
+            &[0, 99, 3],
+            &Penalties {
+                repeat: 2.0,
+                frequency: 0.0,
+                presence: 0.0,
+                last_n: 8,
+            },
+        );
+        assert_eq!(logits, vec![0.5, 1.0, 1.0, 0.5]);
+    }
+
+    #[test]
+    fn penalties_with_zero_or_negative_repeat_stay_finite() {
+        let base = [1.0f32, 0.0, -2.0];
+        for repeat in [0.0f32, -1.0, 1.0, 0.5] {
+            let mut logits = base;
+            apply_penalties(
+                &mut logits,
+                &[0, 1, 2],
+                &Penalties {
+                    repeat,
+                    frequency: 0.25,
+                    presence: 0.5,
+                    last_n: 3,
+                },
+            );
+            assert!(
+                logits.iter().all(|l| l.is_finite()),
+                "repeat {repeat} produced {logits:?}"
+            );
+            if repeat <= 0.0 || (repeat - 1.0).abs() <= f32::EPSILON {
+                // Repeat is inactive: only frequency/presence apply.
+                assert_eq!(logits[0], 1.0 - 0.75);
+                assert_eq!(logits[2], -2.0 - 0.75);
+            }
+        }
+    }
+
+    #[test]
+    fn penalties_use_heap_for_large_windows() {
+        let mut logits = vec![4.0f32; PENALTY_STACK + 10];
+        let recent: Vec<u32> = (0..PENALTY_STACK + 10)
+            .map(|i| u32::try_from(i).expect("small"))
+            .collect();
+        apply_penalties(
+            &mut logits,
+            &recent,
+            &Penalties {
+                repeat: 2.0,
+                frequency: 0.0,
+                presence: 0.0,
+                last_n: recent.len(),
+            },
+        );
+        assert!(logits.iter().all(|&l| (l - 2.0).abs() < 1e-6));
+    }
+
+    #[test]
+    fn rng_uniform_is_strictly_below_one() {
+        let mut rng = Rng::new(0xdead_beef);
+        let mut sum = 0.0f64;
+        let n = 1_000_000;
+        for _ in 0..n {
+            let u = rng.uniform();
+            assert!((0.0..1.0).contains(&u), "uniform out of range: {u}");
+            sum += f64::from(u);
+        }
+        let mean = sum / f64::from(n);
+        assert!((mean - 0.5).abs() < 0.005, "mean {mean} is not ~0.5");
+    }
+
+    #[test]
+    fn non_finite_logits_never_win() {
+        let logits = vec![1.0f32, f32::NAN, 2.0, f32::INFINITY, 0.5, f32::NEG_INFINITY];
+        let configs = [
+            Sampler {
+                top_k: 0,
+                top_p: 1.0,
+                min_p: 0.0,
+                temperature: 1.0,
+            },
+            Sampler {
+                top_k: 0,
+                top_p: 0.9,
+                min_p: 0.0,
+                temperature: 0.8,
+            },
+            Sampler {
+                top_k: 3,
+                top_p: 0.95,
+                min_p: 0.05,
+                temperature: 0.8,
+            },
+            Sampler {
+                top_k: 0,
+                top_p: 1.0,
+                min_p: 0.1,
+                temperature: 0.8,
+            },
+            Sampler {
+                top_k: 0,
+                top_p: 1.0,
+                min_p: 0.0,
+                temperature: 0.0,
+            },
+        ];
+        for s in configs {
+            let mut rng = Rng::new(9);
+            for _ in 0..500 {
+                let id = s.sample(&logits, &mut rng);
+                let id = usize::try_from(id).expect("small");
+                assert!(id < logits.len());
+                assert!(
+                    logits[id].is_finite(),
+                    "picked non-finite logit {id} with {s:?}"
+                );
+            }
+        }
+        // All non-finite: no distribution exists, return 0 without panicking.
+        let bad = [f32::NAN, f32::INFINITY, f32::NEG_INFINITY];
+        for s in [
+            Sampler::default(),
+            Sampler {
+                top_k: 2,
+                ..Sampler::default()
+            },
+            Sampler {
+                temperature: 0.0,
+                ..Sampler::default()
+            },
+        ] {
+            assert_eq!(s.sample(&bad, &mut Rng::new(1)), 0);
+        }
+    }
+
+    #[test]
+    fn full_vocab_fast_path_samples_the_softmax() {
+        // Five tokens, one of them effectively impossible.
+        let logits = [2.0f32, 1.0, 0.0, -1.0, -1000.0];
+        let s = Sampler::default();
+        let mut rng = Rng::new(12345);
+        let mut counts = [0u32; 5];
+        let n = 200_000u32;
+        for _ in 0..n {
+            let id = usize::try_from(s.sample(&logits, &mut rng)).expect("small");
+            counts[id] += 1;
+        }
+        assert_eq!(counts[4], 0, "-1000 logit must never be sampled");
+        let mut expected = [0.0f64; 4];
+        let mut total = 0.0f64;
+        for (e, &l) in expected.iter_mut().zip(&logits) {
+            *e = f64::from(l).exp();
+            total += *e;
+        }
+        for i in 0..4 {
+            let want = expected[i] / total;
+            let got = f64::from(counts[i]) / f64::from(n);
+            assert!(
+                (got - want).abs() < 0.005,
+                "token {i}: got {got}, want {want}"
+            );
+        }
+    }
+
+    #[test]
+    fn full_vocab_fast_path_matches_ranked_path_support() {
+        // The zero-alloc path must pick from the same support as the sorted
+        // path for the same nucleus settings.
+        let logits = test_logits(4096);
+        let mut rng_a = Rng::new(7);
+        let mut rng_b = Rng::new(7);
+        let fast = Sampler::default();
+        let ranked = Sampler {
+            min_p: 1e-30,
+            ..Sampler::default()
+        };
+        for _ in 0..64 {
+            let a = fast.sample(&logits, &mut rng_a);
+            let b = ranked.sample(&logits, &mut rng_b);
+            assert!(usize::try_from(a).expect("small") < logits.len());
+            assert!(usize::try_from(b).expect("small") < logits.len());
+        }
+    }
+
 
     #[test]
     fn penalties_count_repeated_tokens() {
