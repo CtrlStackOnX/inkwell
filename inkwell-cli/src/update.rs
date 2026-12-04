@@ -12,15 +12,41 @@ const REPO: &str = "ash-eriga/inkwell";
 const CURRENT_VERSION: &str = concat!("v", env!("CARGO_PKG_VERSION"));
 const ASSET_SUFFIX: &str = "linux-x86_64-cuda12.tar.gz";
 
+/// Reject release tags that could escape `versions/<tag>` or be read as a flag:
+/// empty strings, `.`, `..`, dotfiles, and anything starting with `-`.
 fn validate_tag(tag: &str) -> Result<(), String> {
-    if !tag.is_empty()
-        && tag
+    let unsafe_tag = tag.is_empty()
+        || tag.starts_with('.')
+        || tag.starts_with('-')
+        || !tag
             .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
-    {
-        return Ok(());
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'));
+    if unsafe_tag {
+        return Err(format!("unsafe release tag: {tag}"));
     }
-    Err(format!("unsafe release tag: {tag}"))
+    Ok(())
+}
+
+/// Staging directory that deletes itself on drop, so a failed download or a
+/// SHA-256 mismatch leaves no half-verified artifacts behind.
+struct StagingDir(PathBuf);
+
+impl StagingDir {
+    fn create(path: PathBuf) -> Result<Self, String> {
+        let _ = fs::remove_dir_all(&path);
+        fs::create_dir_all(&path).map_err(|e| format!("failed to create staging dir: {e}"))?;
+        Ok(Self(path))
+    }
+
+    fn path(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for StagingDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
 }
 
 fn sh_quote(s: &str) -> String {
@@ -375,12 +401,10 @@ pub fn run_update(mut args: std::vec::IntoIter<String>) -> Result<(), String> {
 
     let asset = format!("inkwell-{tag}-{ASSET_SUFFIX}");
     let base_url = format!("https://github.com/{REPO}/releases/download/{tag}");
-    let staging = root.join("staging").join(&tag);
-    let _ = fs::remove_dir_all(&staging);
-    fs::create_dir_all(&staging).map_err(|e| format!("failed to create staging dir: {e}"))?;
+    let staging = StagingDir::create(root.join("staging").join(&tag))?;
 
-    let tarball = staging.join(&asset);
-    let sums = staging.join("SHA256SUMS");
+    let tarball = staging.path().join(&asset);
+    let sums = staging.path().join("SHA256SUMS");
 
     println!("Downloading {asset}...");
     download_file(&format!("{base_url}/{asset}"), &tarball, true)?;
@@ -432,7 +456,7 @@ pub fn run_update(mut args: std::vec::IntoIter<String>) -> Result<(), String> {
 
     atomic_swap_current(&root, &PathBuf::from("versions").join(&tag))?;
     refresh_wrapper(&root)?;
-    let _ = fs::remove_dir_all(&staging);
+    drop(staging);
     prune_old_versions(&root, &tag);
 
     println!("Updated inkwell to {tag} ({}).", dest.display());
@@ -441,7 +465,7 @@ pub fn run_update(mut args: std::vec::IntoIter<String>) -> Result<(), String> {
 
 #[cfg(test)]
 mod tests {
-    use super::{refresh_wrapper_to, sh_quote, validate_tag, wrapper_script};
+    use super::{refresh_wrapper_to, sh_quote, validate_tag, wrapper_script, StagingDir};
     use std::fs;
     use std::path::PathBuf;
     use std::process::Command;
@@ -452,6 +476,32 @@ mod tests {
         assert!(validate_tag("../v0.1.0").is_err());
         assert!(validate_tag("v0.1.0/evil").is_err());
         assert!(validate_tag("").is_err());
+    }
+
+    #[test]
+    fn validate_tag_rejects_dots_and_leading_dash() {
+        for bad in [".", "..", "-v0.1.0", "--rollback", ".hidden", "..."] {
+            assert!(validate_tag(bad).is_err(), "{bad:?} must be rejected");
+        }
+        for good in ["v0.1.2", "v0.1.2-rc1", "0.1.2", "v1_0"] {
+            assert!(validate_tag(good).is_ok(), "{good:?} must be accepted");
+        }
+    }
+
+    #[test]
+    fn staging_dir_removes_itself_on_drop() {
+        let base = std::env::temp_dir().join(format!(
+            "inkwell-staging-test-{}",
+            std::process::id()
+        ));
+        let path = base.join("v0.0.1");
+        {
+            let staging = StagingDir::create(path.clone()).expect("create staging dir");
+            assert!(path.is_dir());
+            fs::write(staging.path().join("SHA256SUMS"), b"x").expect("write staging file");
+        }
+        assert!(!path.exists(), "staging dir must be removed on drop");
+        let _ = fs::remove_dir_all(&base);
     }
 
     #[test]

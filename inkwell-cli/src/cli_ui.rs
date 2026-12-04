@@ -4,13 +4,31 @@ use crate::chat_template::{encode_chat_prompt, parse_effort, ChatMessage};
 use crate::engine::{Engine, GenChunk, GenParams};
 use std::io::{self, BufRead, IsTerminal, Write};
 
-const RESET: &str = "\x1b[0m";
-const BOLD: &str = "\x1b[1m";
-const DIM: &str = "\x1b[2m";
-const ITALIC: &str = "\x1b[3m";
-const CYAN: &str = "\x1b[36m";
-const GREEN: &str = "\x1b[32m";
-const YELLOW: &str = "\x1b[33m";
+/// Shared ANSI SGR styling so `main`, `cli_ui`, and `models` agree on colors.
+pub mod ansi {
+    /// Reset all attributes.
+    pub const RESET: &str = "\x1b[0m";
+    /// Bold.
+    pub const BOLD: &str = "\x1b[1m";
+    /// Faint / dim.
+    pub const DIM: &str = "\x1b[2m";
+    /// Italic.
+    pub const ITALIC: &str = "\x1b[3m";
+    /// Cyan foreground.
+    pub const CYAN: &str = "\x1b[36m";
+    /// Green foreground.
+    pub const GREEN: &str = "\x1b[32m";
+    /// Yellow foreground.
+    pub const YELLOW: &str = "\x1b[33m";
+
+    /// The escape code when writing to a terminal, otherwise nothing.
+    #[must_use]
+    pub fn color(tty: bool, code: &'static str) -> &'static str {
+        if tty { code } else { "" }
+    }
+}
+
+use ansi::{color, BOLD, CYAN, DIM, GREEN, ITALIC, RESET, YELLOW};
 
 /// Options shared by `inkwell run` and `inkwell chat`.
 #[derive(Debug, Clone)]
@@ -52,10 +70,6 @@ impl Default for CliRunOpts {
             raw: false,
         }
     }
-}
-
-fn color(tty: bool, code: &'static str) -> &'static str {
-    if tty { code } else { "" }
 }
 
 #[cfg(unix)]
@@ -408,11 +422,12 @@ pub fn run_oneshot(opts: &CliRunOpts) -> Result<(), String> {
 
 /// Interactive multi-turn terminal chat REPL (loads model, then runs [`run_chat_with_engine`]).
 pub fn run_chat(opts: &CliRunOpts) -> Result<Engine, String> {
-    let tty = io::stdout().is_terminal();
+    // The loading banner goes to stderr, so it must be styled by stderr's tty-ness.
+    let tty_err = io::stderr().is_terminal();
     eprintln!(
         "{}inkwell{} loading {} (ctx={})...",
-        color(tty, BOLD),
-        color(tty, RESET),
+        color(tty_err, BOLD),
+        color(tty_err, RESET),
         opts.model,
         opts.ctx
     );
@@ -489,7 +504,8 @@ pub fn run_chat_with_engine(engine: &mut Engine, opts: &CliRunOpts) -> Result<()
                     Err(e) => println!("{}{e}{}\n", color(tty, YELLOW), color(tty, RESET)),
                 },
                 "temp" => match arg.parse::<f32>() {
-                    Ok(v) if v >= 0.0 => {
+                    // Finite range check: NaN and infinities fail `contains`.
+                    Ok(v) if (0.0..=2.0).contains(&v) => {
                         temperature = v;
                         println!(
                             "{}temperature set to {temperature:.2}.{}\n",
@@ -498,7 +514,7 @@ pub fn run_chat_with_engine(engine: &mut Engine, opts: &CliRunOpts) -> Result<()
                         );
                     }
                     _ => println!(
-                        "{}usage: /temp <float >= 0.0>{}\n",
+                        "{}usage: /temp <float in 0.0..=2.0>{}\n",
                         color(tty, YELLOW),
                         color(tty, RESET)
                     ),
@@ -625,8 +641,14 @@ pub fn run_chat_with_engine(engine: &mut Engine, opts: &CliRunOpts) -> Result<()
             Err(e) => {
                 drop(out);
                 history.pop();
+                // A full context window is recoverable interactively.
+                let hint = if e.contains("exceeds max_ctx") {
+                    " (try /clear)"
+                } else {
+                    ""
+                };
                 println!(
-                    "\n{}error: {e}{}\n",
+                    "\n{}error: {e}{hint}{}\n",
                     color(tty, YELLOW),
                     color(tty, RESET)
                 );

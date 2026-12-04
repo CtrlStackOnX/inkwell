@@ -1,6 +1,6 @@
 //! High-level inference engine wrapping `Runner`, `Tokenizer`, and `Sampler`.
 
-use crate::chat_template::{InklingStreamParser, StreamChannel, TokenAction};
+use crate::chat_template::{InklingSpecialIds, InklingStreamParser, StreamChannel, TokenAction};
 use inkwell_core::InklingConfig;
 use inkwell_gguf::GgufFile;
 use inkwell_run::runner::Runner;
@@ -114,6 +114,13 @@ fn stop_prefix_len(content_tail: &str, current_text: &str, stops: &[String]) -> 
     Some(keep)
 }
 
+/// Tokens actually processed by prefill for a `prompt_len`-token prompt when
+/// the KV cache already held `start_pos` tokens. The last prompt token seeds
+/// decoding and never belongs to the prefill delta, so it is excluded.
+fn prefill_delta_len(prompt_len: usize, start_pos: usize) -> usize {
+    prompt_len.saturating_sub(1).saturating_sub(start_pos)
+}
+
 /// Incremental UTF-8 decoder that buffers incomplete multi-byte sequences across tokens.
 #[derive(Debug, Default)]
 struct Utf8StreamDecoder {
@@ -171,6 +178,8 @@ pub struct Engine {
     tokenizer: Tokenizer,
     model_id: String,
     max_ctx: usize,
+    /// Stream-parser special token ids, resolved once at load time.
+    special: InklingSpecialIds,
     /// Exact sequence of token ids currently committed in the runner's KV cache + conv state.
     cached_ids: Vec<u32>,
 }
@@ -220,6 +229,7 @@ impl Engine {
         let model_id = p
             .file_name()
             .and_then(|s| s.to_str())
+            .map(|s| s.strip_suffix(".gguf").unwrap_or(s))
             .filter(|s| !s.is_empty())
             .unwrap_or("inkling-2-mini")
             .to_owned();
@@ -238,11 +248,13 @@ impl Engine {
         };
 
         inkwell_run::prof::mark("engine_ready");
+        let special = InklingSpecialIds::new(&tokenizer);
         Ok(Self {
             runner,
             tokenizer,
             model_id,
             max_ctx,
+            special,
             cached_ids: Vec::new(),
         })
     }
@@ -325,7 +337,7 @@ impl Engine {
             self.runner.clear_step_cache();
         }
         let prefill_ms = t_prefill.elapsed().as_secs_f64() * 1e3;
-        let prefilled_tokens = (prompt_len - 1).saturating_sub(start_pos) + 1;
+        let prefilled_tokens = prefill_delta_len(prompt_len, start_pos);
 
         let t_decode = Instant::now();
         let max_gen = params
@@ -350,9 +362,9 @@ impl Engine {
             last_n: 64,
         };
         let fast_greedy = params.temperature == 0.0 && (params.repeat_penalty - 1.0).abs() < 1e-6;
-        let mut parser = InklingStreamParser::new(&self.tokenizer);
-        let eos_id = self.tokenizer.eos_id();
-        let eot_id = self.tokenizer.token_id("<|endoftext|>");
+        let mut parser = InklingStreamParser::from_ids(self.special);
+        let eos_id = self.special.eos_id;
+        let eot_id = self.special.eot_id;
 
         let mut content_dec = Utf8StreamDecoder::default();
         let mut reasoning_dec = Utf8StreamDecoder::default();
@@ -363,6 +375,10 @@ impl Engine {
         let mut cur_id = prompt_ids[prompt_len - 1];
         let mut completion_tokens = 0usize;
         let mut finish_reason = "length";
+        // Set when generation stops on a stop string or an aborted consumer:
+        // whatever bytes the UTF-8 decoders still buffer are a truncated tail,
+        // so flushing them would leak a trailing U+FFFD into the reply.
+        let mut cut_mid_stream = false;
 
         for _ in 0..max_gen {
             let next_id = if fast_greedy {
@@ -409,9 +425,11 @@ impl Engine {
                         if let Some(keep) = stop_prefix_len(&content_tail, &text, &params.stop) {
                             if keep > 0 && !on_chunk(GenChunk::Content(text[..keep].to_owned())) {
                                 finish_reason = "stop";
+                                cut_mid_stream = true;
                                 break;
                             }
                             finish_reason = "stop";
+                            cut_mid_stream = true;
                             break;
                         }
                         if content_tail.len() > max_stop_len + 64 {
@@ -429,19 +447,22 @@ impl Engine {
                     };
                     if !keep_going {
                         finish_reason = "stop";
+                        cut_mid_stream = true;
                         break;
                     }
                 }
             }
         }
 
-        let rem_r = reasoning_dec.flush();
-        if !rem_r.is_empty() {
-            let _ = on_chunk(GenChunk::Reasoning(rem_r));
-        }
-        let rem_c = content_dec.flush();
-        if !rem_c.is_empty() {
-            let _ = on_chunk(GenChunk::Content(rem_c));
+        if !cut_mid_stream {
+            let rem_r = reasoning_dec.flush();
+            if !rem_r.is_empty() {
+                let _ = on_chunk(GenChunk::Reasoning(rem_r));
+            }
+            let rem_c = content_dec.flush();
+            if !rem_c.is_empty() {
+                let _ = on_chunk(GenChunk::Content(rem_c));
+            }
         }
 
         let decode_ms = t_decode.elapsed().as_secs_f64() * 1e3;
@@ -458,7 +479,20 @@ impl Engine {
 
 #[cfg(test)]
 mod tests {
-    use super::{stop_prefix_len, GenStats};
+    use super::{prefill_delta_len, stop_prefix_len, GenStats};
+
+    #[test]
+    fn prefill_delta_excludes_the_decode_seed_token() {
+        // Fresh prompt: every token but the last one goes through prefill.
+        assert_eq!(prefill_delta_len(120, 0), 119);
+        // KV-prefix reuse: only the new tail is prefilled.
+        assert_eq!(prefill_delta_len(120, 30), 89);
+        // Single-token and fully-reused prompts prefill nothing.
+        assert_eq!(prefill_delta_len(1, 0), 0);
+        assert_eq!(prefill_delta_len(5, 5), 0);
+        // Empty prompt saturates instead of underflowing.
+        assert_eq!(prefill_delta_len(0, 0), 0);
+    }
 
     #[test]
     fn usage_prompt_tokens_is_full_prompt_while_prefill_rate_uses_delta() {

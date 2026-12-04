@@ -1,16 +1,10 @@
 //! Local EXL3 model discovery and curated Hugging Face EXL3 preset downloader.
 
+use crate::cli_ui::ansi::{color, BOLD, CYAN, DIM, GREEN, RESET, YELLOW};
 use std::fs;
 use std::io::{self, IsTerminal, Write};
 use std::path::{Path, PathBuf};
 use std::process::Command;
-
-const RESET: &str = "\x1b[0m";
-const BOLD: &str = "\x1b[1m";
-const DIM: &str = "\x1b[2m";
-const CYAN: &str = "\x1b[36m";
-const GREEN: &str = "\x1b[32m";
-const YELLOW: &str = "\x1b[33m";
 
 /// A curated Hugging Face EXL3 model preset.
 #[derive(Debug, Clone, Copy)]
@@ -213,10 +207,6 @@ fn missing_presets(local: &[LocalModel]) -> Vec<&'static HfPreset> {
 
 fn format_gib(bytes: u64) -> String {
     format!("{:.1} GB", bytes as f64 / 1_073_741_824.0)
-}
-
-fn color(tty: bool, code: &'static str) -> &'static str {
-    if tty { code } else { "" }
 }
 
 fn render_catalog(local: &[LocalModel], available: &[&HfPreset], vision_enabled: bool) {

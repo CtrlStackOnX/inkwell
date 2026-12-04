@@ -116,7 +116,15 @@ fn chat_prompt_parts(messages: &[ChatMessage], effort: f32) -> Result<Vec<Prompt
             push_part(&mut parts, PromptPartKind::Content, &msg.content);
             push_part(&mut parts, PromptPartKind::Template, "<|end_message|>");
         }
-        if msg.role == "assistant" {
+        // Only close the assistant turn when something was actually emitted for
+        // it; a tool-calls-only assistant message (empty content, no reasoning)
+        // must not leave a stray `<|content_model_end_sampling|>` behind.
+        let assistant_emitted = !msg.content.is_empty()
+            || msg
+                .reasoning_content
+                .as_deref()
+                .is_some_and(|rc| !rc.is_empty());
+        if msg.role == "assistant" && assistant_emitted {
             push_part(
                 &mut parts,
                 PromptPartKind::Template,
@@ -141,6 +149,14 @@ fn chat_prompt_parts(messages: &[ChatMessage], effort: f32) -> Result<Vec<Prompt
 }
 
 /// Render chat messages using the Inkling-2 chat template from GGUF metadata.
+///
+/// This is the reference string renderer; [`encode_chat_prompt`] is what the
+/// engine calls (it keeps user content out of special-token encoding). Kept for
+/// the template-equivalence tests.
+#[cfg_attr(
+    not(test),
+    allow(dead_code, reason = "reference renderer used by template tests")
+)]
 pub fn render_chat_prompt(messages: &[ChatMessage], effort: f32) -> Result<String, String> {
     Ok(chat_prompt_parts(messages, effort)?
         .iter()
@@ -185,6 +201,43 @@ pub enum TokenAction {
     Stop,
 }
 
+/// Special token ids the stream parser needs. Resolved once when the engine is
+/// loaded so a generation request never pays five `token_id()` lookups.
+#[expect(
+    clippy::struct_field_names,
+    reason = "every field is a special token id"
+)]
+#[derive(Debug, Clone, Copy)]
+pub struct InklingSpecialIds {
+    /// End-of-sequence token id.
+    pub eos_id: u32,
+    /// `<|endoftext|>` id (when the vocabulary defines it).
+    pub eot_id: Option<u32>,
+    /// `<|message_model|>` id (when the vocabulary defines it).
+    pub msg_model_id: Option<u32>,
+    /// `<|content_text|>` id (when the vocabulary defines it).
+    pub content_text_id: Option<u32>,
+    /// `<|content_thinking|>` id (when the vocabulary defines it).
+    pub content_thinking_id: Option<u32>,
+    /// `<|end_message|>` id (when the vocabulary defines it).
+    pub end_message_id: Option<u32>,
+}
+
+impl InklingSpecialIds {
+    /// Resolve every parser special id from `tok`.
+    #[must_use]
+    pub fn new(tok: &Tokenizer) -> Self {
+        Self {
+            eos_id: tok.eos_id(),
+            eot_id: tok.token_id("<|endoftext|>"),
+            msg_model_id: tok.token_id("<|message_model|>"),
+            content_text_id: tok.token_id("<|content_text|>"),
+            content_thinking_id: tok.token_id("<|content_thinking|>"),
+            end_message_id: tok.token_id("<|end_message|>"),
+        }
+    }
+}
+
 /// Stateful token-level parser for Inkling-2's `<|message_model|>` / `<|content_*|>` framing.
 #[derive(Debug)]
 pub struct InklingStreamParser {
@@ -198,16 +251,17 @@ pub struct InklingStreamParser {
 }
 
 impl InklingStreamParser {
-    /// Construct a parser bound to the tokenizer's special token ids.
+    /// Construct a parser from already-resolved special token ids (no tokenizer
+    /// lookups on the request path).
     #[must_use]
-    pub fn new(tok: &Tokenizer) -> Self {
+    pub fn from_ids(ids: InklingSpecialIds) -> Self {
         Self {
-            eos_id: tok.eos_id(),
-            eot_id: tok.token_id("<|endoftext|>"),
-            msg_model_id: tok.token_id("<|message_model|>"),
-            content_text_id: tok.token_id("<|content_text|>"),
-            content_thinking_id: tok.token_id("<|content_thinking|>"),
-            end_message_id: tok.token_id("<|end_message|>"),
+            eos_id: ids.eos_id,
+            eot_id: ids.eot_id,
+            msg_model_id: ids.msg_model_id,
+            content_text_id: ids.content_text_id,
+            content_thinking_id: ids.content_thinking_id,
+            end_message_id: ids.end_message_id,
             channel: StreamChannel::Content,
         }
     }
@@ -418,6 +472,41 @@ mod tests {
             .filter(|w| *w == plain.as_slice())
             .count();
         assert_eq!(plain_occurrences, 4);
+    }
+
+    #[test]
+    fn assistant_message_without_content_emits_no_end_sampling_marker() {
+        // Tool-calls-only assistant turns arrive with empty content and no
+        // reasoning; they must not leave a stray end-of-sampling token behind.
+        let messages = vec![
+            msg("user", "What is 2 + 2?"),
+            msg("assistant", ""),
+            msg("user", "Answer with the digit only."),
+        ];
+        let rendered = render_chat_prompt(&messages, 0.2).expect("render prompt");
+        assert!(
+            !rendered.contains("<|content_model_end_sampling|>"),
+            "empty assistant message must not emit an end-sampling marker: {rendered:?}"
+        );
+        // The empty turn contributes nothing at all.
+        let without = vec![
+            msg("user", "What is 2 + 2?"),
+            msg("user", "Answer with the digit only."),
+        ];
+        assert_eq!(
+            rendered,
+            render_chat_prompt(&without, 0.2).expect("render prompt")
+        );
+        assert!(!rendered.contains("<|message_model|>"));
+
+        // A normal assistant turn still closes with the marker.
+        let with_content = vec![
+            msg("user", "What is 2 + 2?"),
+            msg("assistant", "4"),
+            msg("user", "And 3 + 3?"),
+        ];
+        let rendered = render_chat_prompt(&with_content, 0.2).expect("render prompt");
+        assert_eq!(rendered.matches("<|content_model_end_sampling|>").count(), 1);
     }
 
     /// Real-tokenizer equivalence: set `INKWELL_TOK_GGUF` to an Inkling GGUF.

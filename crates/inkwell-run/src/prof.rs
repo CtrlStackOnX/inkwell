@@ -69,7 +69,7 @@ pub fn dump() {
         e.1 += 1;
     }
     let mut v: Vec<_> = agg.into_iter().collect();
-    v.sort_by(|a, b| b.1 .0.partial_cmp(&a.1 .0).unwrap());
+    v.sort_by(|a, b| b.1 .0.total_cmp(&a.1 .0));
     for (n, (ms, c)) in v {
         eprintln!("loadprof: {n:<18} {ms:9.1}ms n={c}");
     }

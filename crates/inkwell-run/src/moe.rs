@@ -119,13 +119,13 @@ pub fn warm_staging() {
     // Eagerly trigger CUDA lazy module loading for prefill.cu before the first
     // encode() so the initial prompt does not pay a ~100 ms cubin load stall.
     unsafe { cu::pf_zero_f32_async(st.stats.dev_ptr().cast(), 1); }
-    cu::ch2nopless_startup();
+    let _ = cu::ch2nopless_startup();
     cu::ch2dense_startup();
 }
 
 fn staging() -> &'static Staging {
     STAGING.get_or_init(|| Staging {
-        stats: unsafe { let d = cu::DevBuf::new_bytes(16); d.zero(); d },
+        stats: { let d = cu::DevBuf::new_bytes(16); d.zero(); d },
         gu_ptrs: Mutex::new(cu::DevBuf::new_bytes(N_SLOTS * 8)),
         dn_ptrs: Mutex::new(cu::DevBuf::new_bytes(N_SLOTS * 8)),
         gu: Mutex::new(cu::DevBuf::new_bytes(N_SLOTS * 2 * N_FF * 4)),
@@ -141,6 +141,11 @@ fn staging() -> &'static Staging {
     })
 }
 
+/// Cache a boolean env switch so hot MoE visits never call `getenv`.
+fn env_flag(cell: &'static OnceLock<bool>, name: &'static str) -> bool {
+    *cell.get_or_init(|| std::env::var_os(name).is_some())
+}
+
 /// `ggml_custom_op_t` — runs on the CUDA backend inside `sched_compute`.
 /// Everything enqueued on the default stream; returns immediately.
 ///
@@ -148,12 +153,21 @@ fn staging() -> &'static Staging {
 /// Called by ggml with `dst->src[]` = the op's args and `userdata = &MoeArgs`.
 #[expect(clippy::cast_ptr_alignment, reason = "ggml tensors are f32/i32 aligned")]
 unsafe extern "C" fn moe_cb(dst: *mut c_void, _ith: i32, _nth: i32, ud: *mut c_void) {
+    // Hot-path debug switches, read once per process instead of per visit:
+    // MOE_PTRS, MOE_CHECK, MOE_STATS, MOE_NOCACHE, MOE_SKIP, and the three
+    // float-mmvq overrides.
+    static MOE_PTRS: OnceLock<bool> = OnceLock::new();
+    static MOE_CHECK: OnceLock<bool> = OnceLock::new();
+    static MOE_STATS: OnceLock<bool> = OnceLock::new();
+    static MOE_NOCACHE: OnceLock<bool> = OnceLock::new();
+    static MOE_SKIP: OnceLock<bool> = OnceLock::new();
+    static IQ2XXS_FP: OnceLock<bool> = OnceLock::new();
+    static IQ2XS_FP: OnceLock<bool> = OnceLock::new();
+    static IQ2S_FP: OnceLock<bool> = OnceLock::new();
+
     let a = unsafe { &*ud.cast::<MoeArgs>() };
     let st = staging();
     unsafe { cu::set_stream(inkwell_ggml::cuda_stream()) };
-    if std::env::var("INKWELL_MOE_PTRS").is_ok() {
-        static N: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-    }
     // src data ptrs — DEVICE pointers on the CUDA backend
     let src = |i: i32| unsafe {
         let t = inkwell_ggml::ink_tensor_src(dst, i);
@@ -177,9 +191,9 @@ unsafe extern "C" fn moe_cb(dst: *mut c_void, _ith: i32, _nth: i32, ud: *mut c_v
     let dn_ptrs = st.dn_ptrs.lock().expect("dn_ptrs");
     unsafe {
         let mut caches = a.caches.lock().expect("caches");
-        if std::env::var("INKWELL_MOE_NOCACHE").is_ok() { *caches = None; }
+        if env_flag(&MOE_NOCACHE, "INKWELL_MOE_NOCACHE") { *caches = None; }
         if let Some((gc, dc)) = caches.as_mut() {
-            let dbg = std::env::var("INKWELL_MOE_CHECK").is_ok();
+            let dbg = env_flag(&MOE_CHECK, "INKWELL_MOE_CHECK");
             for (c, ptrs, host) in [(&*gc, &*gu_ptrs, a.gu_host), (&*dc, &*dn_ptrs, a.dn_host)] {
                 cu::memset_dev_async(c.missq_dev.dev_ptr(), 0, 4);
                 cu::moe_resolve_async(ids_dev, c.map_dev.dev_ptr().cast(),
@@ -196,7 +210,7 @@ unsafe extern "C" fn moe_cb(dst: *mut c_void, _ith: i32, _nth: i32, ud: *mut c_v
             // gu gather inline on the main stream (its GEMV is next); dn
             // gather runs on the side stream, hidden under gu GEMV + situ,
             // and joined by wait_gather_done right before the dn GEMV.
-            let stats = if std::env::var("INKWELL_MOE_STATS").is_ok() {
+            let stats = if env_flag(&MOE_STATS, "INKWELL_MOE_STATS") {
                 st.stats.dev_ptr().cast()
             } else { std::ptr::null_mut() };
             // stats[0] = bytes copied, stats[1] = raw miss count (incl. >8)
@@ -214,15 +228,14 @@ unsafe extern "C" fn moe_cb(dst: *mut c_void, _ith: i32, _nth: i32, ud: *mut c_v
         }
     }
 
-    if std::env::var("INKWELL_MOE_SKIP").is_ok() {
+    if env_flag(&MOE_SKIP, "INKWELL_MOE_SKIP") {
         unsafe { cu::memset_dev_async(inkwell_ggml::ink_tensor_data(dst), 0, N_EMBD * 4) };
         return;
     }
-    let caches = a.caches.lock().expect("caches").is_some();
     unsafe {
-        if std::env::var("INKWELL_MOE_STATS").is_ok() {
-            static N: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-            let n = N.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+        if env_flag(&MOE_STATS, "INKWELL_MOE_STATS") {
+            static MOE_VISITS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+            let n = MOE_VISITS.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
             if n % 24 == 0 {
                 let mut b = [0u8; 16];
                 st.stats.read_bytes(&mut b);
@@ -235,15 +248,15 @@ unsafe extern "C" fn moe_cb(dst: *mut c_void, _ith: i32, _nth: i32, ud: *mut c_v
         let mut hid = st.hid.lock().expect("hid");
         let mut dn = st.dn.lock().expect("dn");
         match a.gu_type {
-            T_IQ2_XXS if std::env::var_os("INKWELL_IQ2XXS_FP").is_some() =>
+            T_IQ2_XXS if env_flag(&IQ2XXS_FP, "INKWELL_IQ2XXS_FP") =>
                 cu::mmvq_iq2_xxs_moe_async(gu_ptrs.dev_ptr().cast_const(), x_dev, &mut gu, 2 * N_FF, N_EMBD, 0, N_SLOTS),
             T_IQ2_XXS => cu::mmvq_iq2_xxs_moe_i8_async(gu_ptrs.dev_ptr().cast_const(), x_dev, &mut gu, 2 * N_FF, N_EMBD, 0, N_SLOTS),
             T_IQ1_S => cu::mmvq_iq1_s_moe_async(gu_ptrs.dev_ptr().cast_const(), x_dev, &mut gu, 2 * N_FF, N_EMBD, 0, N_SLOTS),
-            T_IQ2_XS if std::env::var_os("INKWELL_IQ2XS_FP").is_some() => {
+            T_IQ2_XS if env_flag(&IQ2XS_FP, "INKWELL_IQ2XS_FP") => {
                 cu::mmvq_iq2_xs_moe_async(gu_ptrs.dev_ptr().cast_const(), x_dev, &mut gu, 2 * N_FF, N_EMBD, 0, N_SLOTS)
             }
             T_IQ2_XS => cu::mmvq_iq2_xs_moe_i8_async(gu_ptrs.dev_ptr().cast_const(), x_dev, &mut gu, 2 * N_FF, N_EMBD, 0, N_SLOTS),
-            T_IQ2_S if std::env::var_os("INKWELL_IQ2S_FP").is_some() => {
+            T_IQ2_S if env_flag(&IQ2S_FP, "INKWELL_IQ2S_FP") => {
                 cu::mmvq_iq2_s_moe_async(gu_ptrs.dev_ptr().cast_const(), x_dev, &mut gu, 2 * N_FF, N_EMBD, 0, N_SLOTS)
             }
             T_IQ2_S => cu::mmvq_iq2_s_moe_i8_async(gu_ptrs.dev_ptr().cast_const(), x_dev, &mut gu, 2 * N_FF, N_EMBD, 0, N_SLOTS),
@@ -256,14 +269,14 @@ unsafe extern "C" fn moe_cb(dst: *mut c_void, _ith: i32, _nth: i32, ud: *mut c_v
             t => panic!("down type {t}"),
         }
         cu::expert_wsum_async(inkwell_ggml::ink_tensor_data(dst), &dn, w_dev, sdn_dev, N_EMBD, N_SLOTS);
-        if std::env::var("INKWELL_MOE_CHECK").is_ok() { cu::sync_check("gemv"); }
-        if std::env::var("INKWELL_MOE_PTRS").is_ok() {
+        if env_flag(&MOE_CHECK, "INKWELL_MOE_CHECK") { cu::sync_check("gemv"); }
+        if env_flag(&MOE_PTRS, "INKWELL_MOE_PTRS") {
             static ONCE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
             if !ONCE.swap(true, std::sync::atomic::Ordering::Relaxed) {
                 let mut g = [0u64; N_SLOTS];
                 let mut d = [0u64; N_SLOTS];
-                gu_ptrs.read_bytes(unsafe { std::slice::from_raw_parts_mut(g.as_mut_ptr().cast::<u8>(), N_SLOTS * 8) });
-                dn_ptrs.read_bytes(unsafe { std::slice::from_raw_parts_mut(d.as_mut_ptr().cast::<u8>(), N_SLOTS * 8) });
+                gu_ptrs.read_bytes(std::slice::from_raw_parts_mut(g.as_mut_ptr().cast::<u8>(), N_SLOTS * 8));
+                dn_ptrs.read_bytes(std::slice::from_raw_parts_mut(d.as_mut_ptr().cast::<u8>(), N_SLOTS * 8));
                 let caches = a.caches.lock().expect("c");
                 let (gk, dk) = caches.as_ref().map_or((0, 0), |(x, y)| (x.k, y.k));
                 eprintln!("PTRS gu_h={:p} gu_arena={:?} dn_h={:p} dn_arena={:?} k=({gk},{dk})",
@@ -522,16 +535,16 @@ unsafe extern "C" fn moe_cb_exl3(dst: *mut c_void, _ith: i32, _nth: i32, ud: *mu
     static MOE_SKIP: OnceLock<bool> = OnceLock::new();
     static MOE_IDSEQ: OnceLock<bool> = OnceLock::new();
     static MOE_IDLOG: OnceLock<bool> = OnceLock::new();
-    if *MOE_SKIP.get_or_init(|| std::env::var_os("INKWELL_MOE_SKIP").is_some()) {
+    if env_flag(&MOE_SKIP, "INKWELL_MOE_SKIP") {
         unsafe { cu::memset_dev_async(inkwell_ggml::ink_tensor_data(dst), 0, N_EMBD * 4) };
         return;
     }
-    let mut gu = st.gu.lock().expect("gu");
-    let mut hid = st.hid.lock().expect("hid");
-    let mut dn = st.dn.lock().expect("dn");
-    let mut xh = st.xh.lock().expect("xh");
-    if *MOE_IDSEQ.get_or_init(|| std::env::var_os("INKWELL_IDSEQ").is_some()) { moe_idseq(ids_dev, a.layer); }
-    let idlog = *MOE_IDLOG.get_or_init(|| std::env::var_os("INKWELL_MOE_IDLOG").is_some());
+    let gu = st.gu.lock().expect("gu");
+    let hid = st.hid.lock().expect("hid");
+    let dn = st.dn.lock().expect("dn");
+    let xh = st.xh.lock().expect("xh");
+    if env_flag(&MOE_IDSEQ, "INKWELL_IDSEQ") { moe_idseq(ids_dev, a.layer); }
+    let idlog = env_flag(&MOE_IDLOG, "INKWELL_MOE_IDLOG");
     unsafe {
         if let Some(c) = &a.cache {
             if idlog { moe_idlog(ids_dev, a.layer); }
@@ -553,7 +566,7 @@ unsafe extern "C" fn moe_cb_exl3(dst: *mut c_void, _ith: i32, _nth: i32, ud: *mu
                 c.prefetch.as_ref().map_or(std::ptr::null(), |p| p.ptag.dev_ptr().cast()),
                 c.prefetch.as_ref().map_or(std::ptr::null(), |p| p.pready.dev_ptr().cast()),
                 c.prefetch.as_ref().map_or(std::ptr::null_mut(), |p| p.bank.dev_ptr()),
-                c.prefetch.as_ref().map_or(std::ptr::null_mut(), |p| unsafe { p.pf_miss.dev_ptr().cast::<i32>().add(8) }),
+                c.prefetch.as_ref().map_or(std::ptr::null_mut(), |p| p.pf_miss.dev_ptr().cast::<i32>().add(8)),
                 c.hm.dev_ptr().cast(),
                 c.gexp.as_ref().map_or(std::ptr::null(), |b| b.dev_ptr().cast()),
                 c.soff.as_ref().map_or(std::ptr::null_mut(), |b| b.dev_ptr().cast()),
