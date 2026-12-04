@@ -1,15 +1,10 @@
-//! Speculative-decode driver: the host-side verify/commit/rollback
-//! loop shared by every drafter (`DSpark`, ngram, lookup).
+//! Speculative-decode drafter: prompt look-up over the committed context.
 //!
-//! Per round, like the ingine spec loop:
-//! 1. the drafter proposes up to `k` tokens (device-side in practice;
-//!    here behind the `Draft` trait),
-//! 2. the target model runs ONE verify step over `k+1` positions —
-//!    one weight read amortizes the whole draft,
-//! 3. the longest agreeing prefix is committed; the KV writes of the
-//!    rejected suffix are rolled back (ring/capacity positions rewind),
-//! 4. one bonus token (the target's prediction after the last accept)
-//!    comes for free.
+//! Per round, the drafter proposes up to `k` tokens from the nearest
+//! earlier occurrence of the context's last `n - 1` tokens. The target
+//! model then verifies them in one pass and the longest agreeing
+//! prefix is committed. This crate is host-side and allocation-light:
+//! the draft never copies the context.
 
 /// Anything that can propose `<= k` draft tokens given the committed
 /// tail of context.
@@ -24,152 +19,222 @@ pub trait Draft {
 pub struct NgramDraft {
     /// pattern length used for lookup
     pub n: usize,
-    history: std::collections::HashMap<Vec<u32>, u32>,
 }
 
 impl NgramDraft {
     /// `n` = pattern length (e.g. 3).
     #[must_use]
     pub fn new(n: usize) -> Self {
-        Self { n, history: std::collections::HashMap::new() }
+        Self { n }
     }
+}
+
+/// Token at `idx` in the virtual concatenation `context ++ drafted`.
+#[inline]
+fn tok_at(context: &[u32], drafted: &[u32], idx: usize) -> u32 {
+    if idx < context.len() { context[idx] } else { drafted[idx - context.len()] }
+}
+
+/// Whether the `plen`-token gram starting at `a` equals the one at `b`.
+#[inline]
+fn gram_matches(context: &[u32], drafted: &[u32], a: usize, b: usize, plen: usize) -> bool {
+    // Fast path: both grams live fully in `context`, so the compiler can
+    // lower the comparison to a vectorized bulk compare.
+    if a + plen <= context.len() && b + plen <= context.len() {
+        return context[a..a + plen] == context[b..b + plen];
+    }
+    (0..plen).all(|j| tok_at(context, drafted, a + j) == tok_at(context, drafted, b + j))
 }
 
 impl Draft for NgramDraft {
-    /// Prompt-lookup: find the last earlier occurrence of the tail's
-    /// (`n`-1)-gram and continue from there. Iterates its own predictions so
-    /// the window slides over proposed tokens too.
-    fn propose(&mut self, tail: &[u32], k: usize) -> Vec<u32> {
-        let mut out = Vec::with_capacity(k);
-        let mut window = tail.to_vec();
-        for _ in 0..k {
-            let plen = self.n - 1;
-            if window.len() < plen + 1 {
+    /// Prompt-lookup: find the nearest earlier occurrence of the tail's
+    /// (`n`-1)-gram and continue from there, feeding each proposed token
+    /// back so the window slides over the draft too. No context copy:
+    /// the search reads `context` and only the `<= k` drafted tokens.
+    fn propose(&mut self, context: &[u32], k: usize) -> Vec<u32> {
+        let n = self.n;
+        if n < 2 || k == 0 {
+            return Vec::new();
+        }
+        let plen = n - 1;
+        let mut out: Vec<u32> = Vec::with_capacity(k.min(context.len().saturating_sub(plen)));
+        while out.len() < k {
+            let total = context.len() + out.len();
+            if total < plen + 1 {
                 break;
             }
-            let pat = &window[window.len() - plen..];
+            let tail_start = total - plen;
+            // Search backwards: the first hit is the most recent
+            // (nearest-match) occurrence, which is what prompt lookup wants.
+            // Filter on the gram's first token first (a cheap scalar
+            // compare) so the `plen`-wide compare only runs on candidates.
             let mut next = None;
-            for i in 0..window.len() - plen {
-                if window[i..i + plen] == *pat {
-                    next = window.get(i + plen).copied();
+            if out.is_empty() {
+                let pat = &context[tail_start..];
+                let first = pat[0];
+                let mut end = tail_start;
+                while end > 0 {
+                    let Some(i) = context[..end].iter().rposition(|&t| t == first) else {
+                        break;
+                    };
+                    if context[i..i + plen] == *pat {
+                        next = Some(context[i + plen]);
+                        break;
+                    }
+                    end = i;
+                }
+            } else {
+                let first = tok_at(context, &out, tail_start);
+                let mut end = tail_start;
+                while end > 0 {
+                    let Some(i) = (0..end).rev().find(|&i| tok_at(context, &out, i) == first)
+                    else {
+                        break;
+                    };
+                    if gram_matches(context, &out, i, tail_start, plen) {
+                        next = Some(tok_at(context, &out, i + plen));
+                        break;
+                    }
+                    end = i;
                 }
             }
             match next {
-                Some(t) => {
-                    out.push(t);
-                    window.push(t);
-                }
+                Some(t) => out.push(t),
                 None => break,
             }
         }
-        if let Some(&last) = tail.last() {
-            if tail.len() >= self.n {
-                let pat: Vec<u32> = tail[tail.len() - self.n..].to_vec();
-                self.history.insert(pat, last);
+        out
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn ctx_4096_with_match_near_end() -> Vec<u32> {
+        let mut ctx: Vec<u32> = (0..4096u32).map(|i| 1000 + (i * 7) % 500).collect();
+        // tail is [7, 8, 9] at the very end.
+        ctx[4093] = 7;
+        ctx[4094] = 8;
+        ctx[4095] = 9;
+        // remove every other [7,8,9] occurrence ...
+        for i in 0..4090 {
+            if ctx[i] == 7 && ctx[i + 1] == 8 && ctx[i + 2] == 9 {
+                ctx[i] = 1234;
             }
         }
-        out
+        // ... then plant the nearest earlier occurrence near the end,
+        // continuing with 42, so nearest-match lookup hits after ~20 steps.
+        ctx[4070] = 7;
+        ctx[4071] = 8;
+        ctx[4072] = 9;
+        ctx[4073] = 42;
+        ctx
     }
-}
 
-/// How many leading draft tokens the target's argmax agreed with.
-/// `verify[i]` is the target's chosen token at the position where the
-/// drafter proposed `draft[i]` — computed from logits of the verify
-/// step. Greedy semantics (upstream's `--draft-max` verify).
-#[must_use]
-pub fn accept_len(draft: &[u32], verify: &[u32]) -> usize {
-    let mut n = 0;
-    for (d, v) in draft.iter().zip(verify.iter()) {
-        if d != v {
-            break;
+    #[test]
+    fn n_zero_returns_empty() {
+        let mut d = NgramDraft::new(0);
+        assert_eq!(d.propose(&[1, 2, 3], 4), Vec::<u32>::new());
+    }
+
+    #[test]
+    fn n_one_returns_empty() {
+        let mut d = NgramDraft::new(1);
+        assert_eq!(d.propose(&[1, 2, 3], 4), Vec::<u32>::new());
+    }
+
+    #[test]
+    fn empty_context_returns_empty() {
+        let mut d = NgramDraft::new(4);
+        assert_eq!(d.propose(&[], 8), Vec::<u32>::new());
+    }
+
+    #[test]
+    fn k_zero_returns_empty() {
+        let mut d = NgramDraft::new(3);
+        assert_eq!(d.propose(&[1, 2, 3, 1, 2], 0), Vec::<u32>::new());
+    }
+
+    #[test]
+    fn nearest_match_wins_over_earlier_match() {
+        // [1,2] at index 0 continues with 10; at index 4 continues with 20.
+        let ctx = [1, 2, 10, 50, 1, 2, 20, 60, 1, 2];
+        let mut d = NgramDraft::new(3);
+        assert_eq!(d.propose(&ctx, 1), vec![20]);
+    }
+
+    #[test]
+    fn multi_token_continuation_slides_the_window() {
+        let ctx = [1, 2, 3, 4, 5, 1, 2];
+        let mut d = NgramDraft::new(3);
+        assert_eq!(d.propose(&ctx, 3), vec![3, 4, 5]);
+    }
+
+    #[test]
+    fn no_match_returns_empty() {
+        let ctx = [1, 2, 3];
+        let mut d = NgramDraft::new(3);
+        assert_eq!(d.propose(&ctx, 4), Vec::<u32>::new());
+    }
+
+    #[test]
+    fn draft_is_capped_at_k() {
+        let ctx: Vec<u32> = (0..64u32).collect();
+        let mut d = NgramDraft::new(2);
+        // [0..63] repeated once so every bigram has a follower
+        let mut ctx2 = ctx.clone();
+        ctx2.extend(ctx.iter().copied());
+        assert_eq!(d.propose(&ctx2, 5).len(), 5);
+    }
+
+    #[test]
+    fn repeated_calls_are_stateless() {
+        let ctx = [1, 2, 3, 4, 5, 1, 2];
+        let mut d = NgramDraft::new(3);
+        let a = d.propose(&ctx, 3);
+        let b = d.propose(&ctx, 3);
+        assert_eq!(a, vec![3, 4, 5]);
+        assert_eq!(a, b);
+    }
+
+    #[test]
+    fn exact_wire_format_via_trait_object() {
+        let mut d: Box<dyn Draft> = Box::new(NgramDraft::new(2));
+        assert_eq!(d.propose(&[9, 7, 9, 7], 1), vec![9]);
+    }
+
+    #[test]
+    #[ignore = "benchmark"]
+    fn bench_ngram_propose_4k() {
+        let ctx = ctx_4096_with_match_near_end();
+        let mut d = NgramDraft::new(4);
+        let n = 1000u32;
+        let t = std::time::Instant::now();
+        let mut sink = 0usize;
+        for _ in 0..n {
+            sink += d.propose(&ctx, 8).len();
         }
-        n += 1;
-    }
-    n
-}
+        let elapsed = t.elapsed().as_secs_f64() * 1e6;
+        println!(
+            "bench_ngram_propose_4k match: {:.2} us/call ({sink} tokens)",
+            elapsed / f64::from(n)
+        );
 
-/// Rolling acceptance statistics.
-#[derive(Debug, Default)]
-pub struct SpecStats {
-    /// rounds run
-    pub rounds: u64,
-    /// total drafted
-    pub drafted: u64,
-    /// total accepted (excludes bonus token)
-    pub accepted: u64,
-    /// tokens emitted (accepted + bonus)
-    pub emitted: u64,
-}
-
-#[expect(clippy::cast_precision_loss, reason = "acceptance counters stay small vs 2^53")]
-impl SpecStats {
-    /// Mean tokens emitted per verify round (the weight-read multiplier).
-    #[must_use]
-    pub fn tokens_per_read(&self) -> f64 {
-        if self.rounds == 0 {
-            0.0
-        } else {
-            self.emitted as f64 / self.rounds as f64
+        // no-match case: last 3 tokens never appear earlier
+        let mut ctx2 = ctx.clone();
+        ctx2[4093] = 60_001;
+        ctx2[4094] = 60_002;
+        ctx2[4095] = 60_003;
+        let t = std::time::Instant::now();
+        let mut sink = 0usize;
+        for _ in 0..n {
+            sink += d.propose(&ctx2, 8).len();
         }
-    }
-
-    /// Acceptance rate over drafted tokens.
-    #[must_use]
-    pub fn rate(&self) -> f64 {
-        if self.drafted == 0 {
-            0.0
-        } else {
-            self.accepted as f64 / self.drafted as f64
-        }
-    }
-}
-
-/// Position bookkeeping for one verify round: slots each arena wrote.
-#[derive(Debug)]
-pub struct Round {
-    /// draft tokens to verify
-    pub draft: Vec<u32>,
-    /// absolute position of `draft[0]`
-    pub pos: usize,
-}
-
-/// The driver: tracks position and stats; the backend calls
-/// `begin_round`, runs verify, then `commit`.
-#[derive(Debug)]
-pub struct SpecLoop {
-    /// next uncommitted position
-    pub pos: usize,
-    /// stats
-    pub stats: SpecStats,
-}
-
-impl SpecLoop {
-    /// New driver at `pos`.
-    #[must_use]
-    pub fn new(pos: usize) -> Self {
-        Self { pos, stats: SpecStats::default() }
-    }
-
-    /// Start a round: ask the drafter for up to `k` tokens.
-    pub fn begin_round<D: Draft>(&mut self, draft: &mut D, tail: &[u32], k: usize) -> Round {
-        let draft_tokens = draft.propose(tail, k);
-        self.stats.drafted += draft_tokens.len() as u64;
-        self.stats.rounds += 1;
-        Round { draft: draft_tokens, pos: self.pos }
-    }
-
-    /// Commit: `verify` holds the target's argmax at each draft
-    /// position (one extra entry for the bonus token after the last
-    /// accept). Returns tokens emitted this round (accepted + bonus).
-    pub fn commit(&mut self, round: &Round, verify: &[u32]) -> Vec<u32> {
-        let n = accept_len(&round.draft, verify);
-        let mut out: Vec<u32> = round.draft[..n].to_vec();
-        if let Some(&bonus) = verify.get(n) {
-            out.push(bonus);
-        }
-        self.stats.accepted += n as u64;
-        self.stats.emitted += out.len() as u64;
-        self.pos += out.len();
-        out
+        let elapsed = t.elapsed().as_secs_f64() * 1e6;
+        println!(
+            "bench_ngram_propose_4k no-match: {:.2} us/call ({sink} tokens)",
+            elapsed / f64::from(n)
+        );
     }
 }

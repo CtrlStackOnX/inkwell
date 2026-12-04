@@ -210,7 +210,9 @@ fn layer_ops(cfg: &InklingConfig, layer: u32, pass: u32) -> Vec<Op> {
     });
 
     // 7. residual/block-stack split
-    if layer.is_multiple_of(cfg.attn_res_block_size) {
+    // A zero block size disables splitting (and must not reach
+    // `is_multiple_of`, which panics on 0).
+    if cfg.attn_res_block_size != 0 && layer.is_multiple_of(cfg.attn_res_block_size) {
         ops.push(Op::PushBlock);
     } else {
         ops.push(Op::Residual);
@@ -270,5 +272,103 @@ pub fn build_schedule(cfg: &InklingConfig) -> Schedule {
         visits,
         message: Op::LoopMessage,
         head: Op::Head,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn count_push_block(s: &Schedule) -> usize {
+        s.visits
+            .iter()
+            .flat_map(|v| v.ops.iter())
+            .filter(|op| matches!(op, Op::PushBlock))
+            .count()
+    }
+
+    #[test]
+    fn schedule_matches_visit_count_and_order() {
+        let cfg = InklingConfig::rexl3();
+        let s = build_schedule(&cfg);
+        assert_eq!(s.visits.len(), cfg.n_visits() as usize);
+        assert_eq!(s.visits.len(), 48);
+        let layers: Vec<u32> = s.visits.iter().map(|v| v.layer).collect();
+        let mut want: Vec<u32> = (0..cfg.loop_start).collect();
+        for _ in 0..cfg.n_loop {
+            want.extend(cfg.loop_start..cfg.loop_end);
+        }
+        want.extend(cfg.loop_end..cfg.n_layer);
+        assert_eq!(layers, want);
+        assert_eq!(s.visits[0].layer, 0);
+        assert_eq!(s.visits[0].pass, 0);
+        assert_eq!(s.visits.last().expect("visits").layer, cfg.n_layer - 1);
+        assert!(matches!(s.embed, Op::Embed));
+        assert!(matches!(s.head, Op::Head));
+        assert!(matches!(s.message, Op::LoopMessage));
+    }
+
+    #[test]
+    fn block_size_zero_does_not_panic_and_disables_split() {
+        let mut cfg = InklingConfig::rexl3();
+        cfg.attn_res_block_size = 0;
+        let s = build_schedule(&cfg);
+        assert_eq!(s.visits.len(), 48);
+        assert_eq!(count_push_block(&s), 0);
+        let residuals = s
+            .visits
+            .iter()
+            .flat_map(|v| v.ops.iter())
+            .filter(|op| matches!(op, Op::Residual))
+            .count();
+        assert!(residuals >= s.visits.len());
+    }
+
+    #[test]
+    fn block_stack_split_every_block_size_layers() {
+        let cfg = InklingConfig::rexl3(); // block size 6
+        let s = build_schedule(&cfg);
+        let mut pushed: Vec<u32> = s
+            .visits
+            .iter()
+            .filter(|v| v.ops.iter().any(|op| matches!(op, Op::PushBlock)))
+            .map(|v| v.layer)
+            .collect();
+        pushed.sort_unstable();
+        pushed.dedup();
+        assert_eq!(pushed, vec![0, 6, 12, 18]);
+    }
+
+    #[test]
+    fn layer_zero_skips_attention_depth_mix() {
+        let cfg = InklingConfig::rexl3();
+        let s = build_schedule(&cfg);
+        let l0 = &s.visits[0];
+        assert!(!matches!(l0.ops.first(), Some(Op::DepthMix { .. })));
+        let l1 = s.visits.iter().find(|v| v.layer == 1).expect("layer 1");
+        assert!(matches!(l1.ops.first(), Some(Op::DepthMix { .. })));
+    }
+
+    #[test]
+    fn loop_control_only_in_loop_layers_after_pass_zero() {
+        let cfg = InklingConfig::rexl3();
+        let s = build_schedule(&cfg);
+        for v in &s.visits {
+            let has_ctrl = v.ops.iter().any(|op| matches!(op, Op::LoopControl { .. }));
+            let in_loop = v.layer >= cfg.loop_start && v.layer < cfg.loop_end;
+            assert_eq!(has_ctrl, in_loop && v.pass > 0, "layer {} pass {}", v.layer, v.pass);
+        }
+    }
+
+    #[test]
+    fn conv_layers_use_three_input_norms_and_full_attention() {
+        let cfg = InklingConfig::rexl3();
+        let s = build_schedule(&cfg);
+        let conv = s.visits.iter().find(|v| v.layer == 5).expect("layer 5");
+        let norms = conv.ops.iter().filter(|op| matches!(op, Op::Norm { .. })).count();
+        assert_eq!(norms, 4); // q/k/v input norms + ffn_norm
+        assert!(conv.ops.iter().any(|op| matches!(op, Op::Attn { full: true })));
+        let swa = s.visits.iter().find(|v| v.layer == 4).expect("layer 4");
+        assert!(swa.ops.iter().any(|op| matches!(op, Op::Attn { full: false })));
     }
 }

@@ -113,6 +113,8 @@ pub struct ModelWeights<'a> {
     pub global: GlobalWeights<'a>,
     /// `blk.N.` tensors per layer (24)
     pub layers: Vec<LayerWeights<'a>>,
+    /// precomputed `expert_bytes()` sum (O(1) access)
+    expert_bytes: u64,
 }
 
 impl<'a> ModelWeights<'a> {
@@ -162,7 +164,13 @@ impl<'a> ModelWeights<'a> {
             }
             layers.push(LayerWeights { tensors, names });
         }
-        Ok(Self { cfg, global, layers })
+        let expert_bytes = layers
+            .iter()
+            .flat_map(|l| l.tensors.iter())
+            .filter(|t| t.name.contains("exps."))
+            .map(|t| t.nbytes)
+            .sum();
+        Ok(Self { cfg, global, layers, expert_bytes })
     }
 
     /// Total weight bytes (all tensors in the file).
@@ -184,11 +192,6 @@ impl<'a> ModelWeights<'a> {
     /// Bytes of the `MoE` expert tensors only (the RAM-resident stream set).
     #[must_use]
     pub fn expert_bytes(&self) -> u64 {
-        self.layers
-            .iter()
-            .flat_map(|l| l.tensors.iter())
-            .filter(|t| t.name.contains("exps."))
-            .map(|t| t.nbytes)
-            .sum()
+        self.expert_bytes
     }
 }

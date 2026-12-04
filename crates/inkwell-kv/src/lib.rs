@@ -30,7 +30,8 @@ impl KvType {
     pub const fn elem_size(self) -> usize {
         match self {
             Self::F8E4m3 => 1,
-            Self::Bf16 | Self::F32 => 2, /* bf16 stored as u16 */
+            Self::Bf16 => 2, // bf16 stored as u16
+            Self::F32 => 4,
         }
     }
 }
@@ -67,11 +68,19 @@ pub struct Arena {
 
 impl Arena {
     /// Ring/capacity slot for a given absolute position.
+    ///
+    /// Sliding arenas wrap modulo the window (0 when the window is empty);
+    /// full arenas clamp to the last allocated position so a position past
+    /// the context budget cannot index out of bounds.
     #[must_use]
     pub fn slot_for(&self, pos: usize) -> usize {
         match self.kind {
-            ArenaKind::Sliding { window } => pos % window,
-            ArenaKind::Full { .. } => pos,
+            ArenaKind::Sliding { window } => {
+                if window == 0 { 0 } else { pos % window }
+            }
+            ArenaKind::Full { capacity } => {
+                if capacity == 0 { 0 } else { pos.min(capacity - 1) }
+            }
         }
     }
 }
@@ -91,7 +100,6 @@ pub struct Visit {
     pub full: bool,
 }
 
-/// Complete KV layout for a model + context budget.
 /// Whether loop passes share a KV arena per layer.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Share {
@@ -125,6 +133,7 @@ impl KvPlan {
         let n_kv = cfg.n_head_kv as usize;
         let head_dim = cfg.head_dim as usize;
         let bytes_per_token = 2 * n_kv * head_dim * ty.elem_size();
+        let swa_window = cfg.swa as usize;
 
         let mut arenas = Vec::new();
         // arena id per (layer, pass-or-shared)
@@ -135,7 +144,7 @@ impl KvPlan {
                 let kind = if full {
                     ArenaKind::Full { capacity: max_ctx }
                 } else {
-                    ArenaKind::Sliding { window: 1024 }
+                    ArenaKind::Sliding { window: swa_window }
                 };
                 let cap = match kind {
                     ArenaKind::Sliding { window } => window,
@@ -168,7 +177,7 @@ impl KvPlan {
             visits.push(Visit { index: visits.len(), layer, pass: 0, arena, full });
         }
 
-        Self { arenas, visits, share, swa_window: 1024 }
+        Self { arenas, visits, share, swa_window }
     }
 
     /// Total KV bytes across all arenas.
@@ -191,5 +200,100 @@ impl KvPlan {
     #[must_use]
     pub fn swa_bytes(&self) -> usize {
         self.total_bytes() - self.full_bytes()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn arena(kind: ArenaKind) -> Arena {
+        Arena { id: 0, kind, ty: KvType::F8E4m3, bytes_per_token: 16, bytes: 0 }
+    }
+
+    #[test]
+    fn f32_is_four_bytes_and_twice_bf16() {
+        assert_eq!(KvType::F8E4m3.elem_size(), 1);
+        assert_eq!(KvType::Bf16.elem_size(), 2);
+        assert_eq!(KvType::F32.elem_size(), 4);
+        assert_eq!(KvType::F32.elem_size(), 2 * KvType::Bf16.elem_size());
+    }
+
+    #[test]
+    fn custom_swa_propagates_to_arenas_and_plan() {
+        let mut cfg = InklingConfig::rexl3();
+        cfg.swa = 256;
+        let plan = KvPlan::new(&cfg, 8192, KvType::F8E4m3, Share::LoopShared);
+        assert_eq!(plan.swa_window, 256);
+        let sliding: Vec<&Arena> = plan
+            .arenas
+            .iter()
+            .filter(|a| matches!(a.kind, ArenaKind::Sliding { .. }))
+            .collect();
+        assert!(!sliding.is_empty());
+        for a in &sliding {
+            assert_eq!(a.kind, ArenaKind::Sliding { window: 256 });
+        }
+        let bpt = 2 * cfg.n_head_kv as usize * cfg.head_dim as usize * KvType::F8E4m3.elem_size();
+        assert_eq!(plan.swa_bytes(), sliding.len() * 256 * bpt);
+        let full = plan.arenas.iter().filter(|a| matches!(a.kind, ArenaKind::Full { .. })).count();
+        assert_eq!(plan.full_bytes(), full * 8192 * bpt);
+        assert_eq!(plan.total_bytes(), plan.swa_bytes() + plan.full_bytes());
+    }
+
+    #[test]
+    fn share_per_pass_allocates_one_arena_per_visit_pair() {
+        let cfg = InklingConfig::rexl3();
+        let per_pass = KvPlan::new(&cfg, 4096, KvType::Bf16, Share::PerPass);
+        let shared = KvPlan::new(&cfg, 4096, KvType::Bf16, Share::LoopShared);
+        assert_eq!(per_pass.visits.len(), 48);
+        assert_eq!(shared.visits.len(), 48);
+        assert_eq!(per_pass.arenas.len(), 48);
+        assert_eq!(shared.arenas.len(), cfg.n_layer as usize);
+        assert_eq!(per_pass.share, Share::PerPass);
+        assert_eq!(shared.share, Share::LoopShared);
+        assert!(shared.total_bytes() < per_pass.total_bytes());
+    }
+
+    #[test]
+    fn slot_for_wraps_sliding_window() {
+        let a = arena(ArenaKind::Sliding { window: 4 });
+        assert_eq!(a.slot_for(0), 0);
+        assert_eq!(a.slot_for(3), 3);
+        assert_eq!(a.slot_for(4), 0);
+        assert_eq!(a.slot_for(9), 1);
+        assert_eq!(a.slot_for(usize::MAX), usize::MAX % 4);
+    }
+
+    #[test]
+    fn slot_for_clamps_full_cache() {
+        let a = arena(ArenaKind::Full { capacity: 8 });
+        assert_eq!(a.slot_for(0), 0);
+        assert_eq!(a.slot_for(7), 7);
+        assert_eq!(a.slot_for(8), 7);
+        assert_eq!(a.slot_for(usize::MAX), 7);
+    }
+
+    #[test]
+    fn slot_for_handles_zero_capacity() {
+        assert_eq!(arena(ArenaKind::Full { capacity: 0 }).slot_for(5), 0);
+        assert_eq!(arena(ArenaKind::Sliding { window: 0 }).slot_for(5), 0);
+        assert_eq!(arena(ArenaKind::Full { capacity: 0 }).slot_for(usize::MAX), 0);
+    }
+
+    #[test]
+    fn visits_reference_valid_arenas() {
+        let cfg = InklingConfig::rexl3();
+        let plan = KvPlan::new(&cfg, 512, KvType::F8E4m3, Share::LoopShared);
+        for v in &plan.visits {
+            assert!(v.arena < plan.arenas.len());
+            assert_eq!(plan.arenas[v.arena].kind,
+                if v.full { ArenaKind::Full { capacity: 512 } } else { ArenaKind::Sliding { window: 1024 } });
+        }
+        assert_eq!(plan.visits.iter().filter(|v| v.full).count(), 8);
+        assert_eq!(
+            plan.arenas.iter().filter(|a| matches!(a.kind, ArenaKind::Full { .. })).count(),
+            4
+        );
     }
 }
