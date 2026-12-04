@@ -87,6 +87,9 @@ pub enum ConfigError {
     /// a required metadata array ends before the required index
     #[error("gguf key {0} array has {1} entries, need index {2}")]
     ArrayTooShort(String, usize, usize),
+    /// a config field parsed fine but its value is out of range
+    #[error("invalid config: {0}")]
+    Invalid(String),
 }
 
 type MetaMap = std::collections::HashMap<String, MetaValue>;
@@ -121,14 +124,14 @@ fn meta_f32(m: &MetaMap, k: &str) -> Result<f32, ConfigError> {
 
 fn arr(m: &MetaMap, k: &str, i: usize) -> Result<u32, ConfigError> {
     match get(m, k)? {
-        MetaValue::Arr(a) => {
-            if a.is_empty() {
+        MetaValue::Arr(items) => {
+            if items.is_empty() {
                 return Err(ConfigError::EmptyArray(k.to_owned()));
             }
-            let v = a.get(i).ok_or_else(|| {
-                ConfigError::ArrayTooShort(k.to_owned(), a.len(), i)
+            let elem = items.get(i).ok_or_else(|| {
+                ConfigError::ArrayTooShort(k.to_owned(), items.len(), i)
             })?;
-            u32v(v, k)
+            u32v(elem, k)
         }
         _ => Err(ConfigError::WrongType(k.to_owned(), "array")),
     }
@@ -143,7 +146,7 @@ impl InklingConfig {
         let m = &g.meta;
         let p = "inkling2_loop.";
         let k = |s: &str| format!("{p}{s}");
-        Ok(InklingConfig {
+        let cfg = InklingConfig {
             n_layer: meta_u32(m, &k("block_count"))?,
             n_loop: meta_u32(m, &k("loop.count"))?,
             loop_start: meta_u32(m, &k("loop.start"))?,
@@ -173,21 +176,90 @@ impl InklingConfig {
             sconv_l_cache: meta_u32(m, &k("shortconv.l_cache"))?,
             vocab_unpadded: meta_u32(m, &k("vocab_size_unpadded"))?,
             rms_eps: meta_f32(m, &k("attention.layer_norm_rms_epsilon"))?,
-        })
+        };
+        cfg.validate()?;
+        Ok(cfg)
     }
 
-    /// Layer-visits per token: 0..6, then (6..18) x `n_loop`, then 18..24.
+    /// Check that every field is inside the range the scheduler and kernels
+    /// rely on.
+    ///
+    /// # Errors
+    /// `ConfigError::Invalid` naming the first field that fails its check.
+    pub fn validate(&self) -> Result<(), ConfigError> {
+        for (name, v) in [
+            ("n_layer", self.n_layer),
+            ("n_head", self.n_head),
+            ("n_kv_head", self.n_head_kv),
+            ("head_dim", self.head_dim),
+            ("n_embd", self.n_embd),
+            ("attn_res_block_size", self.attn_res_block_size),
+        ] {
+            if v == 0 {
+                return Err(ConfigError::Invalid(format!("{name} must be > 0")));
+            }
+        }
+        if !(self.rms_eps.is_finite() && self.rms_eps > 0.0) {
+            return Err(ConfigError::Invalid(format!(
+                "rms_eps must be finite and > 0, got {}",
+                self.rms_eps
+            )));
+        }
+        if self.loop_start > self.loop_end {
+            return Err(ConfigError::Invalid(format!(
+                "loop_start {} > loop_end {}",
+                self.loop_start, self.loop_end
+            )));
+        }
+        if self.loop_end > self.n_layer {
+            return Err(ConfigError::Invalid(format!(
+                "loop_end {} > n_layer {}",
+                self.loop_end, self.n_layer
+            )));
+        }
+        if self.n_expert_used > self.n_expert {
+            return Err(ConfigError::Invalid(format!(
+                "n_expert_used {} > n_expert {}",
+                self.n_expert_used, self.n_expert
+            )));
+        }
+        Ok(())
+    }
+
+    /// Layer-visits per token: `0..loop_start`, then `loop_start..loop_end`
+    /// repeated `n_loop` times, then `loop_end..n_layer`.
+    ///
+    /// Saturates instead of wrapping; `validate` makes the gaps non-negative
+    /// for configs obtained from [`Self::from_gguf`].
     #[must_use]
     pub fn n_visits(&self) -> u32 {
+        let looped = self
+            .loop_end
+            .saturating_sub(self.loop_start)
+            .saturating_mul(self.n_loop);
         self.loop_start
-            + (self.loop_end - self.loop_start) * self.n_loop
-            + (self.n_layer - self.loop_end)
+            .saturating_add(looped)
+            .saturating_add(self.n_layer.saturating_sub(self.loop_end))
     }
-}
 
-/// `serde_json` available via inkwell-st? no — parse config.json with a tiny
-/// reader: fields are fixed constants of the Inkling-2-Mini SAGE checkpoint.
-impl InklingConfig {
+    /// Whether `layer` is conv-gated and runs full (indexed rel-bias)
+    /// attention instead of the sliding window.
+    ///
+    /// Every `attn_res_block_size`-th layer is the conv layer: `% 6 == 5` for
+    /// the shipped checkpoint.
+    #[must_use]
+    pub fn is_conv_layer(&self, layer: u32) -> bool {
+        self.attn_res_block_size != 0
+            && layer % self.attn_res_block_size == self.attn_res_block_size - 1
+    }
+
+    /// Whether `layer` runs full attention (same layers as
+    /// [`Self::is_conv_layer`]).
+    #[must_use]
+    pub fn is_full_attn(&self, layer: u32) -> bool {
+        self.is_conv_layer(layer)
+    }
+
     /// Build config for the REXL3 safetensors checkpoint (`config.json` parsed
     /// by the caller is unnecessary — the checkpoint fixes every field).
     #[must_use]
@@ -196,11 +268,11 @@ impl InklingConfig {
             n_layer: 24, n_loop: 3, loop_start: 6, loop_end: 18, loop_gate_rank: 64,
             n_embd: 2304, n_head: 24, n_head_kv: 8, head_dim: 128, n_rel: 16,
             rel_extent: 1024, swa: 1024, n_expert: 128, n_expert_used: 8,
-            expert_ff: 1152, vocab: 201024, ctx_train: 1048576,
-            qk_clip: 22.627416997969522, rel_clip: 8.0, softcap: 30.0,
+            expert_ff: 1152, vocab: 201_024, ctx_train: 1_048_576,
+            qk_clip: 22.627_417, rel_clip: 8.0, softcap: 30.0,
             attn_res_block_size: 6, situ_beta: 4.0, situ_linear_beta: 25.0,
             expert_weights_scale: 8.0, log_scale_alpha: 0.1, log_scale_floor: 8192,
-            sconv_l_cache: 4, vocab_unpadded: 200058, rms_eps: 1e-6,
+            sconv_l_cache: 4, vocab_unpadded: 200_058, rms_eps: 1e-6,
         }
     }
 }
@@ -323,6 +395,23 @@ mod tests {
         err
     }
 
+    /// Replace one entry of `valid_entries` and expect `ConfigError::Invalid`.
+    fn invalid(name: &str, key: &str, value: TestMeta) -> ConfigError {
+        let mut entries = valid_entries();
+        let mut found = false;
+        for (k, v) in &mut entries {
+            if *k == key {
+                *v = value;
+                found = true;
+                break;
+            }
+        }
+        assert!(found, "fixture key {key} is missing");
+        let err = config_error(name, &entries);
+        assert!(matches!(err, ConfigError::Invalid(_)), "got {err:?}");
+        err
+    }
+
     #[test]
     fn valid_minimal_config_metadata_is_accepted() {
         let entries = valid_entries();
@@ -380,4 +469,94 @@ mod tests {
         assert_eq!(format!("{cfg:?}"), format!("{:?}", InklingConfig::rexl3()));
     }
 
+    #[test]
+    fn loop_start_after_loop_end_is_rejected() {
+        let err = invalid("loop-start", "inkling2_loop.loop.start", TestMeta::U32(2));
+        assert!(err.to_string().contains("loop_start"), "{err}");
+    }
+
+    #[test]
+    fn loop_end_past_last_layer_is_rejected() {
+        let err = invalid("loop-end", "inkling2_loop.loop.end", TestMeta::U32(2));
+        assert!(err.to_string().contains("n_layer"), "{err}");
+    }
+
+    #[test]
+    fn zero_attn_res_block_size_is_rejected() {
+        let err = invalid(
+            "block-size",
+            "inkling2_loop.attn_res.block_size",
+            TestMeta::U32(0),
+        );
+        assert!(err.to_string().contains("attn_res_block_size"), "{err}");
+    }
+
+    #[test]
+    fn zero_head_count_is_rejected() {
+        let mut entries = valid_entries();
+        for (k, v) in &mut entries {
+            if *k == "inkling2_loop.attention.head_count" {
+                *v = TestMeta::U32Arr(vec![0]);
+            }
+        }
+        let err = config_error("head-count", &entries);
+        assert!(matches!(err, ConfigError::Invalid(_)), "{err:?}");
+    }
+
+    #[test]
+    fn experts_used_above_expert_count_is_rejected() {
+        let err = invalid(
+            "experts-used",
+            "inkling2_loop.expert_used_count",
+            TestMeta::U32(2),
+        );
+        assert!(err.to_string().contains("n_expert_used"), "{err}");
+    }
+
+    #[test]
+    fn non_positive_rms_eps_is_rejected() {
+        for (name, eps) in [("rms-eps-zero", 0.0f32), ("rms-eps-negative", -1e-6)] {
+            let err = invalid(
+                name,
+                "inkling2_loop.attention.layer_norm_rms_epsilon",
+                TestMeta::F32(eps),
+            );
+            assert!(err.to_string().contains("rms_eps"), "{err}");
+        }
+    }
+
+    #[test]
+    fn layer_helpers_match_checkpoint_layout() {
+        let cfg = InklingConfig::rexl3();
+        let conv: Vec<u32> = (0..cfg.n_layer).filter(|&l| cfg.is_conv_layer(l)).collect();
+        assert_eq!(conv, vec![5, 11, 17, 23]);
+        assert_eq!(conv.len(), 4);
+        for l in 0..cfg.n_layer {
+            assert_eq!(cfg.is_conv_layer(l), cfg.is_full_attn(l));
+        }
+        // a sub-layer-count layer must not report conv/full
+        assert!(!cfg.is_conv_layer(cfg.n_layer + 2));
+    }
+
+    #[test]
+    fn zero_block_size_helpers_do_not_panic() {
+        let mut cfg = InklingConfig::rexl3();
+        cfg.attn_res_block_size = 0;
+        assert!(!cfg.is_conv_layer(5));
+        assert!(!cfg.is_full_attn(5));
+    }
+
+    #[test]
+    fn n_visits_matches_loop_schedule_and_saturates() {
+        let cfg = InklingConfig::rexl3();
+        assert_eq!(cfg.n_visits(), 6 + 12 * 3 + 6);
+        let mut broken = cfg.clone();
+        broken.loop_end = 0;
+        broken.loop_start = 24;
+        // negative loop span contributes nothing; the tail is 24..24 → 24
+        assert_eq!(broken.n_visits(), 48);
+        let mut huge = cfg.clone();
+        huge.n_loop = u32::MAX;
+        assert_eq!(huge.n_visits(), u32::MAX);
+    }
 }

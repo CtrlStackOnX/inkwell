@@ -44,15 +44,18 @@ pub struct StTensor {
 }
 
 impl StTensor {
-    /// `end - begin`
+    /// Byte length of the tensor: `end - begin`, zero when `end < begin`.
     #[must_use]
     pub fn nbytes(&self) -> u64 {
-        self.end - self.begin
+        self.end.saturating_sub(self.begin)
     }
-    /// element count
+    /// Element count of `shape`, `u64::MAX` when the product overflows.
     #[must_use]
     pub fn elems(&self) -> u64 {
-        self.shape.iter().product()
+        self.shape
+            .iter()
+            .try_fold(1u64, |acc, &d| acc.checked_mul(d))
+            .unwrap_or(u64::MAX)
     }
 }
 
@@ -64,7 +67,7 @@ struct HeaderTensor {
 }
 
 #[derive(Debug)]
-struct TensorHeader(Vec<(String, HeaderTensor)>);
+struct TensorHeader(HashMap<String, HeaderTensor>);
 
 impl<'de> Deserialize<'de> for TensorHeader {
     fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
@@ -83,12 +86,12 @@ impl<'de> Deserialize<'de> for TensorHeader {
             where
                 A: MapAccess<'de>,
             {
-                let mut entries = Vec::new();
+                let mut entries = HashMap::new();
                 while let Some(key) = map.next_key::<String>()? {
                     if key == "__metadata__" {
                         map.next_value::<de::IgnoredAny>()?;
                     } else {
-                        entries.push((key, map.next_value::<HeaderTensor>()?));
+                        entries.insert(key, map.next_value::<HeaderTensor>()?);
                     }
                 }
                 Ok(TensorHeader(entries))
@@ -129,7 +132,10 @@ impl StFile {
         if mmap.len() < 8 {
             return Err(StError::Truncated(mmap.len()));
         }
-        let hlen = u64::from_le_bytes(mmap[0..8].try_into().expect("8-byte slice")) as usize;
+        let mut len_bytes = [0u8; 8];
+        len_bytes.copy_from_slice(&mmap[..8]);
+        let hlen =
+            usize::try_from(u64::from_le_bytes(len_bytes)).map_err(|_| StError::Truncated(8))?;
         let hstart = 8usize;
         let hend = hstart.checked_add(hlen).ok_or(StError::Truncated(hstart))?;
         if hend > mmap.len() {
@@ -193,11 +199,27 @@ impl StFile {
     }
 
     /// Tensor bytes (absolute mmap slice).
+    ///
+    /// Returns an empty slice when the range is out of bounds or does not fit
+    /// `usize`. `StFile::open` rejects such ranges, so this only guards
+    /// against hand-built `StTensor`s.
     #[must_use]
     pub fn data(&self, t: &StTensor) -> &[u8] {
-        let lo = (self.data_start + t.begin) as usize;
-        let hi = (self.data_start + t.end) as usize;
-        &self.mmap[lo..hi]
+        let Some(lo) = self
+            .data_start
+            .checked_add(t.begin)
+            .and_then(|v| usize::try_from(v).ok())
+        else {
+            return &[];
+        };
+        let Some(hi) = self
+            .data_start
+            .checked_add(t.end)
+            .and_then(|v| usize::try_from(v).ok())
+        else {
+            return &[];
+        };
+        self.mmap.get(lo..hi).unwrap_or_default()
     }
 }
 
@@ -306,6 +328,44 @@ mod tests {
             std::env::temp_dir().join(format!("inkwell-st-test-{name}-{}", std::process::id()));
         std::fs::write(&path, bytes).expect("write test safetensors");
         path
+    }
+
+    fn tensor(shape: Vec<u64>, begin: u64, end: u64) -> StTensor {
+        StTensor {
+            name: "x".to_owned(),
+            dtype: "U8".to_owned(),
+            shape,
+            begin,
+            end,
+        }
+    }
+
+    #[test]
+    fn nbytes_of_inverted_range_is_zero() {
+        assert_eq!(tensor(vec![1], 10, 4).nbytes(), 0);
+        assert_eq!(tensor(vec![1], 4, 10).nbytes(), 6);
+        assert_eq!(tensor(vec![1], u64::MAX, 0).nbytes(), 0);
+    }
+
+    #[test]
+    fn elems_saturates_on_overflow() {
+        assert_eq!(tensor(vec![2, 3], 0, 6).elems(), 6);
+        assert_eq!(tensor(vec![], 0, 0).elems(), 1);
+        assert_eq!(tensor(vec![u64::MAX, 4], 0, 0).elems(), u64::MAX);
+        // a zero in the shape makes the product zero, not an overflow
+        assert_eq!(tensor(vec![u64::MAX, 0], 0, 0).elems(), 0);
+    }
+
+    #[test]
+    fn data_outside_the_file_is_empty() {
+        let path = write_tmp("oob-access", &st_bytes(&[2], [0, 2], b"ab"));
+        let f = StFile::open(&path).expect("valid safetensors");
+        assert_eq!(f.data(&tensor(vec![2], 0, 2)), b"ab");
+        assert_eq!(f.data(&tensor(vec![2], 0, 99)), b"");
+        assert_eq!(f.data(&tensor(vec![2], u64::MAX, u64::MAX)), b"");
+        // inverted range: no panic, empty slice
+        assert_eq!(f.data(&tensor(vec![2], 2, 0)), b"");
+        let _ = std::fs::remove_file(path);
     }
 
     #[test]

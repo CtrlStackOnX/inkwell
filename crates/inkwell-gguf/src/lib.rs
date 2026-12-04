@@ -34,6 +34,18 @@ pub enum GgufError {
     /// tensor data range extends outside the file
     #[error("tensor {0} data range extends outside the file")]
     TensorOutOfBounds(String),
+    /// `general.alignment` is not a usable power of two
+    #[error("invalid general.alignment {0}: must be a power of two below 1 MiB")]
+    InvalidAlignment(u64),
+    /// metadata value type tag with no known layout
+    #[error("unknown metadata value type {0}")]
+    UnknownMetaType(u32),
+    /// array element type tag with no known layout
+    #[error("unknown metadata array element type {0}")]
+    UnknownArrayElemType(u32),
+    /// the same tensor name appears twice in the tensor table
+    #[error("duplicate tensor name {0}")]
+    DuplicateTensor(String),
 }
 
 /// A GGUF metadata value (single scalar or homogeneous array).
@@ -179,8 +191,10 @@ impl GgufFile {
     ///
     /// # Errors
     ///
-    /// `BadMagic`/`Version` on wrong files, `Truncated`/`UnknownType`/`Unaligned`
-    /// on malformed contents, `Io` on filesystem failures.
+    /// `BadMagic`/`Version` on wrong files, `Truncated`/`UnknownType`/`Unaligned`/
+    /// `UnknownMetaType`/`UnknownArrayElemType`/`InvalidAlignment` on malformed
+    /// contents, `DuplicateTensor` on repeated tensor names, `Io` on filesystem
+    /// failures.
     pub fn open(path: impl AsRef<Path>) -> Result<Self, GgufError> {
         let mmap = unsafe { Mmap::map(&File::open(path)?)? };
         let mut r = Reader { b: &mmap, pos: 0 };
@@ -198,20 +212,18 @@ impl GgufFile {
         // checkpoint. Do not preallocate their full claimed count: every KV
         // entry needs at least a string length, type tag, and scalar payload,
         // so a truncated small file cannot legitimately contain many entries.
-        let meta_cap = n_kv.min((r.b.len().saturating_sub(r.pos)) / 12 + 1);
-        let mut meta = HashMap::with_capacity(meta_cap);
+        let mut meta = HashMap::with_capacity(sane_cap(n_kv, r.b.len().saturating_sub(r.pos), 12));
         for _ in 0..n_kv {
             let key = r.str()?;
             meta.insert(key, Self::value(&mut r)?);
         }
 
-        let tensor_cap = n_tensors.min((r.b.len().saturating_sub(r.pos)) / 32 + 1);
-        let mut tensor_list = Vec::with_capacity(tensor_cap);
+        let mut tensor_list =
+            Vec::with_capacity(sane_cap(n_tensors, r.b.len().saturating_sub(r.pos), 32));
         for _ in 0..n_tensors {
             let name = r.str()?;
             let n_dims = r.u32()? as usize;
-            let dim_cap = n_dims.min((r.b.len().saturating_sub(r.pos)) / 8 + 1);
-            let mut dims = Vec::with_capacity(dim_cap);
+            let mut dims = Vec::with_capacity(sane_cap(n_dims, r.b.len().saturating_sub(r.pos), 8));
             for _ in 0..n_dims {
                 dims.push(r.u64()?);
             }
@@ -238,10 +250,13 @@ impl GgufFile {
                 nbytes,
             });
         }
-        let data_start = (r.pos as u64)
-            .checked_add(31)
+        let align = alignment(&meta)?;
+        let pos = r.pos as u64;
+        let data_start = pos
+            .checked_add(align - 1)
             .ok_or_else(|| GgufError::SizeOverflow("tensor data alignment".to_owned()))?
-            & !31;
+            / align
+            * align;
         if data_start > mmap.len() as u64 {
             return Err(GgufError::Truncated(r.pos));
         }
@@ -257,7 +272,10 @@ impl GgufFile {
             if abs_end > mmap.len() as u64 {
                 return Err(GgufError::TensorOutOfBounds(t.name));
             }
-            tensors.insert(t.name.clone(), t);
+            let name = t.name.clone();
+            if tensors.insert(name.clone(), t).is_some() {
+                return Err(GgufError::DuplicateTensor(name));
+            }
         }
         Ok(GgufFile {
             mmap,
@@ -268,47 +286,23 @@ impl GgufFile {
     }
 
     fn value(r: &mut Reader) -> Result<MetaValue, GgufError> {
-        let v = match r.u32()? {
-            0 => MetaValue::U8(r.u8()?),
-            1 => MetaValue::I8(i8::from_ne_bytes(
-                r.take(1)?.try_into().expect("1-byte slice"),
-            )),
-            2 => MetaValue::U16(u16::from_le_bytes(
-                r.take(2)?.try_into().expect("fixed-width slice"),
-            )),
-            3 => MetaValue::I16(i16::from_le_bytes(
-                r.take(2)?.try_into().expect("fixed-width slice"),
-            )),
-            4 => MetaValue::U32(r.u32()?),
-            5 => MetaValue::I32(r.i32()?),
-            6 => MetaValue::F32(f32::from_le_bytes(
-                r.take(4)?.try_into().expect("fixed-width slice"),
-            )),
-            7 => MetaValue::Bool(r.u8()? != 0),
-            8 => MetaValue::Str(r.str()?),
-            10 => MetaValue::U64(r.u64()?),
-            11 => MetaValue::I64(i64::from_le_bytes(
-                r.take(8)?.try_into().expect("fixed-width slice"),
-            )),
-            12 => MetaValue::F64(f64::from_le_bytes(
-                r.take(8)?.try_into().expect("fixed-width slice"),
-            )),
-            9 => {
-                let elem_ty = r.u32()?;
-                let n = usize::try_from(r.u64()?).map_err(|_| GgufError::Truncated(r.pos))?;
-                // Every scalar is at least one byte. Capping the reserve at
-                // the remaining file size keeps a forged length from causing
-                // a huge allocation before the first bounds check.
-                let cap = n.min(r.b.len().saturating_sub(r.pos) + 1);
-                let mut items = Vec::with_capacity(cap);
-                for _ in 0..n {
-                    items.push(Self::scalar(r, elem_ty)?);
-                }
-                MetaValue::Arr(items)
+        let tag = r.u32()?;
+        if tag == 9 {
+            let elem_ty = r.u32()?;
+            if !is_scalar_tag(elem_ty) {
+                return Err(GgufError::UnknownArrayElemType(elem_ty));
             }
-            t => return Err(GgufError::Version(t)),
-        };
-        Ok(v)
+            let n = usize::try_from(r.u64()?).map_err(|_| GgufError::Truncated(r.pos))?;
+            // Every scalar is at least one byte. Capping the reserve at the
+            // remaining file size keeps a forged length from causing a huge
+            // allocation before the first bounds check.
+            let mut items = Vec::with_capacity(sane_cap(n, r.b.len().saturating_sub(r.pos), 1));
+            for _ in 0..n {
+                items.push(Self::scalar(r, elem_ty)?);
+            }
+            return Ok(MetaValue::Arr(items));
+        }
+        Self::scalar(r, tag)
     }
 
     fn scalar(r: &mut Reader, ty: u32) -> Result<MetaValue, GgufError> {
@@ -337,9 +331,44 @@ impl GgufFile {
             12 => MetaValue::F64(f64::from_le_bytes(
                 r.take(8)?.try_into().expect("fixed-width slice"),
             )),
-            t => return Err(GgufError::Version(t)),
+            t => return Err(GgufError::UnknownMetaType(t)),
         })
     }
+}
+
+/// Whether `ty` is a GGUF scalar metadata tag (arrays tag `9` excluded).
+fn is_scalar_tag(ty: u32) -> bool {
+    matches!(ty, 0..=8 | 10..=12)
+}
+
+/// Clamp an attacker-supplied element count to what the remaining bytes could
+/// possibly hold, so a forged length cannot force a huge allocation.
+fn sane_cap(claimed: usize, remaining: usize, min_entry: usize) -> usize {
+    claimed.min(remaining / min_entry.max(1) + 1)
+}
+
+/// `general.alignment` from metadata (default 32). GGUF requires a power of
+/// two up to 1 MiB; anything else is rejected rather than silently padded.
+fn alignment(meta: &HashMap<String, MetaValue>) -> Result<u64, GgufError> {
+    let Some(v) = meta.get("general.alignment") else {
+        return Ok(32);
+    };
+    let align = match v {
+        MetaValue::U8(x) => u64::from(*x),
+        MetaValue::I8(x) => u64::try_from(*x).map_err(|_| GgufError::InvalidAlignment(0))?,
+        MetaValue::U16(x) => u64::from(*x),
+        MetaValue::I16(x) => u64::try_from(*x).map_err(|_| GgufError::InvalidAlignment(0))?,
+        MetaValue::U32(x) => u64::from(*x),
+        MetaValue::I32(x) => u64::try_from(*x).map_err(|_| GgufError::InvalidAlignment(0))?,
+        MetaValue::U64(x) => *x,
+        MetaValue::I64(x) => u64::try_from(*x).map_err(|_| GgufError::InvalidAlignment(0))?,
+        // Non-integer alignment: keep the spec default.
+        _ => return Ok(32),
+    };
+    if align == 0 || !align.is_power_of_two() || align > (1 << 20) {
+        return Err(GgufError::InvalidAlignment(align));
+    }
+    Ok(align)
 }
 
 #[cfg(test)]
@@ -357,13 +386,17 @@ mod tests {
         out.extend_from_slice(&1u64.to_le_bytes());
         out.extend_from_slice(&0u64.to_le_bytes());
         push_str(&mut out, "x");
-        out.extend_from_slice(&(dims.len() as u32).to_le_bytes());
+        out.extend_from_slice(
+            &u32::try_from(dims.len())
+                .expect("dims fit u32")
+                .to_le_bytes(),
+        );
         for &d in dims {
             out.extend_from_slice(&d.to_le_bytes());
         }
         out.extend_from_slice(&ggml_type.to_le_bytes());
         out.extend_from_slice(&offset.to_le_bytes());
-        while out.len() % 32 != 0 {
+        while !out.len().is_multiple_of(32) {
             out.push(0);
         }
         out.extend_from_slice(data);
@@ -375,6 +408,109 @@ mod tests {
             std::env::temp_dir().join(format!("inkwell-gguf-test-{name}-{}", std::process::id()));
         std::fs::write(&path, bytes).expect("write test gguf");
         path
+    }
+
+    /// GGUF with an optional `general.alignment` KV and one 1-element F32
+    /// tensor per name, its data placed at the declared alignment.
+    fn gguf_aligned(alignment: Option<u32>, names: &[&str]) -> Vec<u8> {
+        let mut out = b"GGUF".to_vec();
+        out.extend_from_slice(&3u32.to_le_bytes());
+        out.extend_from_slice(&(names.len() as u64).to_le_bytes());
+        out.extend_from_slice(&(u64::from(alignment.is_some())).to_le_bytes());
+        if let Some(a) = alignment {
+            push_str(&mut out, "general.alignment");
+            out.extend_from_slice(&4u32.to_le_bytes());
+            out.extend_from_slice(&a.to_le_bytes());
+        }
+        for name in names {
+            push_str(&mut out, name);
+            out.extend_from_slice(&1u32.to_le_bytes());
+            out.extend_from_slice(&1u64.to_le_bytes());
+            out.extend_from_slice(&0u32.to_le_bytes());
+            out.extend_from_slice(&0u64.to_le_bytes());
+        }
+        let pad_to = match alignment {
+            Some(a) if a.is_power_of_two() => u64::from(a),
+            _ => 32,
+        };
+        let pad = (pad_to - out.len() as u64 % pad_to) % pad_to;
+        out.resize(out.len() + usize::try_from(pad).expect("pad fits usize"), 0);
+        out.extend_from_slice(&0f32.to_le_bytes());
+        out
+    }
+
+    /// GGUF with a single metadata entry carrying an arbitrary type tag.
+    fn gguf_with_meta_tag(tag: u32, elem_tag: Option<u32>) -> Vec<u8> {
+        let mut out = b"GGUF".to_vec();
+        out.extend_from_slice(&3u32.to_le_bytes());
+        out.extend_from_slice(&0u64.to_le_bytes());
+        out.extend_from_slice(&1u64.to_le_bytes());
+        push_str(&mut out, "k");
+        out.extend_from_slice(&tag.to_le_bytes());
+        if let Some(e) = elem_tag {
+            out.extend_from_slice(&e.to_le_bytes());
+            out.extend_from_slice(&0u64.to_le_bytes());
+        }
+        out
+    }
+
+    fn open_bytes(name: &str, bytes: &[u8]) -> Result<GgufFile, GgufError> {
+        let path = write_tmp(name, bytes);
+        let res = GgufFile::open(&path);
+        let _ = std::fs::remove_file(path);
+        res
+    }
+
+    #[test]
+    fn honours_custom_alignment() {
+        for align in [32u32, 64, 4096] {
+            let bytes = gguf_aligned(Some(align), &["x"]);
+            let data_expected = u64::try_from(bytes.len() - 4).expect("fits u64");
+            let g = open_bytes(&format!("align-{align}"), &bytes).expect("valid gguf");
+            assert_eq!(g.data_start, data_expected, "alignment {align}");
+            assert!(g.data_start.is_multiple_of(u64::from(align)));
+            assert_eq!(g.tensors["x"].nbytes, 4);
+        }
+    }
+
+    #[test]
+    fn rejects_invalid_alignment() {
+        for align in [0u32, 3, 100, 1 << 21] {
+            let bytes = gguf_aligned(Some(align), &["x"]);
+            let err = open_bytes(&format!("bad-align-{align}"), &bytes)
+                .expect_err("invalid alignment must be rejected");
+            assert!(
+                matches!(err, GgufError::InvalidAlignment(_)),
+                "alignment {align}: {err:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn rejects_unknown_metadata_type() {
+        let err = open_bytes("unknown-meta", &gguf_with_meta_tag(99, None))
+            .expect_err("unknown scalar tag must be rejected");
+        assert!(matches!(err, GgufError::UnknownMetaType(99)), "{err:?}");
+    }
+
+    #[test]
+    fn rejects_unknown_array_element_type() {
+        let err = open_bytes("unknown-elem", &gguf_with_meta_tag(9, Some(99)))
+            .expect_err("unknown array element tag must be rejected");
+        assert!(
+            matches!(err, GgufError::UnknownArrayElemType(99)),
+            "{err:?}"
+        );
+    }
+
+    #[test]
+    fn rejects_duplicate_tensor_names() {
+        let err = open_bytes("dup", &gguf_aligned(None, &["x", "x"]))
+            .expect_err("duplicate tensor name must be rejected");
+        assert!(
+            matches!(err, GgufError::DuplicateTensor(ref n) if n == "x"),
+            "{err:?}"
+        );
     }
 
     #[test]
