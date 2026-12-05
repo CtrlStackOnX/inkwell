@@ -8,4 +8,3 @@ workspace = true
 
 [dependencies]
 inkwell-core = { path = "../inkwell-core" }
-inkwell-model = { path = "../inkwell-model" }

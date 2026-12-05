@@ -5,7 +5,9 @@
 //! Four layers (every 6th: 5, 11, 17, 23) are full-attention with a
 //! `relative_extent`-sized bias table; the rest are sliding-window
 //! (1024) — verified against `attention.sliding_window_pattern` in the
-//! checkpoint.
+//! checkpoint. Which layers those are comes from
+//! `InklingConfig::is_conv_layer`, so a config with another
+//! `attn_res_block_size` gets its own pattern.
 //!
 //! Keys are clamped to `qk_clip` and values RMS-normed, so E4M3 never
 //! saturates: the full-attention KV can be stored scale-free in FP8
@@ -165,14 +167,14 @@ impl KvPlan {
                 (cfg.loop_start, cfg.loop_end)
             };
             for layer in a..b {
-                let full = layer % 6 == 5;
+                let full = cfg.is_conv_layer(layer);
                 let arena = arena_for(layer, pass, full);
                 visits.push(Visit { index: visits.len(), layer, pass, arena, full });
             }
         }
         // post-loop layers loop_end..n_layer with pass 0
         for layer in cfg.loop_end..cfg.n_layer {
-            let full = layer % 6 == 5;
+            let full = cfg.is_conv_layer(layer);
             let arena = arena_for(layer, 0, full);
             visits.push(Visit { index: visits.len(), layer, pass: 0, arena, full });
         }
@@ -279,6 +281,43 @@ mod tests {
         assert_eq!(arena(ArenaKind::Full { capacity: 0 }).slot_for(5), 0);
         assert_eq!(arena(ArenaKind::Sliding { window: 0 }).slot_for(5), 0);
         assert_eq!(arena(ArenaKind::Full { capacity: 0 }).slot_for(usize::MAX), 0);
+    }
+
+    #[test]
+    fn full_attention_layers_follow_attn_res_block_size() {
+        // A non-6 block size moves the conv (full-attention) layers: they are
+        // every `attn_res_block_size`-th layer, not every sixth.
+        let mut cfg = InklingConfig::rexl3();
+        cfg.attn_res_block_size = 4;
+        let plan = KvPlan::new(&cfg, 2048, KvType::F8E4m3, Share::LoopShared);
+        let mut full: Vec<u32> = plan.visits.iter().filter(|v| v.full).map(|v| v.layer).collect();
+        full.sort_unstable();
+        full.dedup();
+        assert_eq!(full, vec![3, 7, 11, 15, 19, 23]);
+        for v in &plan.visits {
+            assert_eq!(v.full, cfg.is_conv_layer(v.layer), "layer {}", v.layer);
+            assert_eq!(
+                plan.arenas[v.arena].kind,
+                if v.full {
+                    ArenaKind::Full { capacity: 2048 }
+                } else {
+                    ArenaKind::Sliding { window: cfg.swa as usize }
+                }
+            );
+        }
+        // Six conv layers over 24 layers, one arena each when shared.
+        assert_eq!(
+            plan.arenas
+                .iter()
+                .filter(|a| matches!(a.kind, ArenaKind::Full { .. }))
+                .count(),
+            6
+        );
+        // A zero block size names no conv layer at all.
+        cfg.attn_res_block_size = 0;
+        let plan = KvPlan::new(&cfg, 2048, KvType::F8E4m3, Share::LoopShared);
+        assert!(plan.visits.iter().all(|v| !v.full));
+        assert!(!plan.arenas.iter().any(|a| matches!(a.kind, ArenaKind::Full { .. })));
     }
 
     #[test]

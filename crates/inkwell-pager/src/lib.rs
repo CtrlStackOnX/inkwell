@@ -218,12 +218,25 @@ impl Pager {
     /// Out-of-range `layer`/`expert` ids yield `NONE` entries instead of
     /// panicking, so a malformed route cannot abort decode.
     pub fn resolve(&mut self, layer: u32, ids: &[u32]) -> Vec<u32> {
+        let mut out = Vec::with_capacity(ids.len());
+        self.resolve_into(layer, ids, &mut out);
+        out
+    }
+
+    /// Demand-resolve into a caller-owned buffer.
+    ///
+    /// `out` is cleared and then filled with one slot per expert, exactly as
+    /// [`Self::resolve`] would return them. Once `out` has room for `ids.len()`
+    /// entries — the steady state when a decode loop keeps one buffer per
+    /// layer — this does no heap allocation at all.
+    pub fn resolve_into(&mut self, layer: u32, ids: &[u32], out: &mut Vec<u32>) {
+        out.clear();
         let l = layer as usize;
         if l >= self.slot_map.len() {
-            return vec![NONE; ids.len()];
+            out.resize(ids.len(), NONE);
+            return;
         }
         let n_e = self.layout.n_expert as u32;
-        let mut out = Vec::with_capacity(ids.len());
         for &e in ids {
             if e >= n_e {
                 out.push(NONE);
@@ -248,7 +261,6 @@ impl Pager {
                 out.push(slot);
             }
         }
-        out
     }
 
     /// STRATA-style prefetch of predicted experts while the link is
@@ -291,9 +303,14 @@ impl Pager {
         self.fills.len()
     }
 
-    /// Consume the fill plan, merged into runs of consecutive
-    /// (layer, expert) → consecutive slots, like upstream's single
-    /// H2D upload per run.
+    /// Consume the fill plan: one `(layer, expert, slot)` entry per pending
+    /// fill, in the order the pager produced them.
+    ///
+    /// Demand misses of one layer land in consecutive slots, so a batch
+    /// usually shows up as a run of rising experts into rising slots — the
+    /// shape a single H2D upload per run wants. The pager neither merges nor
+    /// reorders entries though: an eviction or a prefetch interleaved with a
+    /// demand batch breaks the run, so the caller has to group them.
     pub fn take_fills(&mut self) -> Vec<(u32, u32, u32)> {
         std::mem::take(&mut self.fills)
     }
@@ -449,15 +466,49 @@ mod tests {
         let _ = Pager::new(l, 4, 4096);
     }
 
+    #[test]
+    fn resolve_into_matches_resolve_and_reuses_capacity() {
+        let mut a = pager(4);
+        let mut b = pager(4);
+        let mut out: Vec<u32> = Vec::new();
+        for (layer, ids) in [
+            (0u32, vec![0u32, 1]),
+            (0, vec![2, 3, 4]),
+            (1, vec![5]),
+            (3, vec![0, 7, 200]),
+            (9, vec![1, 2]),
+        ] {
+            let want = a.resolve(layer, &ids);
+            let cap = out.capacity();
+            b.resolve_into(layer, &ids, &mut out);
+            assert_eq!(out, want, "layer {layer} experts {ids:?}");
+            if cap >= ids.len() {
+                assert_eq!(out.capacity(), cap, "resolve_into reallocated with spare capacity");
+            }
+        }
+        // The two pagers went through the same sequence of state changes.
+        assert_eq!((a.hits, a.misses), (b.hits, b.misses));
+        assert_eq!(a.fills_len(), b.fills_len());
+        assert_eq!(a.take_fills(), b.take_fills());
+        // A shorter call clears the previous, longer result.
+        let mut out: Vec<u32> = Vec::with_capacity(8);
+        let cap = out.capacity();
+        let ptr = out.as_ptr();
+        b.resolve_into(1, &[0, 1, 2], &mut out);
+        b.resolve_into(1, &[0], &mut out);
+        assert_eq!(out.len(), 1);
+        assert_eq!(out.capacity(), cap);
+        assert_eq!(out.as_ptr(), ptr, "resolve_into moved the buffer");
+    }
+
     /// BEFORE/AFTER benchmark: 1200 slots, 500 tokens x 48 visits x 8
     /// experts with a hot+cold (zipf-ish) distribution.
+    ///
+    /// The routing is generated up front so the timed loop measures the pager,
+    /// and the two passes differ only in whether `resolve` allocates the slot
+    /// vector or `resolve_into` reuses one.
     #[test]
     #[ignore = "benchmark"]
-    #[expect(
-        clippy::cast_possible_truncation,
-        clippy::cast_precision_loss,
-        reason = "benchmark indices bound by 24 layers; counters stay small"
-    )]
     fn bench_pager_1200_slots() {
         let n_layers = 24usize;
         let n_expert = 128usize;
@@ -465,16 +516,6 @@ mod tests {
             bytes_per_expert: vec![3 * 1024 * 1024; n_layers],
             n_expert,
             n_expert_used: 8,
-        };
-        let mut p = Pager::new(layout, n_layers, 1200 * 3 * 1024 * 1024);
-        assert_eq!(p.n_slots(), 1200);
-
-        let mut seed = 0x243f_6a88_85a3_08d3_u64;
-        let mut rng = move || {
-            seed ^= seed << 13;
-            seed ^= seed >> 7;
-            seed ^= seed << 17;
-            seed
         };
         // 48 visits: 6 pre, 18 loop (3 x 6..18 would be 12x3 but keep 48
         // total like the real schedule: 6 + 36 + 6).
@@ -485,33 +526,96 @@ mod tests {
         }
         order.truncate(48);
 
-        let n_tokens = 500u64;
-        let t = std::time::Instant::now();
+        let n_tokens = 500u32;
+        let mut seed = 0x243f_6a88_85a3_08d3_u64;
+        let mut rng = move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        let mut routing: Vec<(u32, [u32; 8])> = Vec::with_capacity(n_tokens as usize * 48);
         for _ in 0..n_tokens {
             for &l in &order {
-                let l = l as usize;
-                let mut sel = Vec::with_capacity(8);
-                let mut next = Vec::with_capacity(8);
-                for _ in 0..8 {
+                let mut experts = [0u32; 8];
+                for e in &mut experts {
                     // 60% hot set (8 experts), 40% cold (all 128)
                     let hot = rng() % 100 < 60;
-                    let e = if hot { (rng() % 8) as u32 } else { (rng() % 128) as u32 };
-                    sel.push(e);
-                    next.push(e);
+                    *e = if hot { (rng() % 8) as u32 } else { (rng() % 128) as u32 };
                 }
-                let mut budget = 4 * 1024 * 1024;
-                p.prefetch(l as u32, &sel, &mut budget);
-                let _ = p.resolve(l as u32, &next);
-                p.take_fills();
+                routing.push((l, experts));
             }
         }
-        let elapsed = t.elapsed();
-        let total_ms = elapsed.as_secs_f64() * 1e3;
+
+        let mut totals = [0.0f64; 2];
+        for (mode, total) in totals.iter_mut().enumerate() {
+            let mut p = Pager::new(layout.clone(), n_layers, 1200 * 3 * 1024 * 1024);
+            assert_eq!(p.n_slots(), 1200);
+            let mut slots = Vec::with_capacity(8);
+            // Best of five: the pager reaches steady state after one sweep,
+            // and the minimum is far less noisy than a single pass.
+            let mut best = f64::INFINITY;
+            for _ in 0..5 {
+                let t = std::time::Instant::now();
+                for &(layer, experts) in &routing {
+                    let mut budget = 4 * 1024 * 1024;
+                    p.prefetch(layer, &experts, &mut budget);
+                    if mode == 0 {
+                        let _ = p.resolve(layer, &experts);
+                    } else {
+                        p.resolve_into(layer, &experts, &mut slots);
+                        std::hint::black_box(&slots);
+                    }
+                    p.take_fills();
+                }
+                best = best.min(t.elapsed().as_secs_f64() * 1e3);
+            }
+            *total = best;
+            println!(
+                "bench_pager_1200_slots[{}]: total {:.1} ms, {:.2} us/token, hits {} misses {}",
+                if mode == 0 { "resolve alloc" } else { "resolve_into reused" },
+                *total,
+                *total * 1e3 / f64::from(n_tokens),
+                p.hits,
+                p.misses
+            );
+        }
         println!(
-            "bench_pager_1200_slots: total {total_ms:.1} ms, {:.2} us/token, hits {} misses {}",
-            total_ms * 1e3 / n_tokens as f64,
-            p.hits,
-            p.misses
+            "bench_pager_1200_slots: resolve_into is {:.2}x the allocating path",
+            totals[0] / totals[1]
+        );
+
+        // Isolate the allocation: a warm pager on an all-hit route, 200k
+        // calls, so the only difference is the slot vector.
+        let ids: Vec<u32> = (0..8).collect();
+        let mut per_call = [0.0f64; 2];
+        for (mode, cost) in per_call.iter_mut().enumerate() {
+            let mut p = Pager::new(layout.clone(), n_layers, 1200 * 3 * 1024 * 1024);
+            let mut slots = Vec::with_capacity(8);
+            let mut sink = 0u32;
+            for _ in 0..1000 {
+                sink += p.resolve(0, &ids)[0]; // warm the mapping
+            }
+            let t = std::time::Instant::now();
+            for _ in 0..200_000 {
+                if mode == 0 {
+                    sink += p.resolve(0, &ids)[0];
+                } else {
+                    p.resolve_into(0, &ids, &mut slots);
+                    sink += slots[0];
+                }
+            }
+            std::hint::black_box(sink);
+            *cost = t.elapsed().as_secs_f64() * 1e9 / 200_000.0;
+            println!(
+                "bench_pager_1200_slots[hit path {}]: {:.1} ns/resolve",
+                if mode == 0 { "resolve alloc" } else { "resolve_into reused" },
+                *cost
+            );
+        }
+        println!(
+            "bench_pager_1200_slots: hit-path resolve_into is {:.2}x the allocating path",
+            per_call[0] / per_call[1]
         );
     }
 }

@@ -11,7 +11,9 @@
 //!    ``(1 - forget)·cur + gain·message`` through `ctrl_down/gain/forget`
 //!    `LoRA` heads, driven by `loop_msg_query`.
 //! 3. Attention inputs: SWA layers share one normed input; conv-gated
-//!    layers (l % 6 == 5) have separate `q/k/v_inp_norm`.
+//!    layers (`InklingConfig::is_conv_layer`, every
+//!    `attn_res_block_size`-th layer — `l % 6 == 5` on the shipped
+//!    checkpoint) have separate `q/k/v_inp_norm`.
 //! 4. `Q = clip(q·q_clip)`; `K,V = shortconv(+ dynamic taps on conv
 //!    layers)`; `R = clip(rel)`; full-attention layers scale Q and R
 //!    by the log-position `tau`.
@@ -142,7 +144,7 @@ pub struct Visit {
 
 /// Build the per-layer op sequence.
 fn layer_ops(cfg: &InklingConfig, layer: u32, pass: u32) -> Vec<Op> {
-    let conv = layer % 6 == 5;
+    let conv = cfg.is_conv_layer(layer);
     let in_loop = layer >= cfg.loop_start && layer < cfg.loop_end;
     let mut ops = Vec::with_capacity(40);
 
@@ -370,5 +372,62 @@ mod tests {
         assert!(conv.ops.iter().any(|op| matches!(op, Op::Attn { full: true })));
         let swa = s.visits.iter().find(|v| v.layer == 4).expect("layer 4");
         assert!(swa.ops.iter().any(|op| matches!(op, Op::Attn { full: false })));
+    }
+
+    #[test]
+    fn conv_layers_follow_attn_res_block_size() {
+        // With a block size that does not divide 6, the conv layers move: the
+        // schedule must follow `is_conv_layer`, not `layer % 6 == 5`.
+        let mut cfg = InklingConfig::rexl3();
+        cfg.attn_res_block_size = 4;
+        let s = build_schedule(&cfg);
+        let is_conv = |ops: &[Op]| {
+            ops.iter().any(|op| matches!(op, Op::Attn { full: true }))
+                && ops.iter().filter(|op| matches!(op, Op::Norm { .. })).count() == 4
+                && ops.iter().any(|op| matches!(op, Op::TauScale))
+        };
+        let conv: Vec<u32> = {
+            let mut v: Vec<u32> = s
+                .visits
+                .iter()
+                .filter(|v| is_conv(&v.ops))
+                .map(|v| v.layer)
+                .collect();
+            v.sort_unstable();
+            v.dedup();
+            v
+        };
+        assert_eq!(conv, vec![3, 7, 11, 15, 19, 23]);
+        for v in &s.visits {
+            assert_eq!(is_conv(&v.ops), cfg.is_conv_layer(v.layer), "layer {}", v.layer);
+            let rows = v.ops.iter().find_map(|op| match op {
+                Op::DepthMix { rows, .. } => Some(*rows),
+                _ => None,
+            });
+            // The attention depth-mix asks for q|k|v rows on conv layers.
+            if v.layer > 0 {
+                assert_eq!(
+                    rows,
+                    Some(if cfg.is_conv_layer(v.layer) { 3 } else { 1 }),
+                    "layer {} pass {}",
+                    v.layer,
+                    v.pass
+                );
+            }
+        }
+        // The residual split still tracks `attn_res_block_size` (0, 4, 8, ...).
+        let mut pushed: Vec<u32> = s
+            .visits
+            .iter()
+            .filter(|v| v.ops.iter().any(|op| matches!(op, Op::PushBlock)))
+            .map(|v| v.layer)
+            .collect();
+        pushed.sort_unstable();
+        pushed.dedup();
+        assert_eq!(pushed, vec![0, 4, 8, 12, 16, 20]);
+        // With the block size disabled nothing is conv-gated.
+        cfg.attn_res_block_size = 0;
+        let s = build_schedule(&cfg);
+        assert!(s.visits.iter().all(|v| !is_conv(&v.ops)));
     }
 }
