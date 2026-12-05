@@ -2,7 +2,7 @@
 
 use crate::cli_ui::ansi::{color, BOLD, CYAN, DIM, GREEN, RESET, YELLOW};
 use std::fs;
-use std::io::{self, IsTerminal, Write};
+use std::io::{self, IsTerminal, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -93,7 +93,16 @@ fn safetensors_size(dir: &Path) -> u64 {
     total
 }
 
-fn sha256_hex(data: &[u8]) -> String {
+/// Incremental SHA-256 (FIPS 180-4), so downloads are verified with no
+/// external `sha256sum` binary and no whole-file buffer in RAM.
+struct Sha256 {
+    state: [u32; 8],
+    block: [u8; 64],
+    filled: usize,
+    bit_len: u64,
+}
+
+impl Sha256 {
     const K: [u32; 64] = [
         0x428a_2f98, 0x7137_4491, 0xb5c0_fbcf, 0xe9b5_dba5, 0x3956_c25b, 0x59f1_11f1, 0x923f_82a4, 0xab1c_5ed5,
         0xd807_aa98, 0x1283_5b01, 0x2431_85be, 0x550c_7dc3, 0x72be_5d74, 0x80de_b1fe, 0x9bdc_06a7, 0xc19b_f174,
@@ -104,43 +113,68 @@ fn sha256_hex(data: &[u8]) -> String {
         0x19a4_c116, 0x1e37_6c08, 0x2748_774c, 0x34b0_bcb5, 0x391c_0cb3, 0x4ed8_aa4a, 0x5b9c_ca4f, 0x682e_6ff3,
         0x748f_82ee, 0x78a5_636f, 0x84c8_7814, 0x8cc7_0208, 0x90be_fffa, 0xa450_6ceb, 0xbef9_a3f7, 0xc671_78f2,
     ];
-    let mut h: [u32; 8] = [
-        0x6a09_e667, 0xbb67_ae85, 0x3c6e_f372, 0xa54f_f53a,
-        0x510e_527f, 0x9b05_688c, 0x1f83_d9ab, 0x5be0_cd19,
-    ];
-    let bit_len = (data.len() as u64).wrapping_mul(8);
-    let rem = data.len() % 64;
-    let pad_len = if rem < 56 { 56 - rem } else { 120 - rem };
-    let mut buf = Vec::with_capacity(data.len() + pad_len + 8);
-    buf.extend_from_slice(data);
-    buf.push(0x80);
-    buf.resize(data.len() + pad_len, 0);
-    buf.extend_from_slice(&bit_len.to_be_bytes());
 
-    for chunk in buf.chunks_exact(64) {
+    fn new() -> Self {
+        Self {
+            state: [
+                0x6a09_e667, 0xbb67_ae85, 0x3c6e_f372, 0xa54f_f53a,
+                0x510e_527f, 0x9b05_688c, 0x1f83_d9ab, 0x5be0_cd19,
+            ],
+            block: [0u8; 64],
+            filled: 0,
+            bit_len: 0,
+        }
+    }
+
+    fn update(&mut self, mut data: &[u8]) {
+        self.bit_len = self
+            .bit_len
+            .wrapping_add((data.len() as u64).wrapping_mul(8));
+        while !data.is_empty() {
+            let take = (64 - self.filled).min(data.len());
+            self.block[self.filled..self.filled + take].copy_from_slice(&data[..take]);
+            self.filled += take;
+            data = &data[take..];
+            if self.filled == 64 {
+                let block = self.block;
+                self.compress(&block);
+                self.filled = 0;
+            }
+        }
+    }
+
+    #[expect(
+        clippy::needless_range_loop,
+        clippy::many_single_char_names,
+        reason = "the SHA-256 message schedule and round state index directly"
+    )]
+    fn compress(&mut self, chunk: &[u8; 64]) {
         let mut w = [0u32; 64];
         for i in 0..16 {
-            w[i] = u32::from_be_bytes([
-                chunk[4 * i],
-                chunk[4 * i + 1],
-                chunk[4 * i + 2],
-                chunk[4 * i + 3],
-            ]);
+            let b = i * 4;
+            w[i] = u32::from_be_bytes([chunk[b], chunk[b + 1], chunk[b + 2], chunk[b + 3]]);
         }
         for i in 16..64 {
             let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
             let s1 = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
-            w[i] = w[i - 16].wrapping_add(s0).wrapping_add(w[i - 7]).wrapping_add(s1);
+            w[i] = w[i - 16]
+                .wrapping_add(s0)
+                .wrapping_add(w[i - 7])
+                .wrapping_add(s1);
         }
-        let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut hh] = h;
+        let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut h] = self.state;
         for i in 0..64 {
             let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
             let ch = (e & f) ^ ((!e) & g);
-            let t1 = hh.wrapping_add(s1).wrapping_add(ch).wrapping_add(K[i]).wrapping_add(w[i]);
+            let t1 = h
+                .wrapping_add(s1)
+                .wrapping_add(ch)
+                .wrapping_add(Self::K[i])
+                .wrapping_add(w[i]);
             let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
             let maj = (a & b) ^ (a & c) ^ (b & c);
             let t2 = s0.wrapping_add(maj);
-            hh = g;
+            h = g;
             g = f;
             f = e;
             e = d.wrapping_add(t1);
@@ -149,22 +183,76 @@ fn sha256_hex(data: &[u8]) -> String {
             b = a;
             a = t1.wrapping_add(t2);
         }
-        for (slot, delta) in h.iter_mut().zip([a, b, c, d, e, f, g, hh]) {
+        for (slot, delta) in self.state.iter_mut().zip([a, b, c, d, e, f, g, h]) {
             *slot = slot.wrapping_add(delta);
         }
     }
-    let mut out = String::with_capacity(64);
-    for word in h {
-        use std::fmt::Write as _;
-        let _ = write!(out, "{word:08x}");
+
+    fn finish(mut self) -> [u8; 32] {
+        let bit_len = self.bit_len;
+        self.block[self.filled] = 0x80;
+        self.filled += 1;
+        if self.filled > 56 {
+            self.block[self.filled..].fill(0);
+            let block = self.block;
+            self.compress(&block);
+            self.filled = 0;
+        }
+        self.block[self.filled..56].fill(0);
+        self.block[56..].copy_from_slice(&bit_len.to_be_bytes());
+        let block = self.block;
+        self.compress(&block);
+
+        let mut out = [0u8; 32];
+        for (i, word) in self.state.iter().enumerate() {
+            out[i * 4..i * 4 + 4].copy_from_slice(&word.to_be_bytes());
+        }
+        out
     }
-    out
+
+    /// Lowercase hex digest of everything fed so far.
+    fn hex(self) -> String {
+        let mut out = String::with_capacity(64);
+        for byte in self.finish() {
+            use std::fmt::Write as _;
+            let _ = write!(out, "{byte:02x}");
+        }
+        out
+    }
+}
+
+/// SHA-256 of `data` as lowercase hex.
+#[must_use]
+pub fn sha256_hex(data: &[u8]) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(data);
+    hasher.hex()
+}
+
+/// SHA-256 of a file as lowercase hex, streamed in 64 KiB blocks so a multi-GB
+/// archive is never held in memory.
+pub fn sha256_file(path: &Path) -> Result<String, String> {
+    let mut file = fs::File::open(path)
+        .map_err(|e| format!("failed to open {}: {e}", path.display()))?;
+    let mut hasher = Sha256::new();
+    let mut buf = vec![0u8; 64 * 1024];
+    loop {
+        let n = file
+            .read(&mut buf)
+            .map_err(|e| format!("failed to read {}: {e}", path.display()))?;
+        if n == 0 {
+            return Ok(hasher.hex());
+        }
+        hasher.update(&buf[..n]);
+    }
 }
 
 fn index_sha256(dir: &Path) -> String {
-    fs::read(dir.join("model.safetensors.index.json"))
-        .map(|b| sha256_hex(&b))
-        .unwrap_or_default()
+    // The index JSON is a few KiB, so a whole-file read beats streaming here.
+    match fs::read(dir.join("model.safetensors.index.json")) {
+        Ok(bytes) => sha256_hex(&bytes),
+        Err(_) => String::new(),
+    }
 }
 
 /// Scan `models_dir()` for downloaded EXL3 model directories.
@@ -206,17 +294,44 @@ fn missing_presets(local: &[LocalModel]) -> Vec<&'static HfPreset> {
 }
 
 fn format_gib(bytes: u64) -> String {
-    format!("{:.1} GB", bytes as f64 / 1_073_741_824.0)
+    #[expect(
+        clippy::cast_precision_loss,
+        reason = "GiB display only needs f64's mantissa"
+    )]
+    let gib = bytes as f64 / 1_073_741_824.0;
+    format!("{gib:.1} GB")
 }
 
-fn render_catalog(local: &[LocalModel], available: &[&HfPreset], vision_enabled: bool) {
+/// Soft vision-tower flag shown in the catalog.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum VisionTower {
+    /// `INKWELL_VISION=1`
+    On,
+    /// Text-only inference (the v0.1 default).
+    Off,
+}
+
+impl VisionTower {
+    fn from_env() -> Self {
+        if std::env::var("INKWELL_VISION").as_deref() == Ok("1") {
+            Self::On
+        } else {
+            Self::Off
+        }
+    }
+
+    fn label(self, tty: bool) -> String {
+        match self {
+            Self::On => format!("{}[vision: ON]{}", color(tty, GREEN), color(tty, RESET)),
+            Self::Off => format!("{}[vision: OFF]{}", color(tty, DIM), color(tty, RESET)),
+        }
+    }
+}
+
+fn render_catalog(local: &[LocalModel], available: &[&HfPreset], vision: VisionTower) {
     let tty = io::stdout().is_terminal();
     let root = models_dir();
-    let v_tag = if vision_enabled {
-        format!("{}[vision: ON]{}", color(tty, GREEN), color(tty, RESET))
-    } else {
-        format!("{}[vision: OFF]{}", color(tty, DIM), color(tty, RESET))
-    };
+    let v_tag = vision.label(tty);
 
     println!(
         "\n{}{}inkwell models{}  {}({}){}",
@@ -283,11 +398,17 @@ fn render_catalog(local: &[LocalModel], available: &[&HfPreset], vision_enabled:
 pub fn print_model_catalog() {
     let local = discover_local_exl3();
     let available = missing_presets(&local);
-    let vision_enabled = std::env::var("INKWELL_VISION").as_deref() == Ok("1");
-    render_catalog(&local, &available, vision_enabled);
+    render_catalog(&local, &available, VisionTower::from_env());
 }
 
+/// Hugging Face download CLIs, newest spelling first.
+const HF_CLIS: [&str; 2] = ["hf", "huggingface-cli"];
+
 /// Download a curated Hugging Face EXL3 preset into `~/models/<slug>`.
+///
+/// Tries `hf`, then the older `huggingface-cli`. A failed download removes the
+/// partial directory, and a successful one is only accepted once the snapshot
+/// really is the preset the catalog advertises.
 pub fn download_preset(preset: &HfPreset) -> Result<PathBuf, String> {
     let dest = models_dir().join(preset.slug);
     fs::create_dir_all(&dest)
@@ -300,44 +421,62 @@ pub fn download_preset(preset: &HfPreset) -> Result<PathBuf, String> {
         dest.display()
     );
 
-    let hf_ok = Command::new("hf")
-        .args([
-            "download",
-            preset.repo_id,
-            "--local-dir",
-            &dest.to_string_lossy(),
-        ])
-        .status();
-
-    match hf_ok {
-        Ok(st) if st.success() => return Ok(dest),
-        Ok(_) => {
-            return Err(format!(
-                "hf download failed for {} (check network or `hf auth login`)",
-                preset.repo_id
-            ));
+    let mut last_error: Option<String> = None;
+    for cli in HF_CLIS {
+        let status = match Command::new(cli)
+            .args([
+                "download",
+                preset.repo_id,
+                "--local-dir",
+                &dest.to_string_lossy(),
+            ])
+            .status()
+        {
+            Ok(status) => status,
+            // This spelling is not installed: fall through to the next one.
+            Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+            Err(e) => {
+                last_error = Some(format!("failed to run {cli}: {e}"));
+                break;
+            }
+        };
+        if status.success() {
+            return verify_download(preset, dest);
         }
-        Err(_) => {}
+        last_error = Some(format!(
+            "{cli} download failed for {} ({status}); check network or `{cli} auth login`",
+            preset.repo_id
+        ));
+        break;
     }
 
-    let cli_ok = Command::new("huggingface-cli")
-        .args([
-            "download",
-            preset.repo_id,
-            "--local-dir",
-            &dest.to_string_lossy(),
-        ])
-        .status();
-
-    match cli_ok {
-        Ok(st) if st.success() => Ok(dest),
-        Ok(_) => Err(format!("huggingface-cli download failed for {}", preset.repo_id)),
-        Err(_) => Err(format!(
+    // Never leave a half-populated directory that later scans as a valid model.
+    let _ = fs::remove_dir_all(&dest);
+    Err(last_error.unwrap_or_else(|| {
+        format!(
             "neither `hf` nor `huggingface-cli` was found in PATH.\nInstall with: pip install -U huggingface_hub\nThen run: hf download {} --local-dir {}",
             preset.repo_id,
             dest.display()
-        )),
+        )
+    }))
+}
+
+/// Check a finished download against the preset's catalog hash.
+fn verify_download(preset: &HfPreset, dest: PathBuf) -> Result<PathBuf, String> {
+    let got = index_sha256(&dest);
+    if got == preset.index_sha256 {
+        return Ok(dest);
     }
+    let _ = fs::remove_dir_all(&dest);
+    let actual = if got.is_empty() {
+        "missing model.safetensors.index.json".to_owned()
+    } else {
+        got
+    };
+    Err(format!(
+        "downloaded {} does not match preset {}: expected index SHA-256 {}, got {actual}",
+        preset.repo_id, preset.slug, preset.index_sha256
+    ))
 }
 
 /// Selection returned by the interactive model picker.
@@ -349,16 +488,30 @@ pub struct ModelChoice {
     pub vision_enabled: bool,
 }
 
+/// Reject an empty catalog before the picker can index into it.
+///
+/// With zero entries the default choice (`1`) used to fall through to
+/// `available[0]` and panic; an empty catalog is a plain user error.
+fn ensure_catalog_non_empty(total: usize) -> Result<(), String> {
+    if total == 0 {
+        return Err(format!(
+            "no EXL3 models found in {} and no preset matches this platform; pass <model> or set INKWELL_MODELS_DIR",
+            models_dir().display()
+        ));
+    }
+    Ok(())
+}
+
 /// Interactive selector used when `inkwell serve` or `inkwell chat` is invoked without `<model>`.
 pub fn select_or_download_model() -> Result<ModelChoice, String> {
     let tty = io::stdout().is_terminal();
     let local = discover_local_exl3();
     let available = missing_presets(&local);
-    let mut vision_enabled = std::env::var("INKWELL_VISION").as_deref() == Ok("1");
+    let mut vision_enabled = VisionTower::from_env() == VisionTower::On;
 
     let total = local.len() + available.len();
     if !io::stdin().is_terminal() {
-        render_catalog(&local, &available, vision_enabled);
+        render_catalog(&local, &available, VisionTower::from_env());
         if let Some(first) = local.first() {
             return Ok(ModelChoice {
                 path: first.path.to_string_lossy().into_owned(),
@@ -367,10 +520,16 @@ pub fn select_or_download_model() -> Result<ModelChoice, String> {
         }
         return Err("no local EXL3 models found and stdin is not interactive; pass <model> or run in a terminal".to_owned());
     }
+    ensure_catalog_non_empty(total)?;
 
     let default_idx = 1usize;
     loop {
-        render_catalog(&local, &available, vision_enabled);
+        let vision = if vision_enabled {
+            VisionTower::On
+        } else {
+            VisionTower::Off
+        };
+        render_catalog(&local, &available, vision);
         print!(
             "{}Select model [1-{total}] (default {default_idx}, v=toggle vision, q=quit):{} ",
             color(tty, BOLD),
@@ -419,5 +578,76 @@ pub fn select_or_download_model() -> Result<ModelChoice, String> {
             path,
             vision_enabled,
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{ensure_catalog_non_empty, sha256_file, sha256_hex};
+    use std::path::PathBuf;
+
+    /// NIST FIPS 180-4 example vectors plus the padding boundaries that a
+    /// hand-rolled SHA-256 gets wrong.
+    #[test]
+    fn sha256_hex_matches_the_nist_known_answers() {
+        let cases: [(&[u8], &str); 6] = [
+            (
+                b"",
+                "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+            ),
+            (
+                b"abc",
+                "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad",
+            ),
+            (
+                b"abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq",
+                "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1",
+            ),
+            // 55 bytes: the last length that fits before an extra padding block.
+            (
+                b"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                "9f4390f8d30c2dd92ec9f095b65e2b9ae9b0a925a5258e241c9f1e910f734318",
+            ),
+            // 56 bytes: first length that needs a second padding block.
+            (
+                b"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                "b35439a4ac6f0948b6d6f9e3c6af0f5f590ce20f1bde7090ef7970686ec6738a",
+            ),
+            // 64 bytes: exactly one full block plus padding.
+            (
+                b"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                "ffe054fe7ae0cb6dc65c3af9b61d5209f439851db43d0ba5997337df154668eb",
+            ),
+        ];
+        for (input, want) in cases {
+            assert_eq!(sha256_hex(input), want, "len {}", input.len());
+        }
+    }
+
+    #[test]
+    fn sha256_file_hashes_through_the_streaming_path() {
+        let dir = std::env::temp_dir().join(format!(
+            "inkwell-sha-test-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let path: PathBuf = dir.join("payload.bin");
+        // 40 bytes -> one 4-byte block then the 64 KiB read buffer tail.
+        std::fs::write(&path, b"abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq")
+            .expect("write payload");
+        assert_eq!(
+            sha256_file(&path).expect("hash file"),
+            "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1"
+        );
+        assert!(sha256_file(&dir.join("missing.bin")).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn empty_catalog_is_an_error_not_a_panic() {
+        let err = ensure_catalog_non_empty(0).expect_err("empty catalog must be rejected");
+        assert!(err.contains("no EXL3 models found"), "unexpected: {err}");
+        assert!(ensure_catalog_non_empty(1).is_ok());
     }
 }

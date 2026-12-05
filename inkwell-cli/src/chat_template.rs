@@ -13,6 +13,22 @@ pub struct ChatMessage {
     pub reasoning_content: Option<String>,
 }
 
+impl ChatMessage {
+    /// Template token that opens a turn for `role`, or `None` when the role is
+    /// not part of the Inkling template. One definition shared by the renderer
+    /// and the HTTP server's up-front role validation.
+    #[must_use]
+    pub fn role_token(role: &str) -> Option<&'static str> {
+        match role {
+            "system" | "developer" => Some("<|message_system|>"),
+            "user" => Some("<|message_user|>"),
+            "assistant" => Some("<|message_model|>"),
+            "tool" => Some("<|message_tool|>"),
+            _ => None,
+        }
+    }
+}
+
 /// Parse `reasoning_effort` (`"none"`, `"minimal"`, `"low"`, `"medium"`, `"high"`, `"xhigh"`, `"max"`, or float in `[0.0, 0.99]`).
 pub fn parse_effort(raw: Option<&str>) -> Result<f32, String> {
     let Some(s) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
@@ -83,12 +99,8 @@ fn chat_prompt_parts(messages: &[ChatMessage], effort: f32) -> Result<Vec<Prompt
     );
 
     for msg in messages {
-        let role_tok = match msg.role.as_str() {
-            "system" | "developer" => "<|message_system|>",
-            "user" => "<|message_user|>",
-            "assistant" => "<|message_model|>",
-            "tool" => "<|message_tool|>",
-            other => return Err(format!("unsupported message role: {other}")),
+        let Some(role_tok) = ChatMessage::role_token(&msg.role) else {
+            return Err(format!("unsupported message role: {}", msg.role));
         };
         if !effort_emitted && msg.role != "system" && msg.role != "developer" {
             push_part(&mut parts, PromptPartKind::Template, &effort_block);

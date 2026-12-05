@@ -7,7 +7,11 @@ use inkwell_run::runner::Runner;
 use inkwell_sampler::{apply_penalties, Penalties, Rng, Sampler};
 use inkwell_tokenizer::Tokenizer;
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
+
+/// GGUF tokenizer sidecar that ships next to the EXL3 safetensors shards.
+pub const TOKENIZER_GGUF: &str = "Inkling-2-Mini-UD-IQ2_XXS.gguf";
 
 /// Sampling and stop controls for one generation request.
 #[derive(Debug, Clone)]
@@ -24,6 +28,11 @@ pub struct GenParams {
     pub min_p: f32,
     /// Repetition penalty (`1.0` = disabled).
     pub repeat_penalty: f32,
+    /// Presence penalty (`0.0` = disabled): subtracted once from every logit
+    /// whose token already appeared in the recent window.
+    pub presence_penalty: f32,
+    /// Frequency penalty (`0.0` = disabled): subtracted once per occurrence.
+    pub frequency_penalty: f32,
     /// Optional deterministic RNG seed.
     pub seed: Option<u64>,
     /// Stop strings (generation halts when output ends with any stop string).
@@ -41,6 +50,8 @@ impl Default for GenParams {
             top_k: 40,
             min_p: 0.05,
             repeat_penalty: 1.0,
+            presence_penalty: 0.0,
+            frequency_penalty: 0.0,
             seed: None,
             stop: Vec::new(),
             chat_mode: true,
@@ -70,13 +81,17 @@ pub struct GenStats {
     pub prefill_ms: f64,
     /// Wall-clock decode time in milliseconds.
     pub decode_ms: f64,
-    /// OpenAI `finish_reason`: `"stop"` or `"length"`.
+    /// `finish_reason` reported to the API client: `"stop"` or `"length"`.
     pub finish_reason: &'static str,
 }
 
 impl GenStats {
     /// Prefill throughput in tokens/sec.
     #[must_use]
+    #[expect(
+        clippy::cast_precision_loss,
+        reason = "throughput counters fit f64's mantissa"
+    )]
     pub fn prefill_tps(&self) -> f64 {
         if self.prefill_ms > 0.0 {
             self.prefilled_tokens as f64 / (self.prefill_ms * 1e-3)
@@ -87,6 +102,10 @@ impl GenStats {
 
     /// Decode throughput in tokens/sec.
     #[must_use]
+    #[expect(
+        clippy::cast_precision_loss,
+        reason = "throughput counters fit f64's mantissa"
+    )]
     pub fn decode_tps(&self) -> f64 {
         if self.decode_ms > 0.0 {
             self.completion_tokens as f64 / (self.decode_ms * 1e-3)
@@ -182,6 +201,10 @@ pub struct Engine {
     special: InklingSpecialIds,
     /// Exact sequence of token ids currently committed in the runner's KV cache + conv state.
     cached_ids: Vec<u32>,
+    /// Shortest prompt delta worth batching (`INKWELL_PREFILL_MIN`, read once at load).
+    prefill_min: usize,
+    /// Batched prefill on/off (`INKWELL_NO_PREFILL`, read once at load).
+    prefill_batched: bool,
 }
 
 impl Engine {
@@ -194,12 +217,12 @@ impl Engine {
             if let Ok(env_gg) = std::env::var("INKWELL_TOK_GGUF") {
                 env_gg
             } else {
-                let local_gg = format!("{model_path}/Inkling-2-Mini-UD-IQ2_XXS.gguf");
+                let local_gg = format!("{model_path}/{TOKENIZER_GGUF}");
                 if Path::new(&local_gg).is_file() {
                     local_gg
                 } else {
                     let home = std::env::var("HOME").unwrap_or_else(|_| ".".to_owned());
-                    let fallback = format!("{home}/models/inkling/Inkling-2-Mini-UD-IQ2_XXS.gguf");
+                    let fallback = format!("{home}/models/inkling/{TOKENIZER_GGUF}");
                     if Path::new(&fallback).is_file() {
                         fallback
                     } else {
@@ -249,6 +272,12 @@ impl Engine {
 
         inkwell_run::prof::mark("engine_ready");
         let special = InklingSpecialIds::new(&tokenizer);
+        // Legacy tuning knobs, resolved once instead of on every request.
+        let prefill_min = std::env::var("INKWELL_PREFILL_MIN")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(24);
+        let prefill_batched = std::env::var_os("INKWELL_NO_PREFILL").is_none();
         Ok(Self {
             runner,
             tokenizer,
@@ -256,6 +285,8 @@ impl Engine {
             max_ctx,
             special,
             cached_ids: Vec::new(),
+            prefill_min,
+            prefill_batched,
         })
     }
 
@@ -278,11 +309,15 @@ impl Engine {
     }
 
     /// Run prefill + decode for `prompt_ids`, invoking `on_chunk` for each decoded piece.
-    /// Return `false` from `on_chunk` to abort early (e.g., client disconnected).
+    ///
+    /// `cancel` is polled before prefill, between serial prefill tokens, and before
+    /// every decode step, so a client that hung up stops costing GPU time at once.
+    /// Return `false` from `on_chunk` to abort early as well (e.g., a dead channel).
     pub fn generate<F>(
         &mut self,
         prompt_ids: &[u32],
         params: &GenParams,
+        cancel: &AtomicBool,
         mut on_chunk: F,
     ) -> Result<GenStats, String>
     where
@@ -300,6 +335,10 @@ impl Engine {
         }
 
         let prompt_len = prompt_ids.len();
+        // A client that is already gone must not cost a single GPU op.
+        if cancel.load(Ordering::Relaxed) {
+            return Ok(empty_stats(prompt_len));
+        }
         // Reuse existing KV + conv state when the new prompt strictly extends the
         // exact token sequence already committed on the GPU (multi-turn chat / serve).
         let can_reuse = !self.cached_ids.is_empty()
@@ -315,25 +354,18 @@ impl Engine {
         };
 
         let t_prefill = Instant::now();
-        let mut pos: i64 = start_pos as i64;
+        let mut pos = i64::try_from(start_pos).map_err(|_| "start position overflow".to_owned())?;
         if start_pos < prompt_len - 1 {
             let delta = &prompt_ids[start_pos..prompt_len - 1];
-            let prefill_min: usize = std::env::var("INKWELL_PREFILL_MIN")
-                .ok()
-                .and_then(|v| v.parse().ok())
-                .unwrap_or(24);
-            let use_chunked =
-                std::env::var_os("INKWELL_NO_PREFILL").is_none() && delta.len() >= prefill_min;
-            if use_chunked {
-                let _ = self.runner.prefill_chunked(delta, pos);
-                pos += delta.len() as i64;
-            } else {
-                for &tid in delta {
-                    self.runner.step_prompt_state(tid, pos);
-                    pos += 1;
-                }
+            self.prefill(delta, pos, cancel)?;
+            if cancel.load(Ordering::Relaxed) {
+                // Prefill stopped part-way: report what was done and never decode.
+                let mut stats = empty_stats(prompt_len);
+                stats.prefill_ms = t_prefill.elapsed().as_secs_f64() * 1e3;
+                stats.prefilled_tokens = self.cached_ids.len().saturating_sub(start_pos);
+                return Ok(stats);
             }
-            self.cached_ids.extend_from_slice(delta);
+            pos += i64::try_from(delta.len()).map_err(|_| "prompt too long".to_owned())?;
             self.runner.clear_step_cache();
         }
         let prefill_ms = t_prefill.elapsed().as_secs_f64() * 1e3;
@@ -346,7 +378,7 @@ impl Engine {
         let seed = params.seed.unwrap_or_else(|| {
             SystemTime::now()
                 .duration_since(UNIX_EPOCH)
-                .map_or(42, |d| d.as_nanos() as u64)
+                .map_or(42, |d| u64::try_from(d.as_nanos()).unwrap_or(u64::MAX))
         });
         let mut rng = Rng::new(seed);
         let sampler = Sampler {
@@ -357,11 +389,16 @@ impl Engine {
         };
         let penalties = Penalties {
             repeat: params.repeat_penalty,
-            frequency: 0.0,
-            presence: 0.0,
+            frequency: params.frequency_penalty,
+            presence: params.presence_penalty,
             last_n: 64,
         };
-        let fast_greedy = params.temperature == 0.0 && (params.repeat_penalty - 1.0).abs() < 1e-6;
+        // Penalties only reorder the distribution, so they are free to skip when
+        // they are all at their disabled values.
+        let no_penalties = (params.repeat_penalty - 1.0).abs() < 1e-6
+            && params.frequency_penalty == 0.0
+            && params.presence_penalty == 0.0;
+        let fast_greedy = params.temperature == 0.0 && no_penalties;
         let mut parser = InklingStreamParser::from_ids(self.special);
         let eos_id = self.special.eos_id;
         let eot_id = self.special.eot_id;
@@ -369,6 +406,7 @@ impl Engine {
         let mut content_dec = Utf8StreamDecoder::default();
         let mut reasoning_dec = Utf8StreamDecoder::default();
         let mut recent: Vec<u32> = Vec::with_capacity(max_gen.min(256));
+        let mut tok_bytes: Vec<u8> = Vec::with_capacity(32);
         let mut content_tail = String::new();
         let max_stop_len = params.stop.iter().map(String::len).max().unwrap_or(0);
 
@@ -381,6 +419,13 @@ impl Engine {
         let mut cut_mid_stream = false;
 
         for _ in 0..max_gen {
+            // Per-decode-step cancellation: a hung-up client burns at most one
+            // more token before the engine wins back its GPU time.
+            if cancel.load(Ordering::Relaxed) {
+                finish_reason = "stop";
+                cut_mid_stream = true;
+                break;
+            }
             let next_id = if fast_greedy {
                 self.runner.step_id(cur_id, pos)
             } else {
@@ -407,15 +452,14 @@ impl Engine {
                     finish_reason = "stop";
                     break;
                 }
-                TokenAction::Skip => continue,
+                TokenAction::Skip => {}
                 TokenAction::Emit(channel) => {
-                    let bytes = self
-                        .tokenizer
-                        .decode_bytes(next_id)
+                    self.tokenizer
+                        .decode_bytes_into(next_id, &mut tok_bytes)
                         .map_err(|e| format!("decode error: {e}"))?;
                     let text = match channel {
-                        StreamChannel::Content => content_dec.push(&bytes),
-                        StreamChannel::Reasoning => reasoning_dec.push(&bytes),
+                        StreamChannel::Content => content_dec.push(&tok_bytes),
+                        StreamChannel::Reasoning => reasoning_dec.push(&tok_bytes),
                     };
                     if text.is_empty() {
                         continue;
@@ -474,6 +518,58 @@ impl Engine {
             decode_ms,
             finish_reason,
         })
+    }
+
+    /// Write `delta` into the runner's KV + conv state starting at `pos`.
+    ///
+    /// `cached_ids` only gains the tokens the runner actually accepted, so a
+    /// cancelled prefill never leaves the engine claiming state it does not have.
+    /// The batched prefill's last-row logits belong to the token before the decode
+    /// seed and are never sampled, so only the state write matters.
+    fn prefill(&mut self, delta: &[u32], pos: i64, cancel: &AtomicBool) -> Result<(), String> {
+        if delta.is_empty() {
+            return Ok(());
+        }
+        let len = i64::try_from(delta.len()).map_err(|_| "prompt too long".to_owned())?;
+        let end = pos
+            .checked_add(len)
+            .ok_or_else(|| "context position overflow".to_owned())?;
+        let max_ctx = i64::try_from(self.max_ctx).map_err(|_| "max_ctx overflow".to_owned())?;
+        // `Runner::prefill_chunked` asserts (rather than returns) on a span that
+        // would index past the KV arenas, so reject it here as a client error.
+        if end > max_ctx {
+            return Err(format!("prompt length ({end}) exceeds max_ctx ({max_ctx})"));
+        }
+
+        if self.prefill_batched && delta.len() >= self.prefill_min {
+            self.runner.prefill_chunked(delta, pos);
+            self.cached_ids.extend_from_slice(delta);
+            return Ok(());
+        }
+
+        let mut done = 0usize;
+        for &tid in delta {
+            if cancel.load(Ordering::Relaxed) {
+                break;
+            }
+            let at = pos + i64::try_from(done).map_err(|_| "prompt too long".to_owned())?;
+            self.runner.step_prompt_state(tid, at);
+            done += 1;
+        }
+        self.cached_ids.extend_from_slice(&delta[..done]);
+        Ok(())
+    }
+}
+
+/// Zeroed stats for a request that produced nothing (cancelled before decode).
+fn empty_stats(prompt_len: usize) -> GenStats {
+    GenStats {
+        prompt_tokens: prompt_len,
+        prefilled_tokens: 0,
+        completion_tokens: 0,
+        prefill_ms: 0.0,
+        decode_ms: 0.0,
+        finish_reason: "stop",
     }
 }
 

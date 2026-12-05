@@ -53,6 +53,12 @@ pub struct ServeOpts {
 
 static REQ_SEQ: AtomicU64 = AtomicU64::new(1);
 
+/// Requests queued behind the single inference worker.
+const MAX_PENDING_JOBS: usize = 64;
+
+/// Concurrent connection cap; extra connections get a retryable 503.
+const MAX_ACTIVE_CONNS: u64 = 256;
+
 fn unix_secs() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -100,7 +106,6 @@ fn engine_error_code(status: u16, message: &str) -> &'static str {
     match status {
         400 if message.contains("exceeds max_ctx") => "context_length_exceeded",
         400 => "invalid_request",
-        503 => "service_unavailable",
         _ => "internal_error",
     }
 }
@@ -118,6 +123,9 @@ fn job_error(message: String) -> JobEvent {
 struct InferJob {
     prompt: PromptInput,
     params: GenParams,
+    /// Flipped by the connection thread as soon as the client is gone, so the
+    /// engine stops prefilling/decoding instead of burning GPU time on a dead socket.
+    cancel: Arc<AtomicBool>,
     reply: Sender<JobEvent>,
 }
 
@@ -160,7 +168,6 @@ pub fn run_server_with_engine(engine: &mut Engine, opts: &ServeOpts) -> Result<(
     #[cfg(unix)]
     let prev_sig = install_sigint_handler();
 
-    const MAX_PENDING_JOBS: usize = 64;
     let (job_tx, job_rx) = mpsc::sync_channel::<InferJob>(MAX_PENDING_JOBS);
     let info = Arc::new(ServerInfo {
         model_id: model_id.clone(),
@@ -176,7 +183,6 @@ pub fn run_server_with_engine(engine: &mut Engine, opts: &ServeOpts) -> Result<(
         while !STOP_SERVER.load(Ordering::Relaxed) {
             match listener.accept() {
                 Ok((mut stream, _)) => {
-                    const MAX_ACTIVE_CONNS: u64 = 256;
                     // Linux does not inherit O_NONBLOCK from the listener; be explicit.
                     let _ = stream.set_nonblocking(false);
                     let prev = accept_info.active_conns.fetch_add(1, Ordering::Relaxed);
@@ -229,8 +235,10 @@ pub fn run_server_with_engine(engine: &mut Engine, opts: &ServeOpts) -> Result<(
                     PromptInput::Raw(s) => engine.tokenizer().encode(s),
                 };
                 let reply = job.reply;
-                match engine.generate(&ids, &job.params, |chunk| {
+                let cancel = Arc::clone(&job.cancel);
+                match engine.generate(&ids, &job.params, &cancel, |chunk| {
                     !STOP_SERVER.load(Ordering::Relaxed)
+                        && !cancel.load(Ordering::Relaxed)
                         && reply.send(JobEvent::Chunk(chunk)).is_ok()
                 }) {
                     Ok(stats) => {
@@ -241,7 +249,7 @@ pub fn run_server_with_engine(engine: &mut Engine, opts: &ServeOpts) -> Result<(
                     }
                 }
             }
-            Err(mpsc::RecvTimeoutError::Timeout) => continue,
+            Err(mpsc::RecvTimeoutError::Timeout) => {}
             Err(mpsc::RecvTimeoutError::Disconnected) => break,
         }
     }
@@ -448,20 +456,55 @@ fn read_request(stream: &mut TcpStream) -> Result<HttpRequest, String> {
     Ok(HttpRequest { method, path, body })
 }
 
+/// Headers every response carries, so browser clients and `curl` agree.
+const CORS: &str = "Access-Control-Allow-Origin: *\r\nAccess-Control-Allow-Headers: *\r\nAccess-Control-Allow-Methods: GET, POST, OPTIONS\r\n";
+
+/// Write the status line plus CORS / connection headers and any route-specific
+/// `extra` headers. `503` responses always advertise a retry delay.
+fn write_head(
+    stream: &mut TcpStream,
+    status: u16,
+    reason: &str,
+    extra: &str,
+) -> Result<(), String> {
+    let retry = if status == 503 {
+        "Retry-After: 1\r\n"
+    } else {
+        ""
+    };
+    let head = format!("HTTP/1.1 {status} {reason}\r\n{extra}{retry}{CORS}Connection: close\r\n\r\n");
+    stream
+        .write_all(head.as_bytes())
+        .map_err(|e| e.to_string())
+}
+
 fn write_json(
     stream: &mut TcpStream,
     status: u16,
     reason: &str,
     val: &Value,
 ) -> Result<(), String> {
+    write_json_with_headers(stream, status, reason, val, "")
+}
+
+/// JSON response body plus route-specific headers (e.g. `Allow` on a 405).
+fn write_json_with_headers(
+    stream: &mut TcpStream,
+    status: u16,
+    reason: &str,
+    val: &Value,
+    headers: &str,
+) -> Result<(), String> {
     let payload = serde_json::to_vec(val).map_err(|e| e.to_string())?;
-    let header = format!(
-        "HTTP/1.1 {status} {reason}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Allow-Headers: *\r\nAccess-Control-Allow-Methods: GET, POST, OPTIONS\r\nConnection: close\r\n\r\n",
-        payload.len()
-    );
-    stream
-        .write_all(header.as_bytes())
-        .map_err(|e| e.to_string())?;
+    write_head(
+        stream,
+        status,
+        reason,
+        &format!(
+            "{headers}Content-Type: application/json\r\nContent-Length: {}\r\n",
+            payload.len()
+        ),
+    )?;
     stream.write_all(&payload).map_err(|e| e.to_string())?;
     stream.flush().map_err(|e| e.to_string())
 }
@@ -469,7 +512,7 @@ fn write_json(
 /// `error.type` that matches the HTTP status class.
 fn error_type(status: u16) -> &'static str {
     match status {
-        400 | 422 => "invalid_request_error",
+        400 | 405 => "invalid_request_error",
         404 => "not_found_error",
         _ => "server_error",
     }
@@ -490,8 +533,10 @@ fn error_payload(status: u16, code: &str, message: &str) -> Value {
 fn reason_phrase(status: u16) -> &'static str {
     match status {
         200 => "OK",
+        204 => "No Content",
         400 => "Bad Request",
         404 => "Not Found",
+        405 => "Method Not Allowed",
         503 => "Service Unavailable",
         _ => "Internal Server Error",
     }
@@ -504,32 +549,60 @@ fn write_error(
     code: &str,
     message: &str,
 ) -> Result<(), String> {
-    write_json(
+    write_error_with_headers(stream, status, code, message, "")
+}
+
+/// Write an OpenAI-style error response plus route-specific headers (e.g. `Allow`).
+fn write_error_with_headers(
+    stream: &mut TcpStream,
+    status: u16,
+    code: &str,
+    message: &str,
+    headers: &str,
+) -> Result<(), String> {
+    write_json_with_headers(
         stream,
         status,
         reason_phrase(status),
         &error_payload(status, code, message),
+        headers,
     )
 }
 
+/// Answers an `OPTIONS` preflight for a known route.
+fn write_no_content(stream: &mut TcpStream) -> Result<(), String> {
+    write_head(stream, 204, "No Content", "")
+}
+
 fn write_sse_headers(stream: &mut TcpStream) -> Result<(), String> {
-    let header = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Allow-Headers: *\r\nAccess-Control-Allow-Methods: GET, POST, OPTIONS\r\nConnection: close\r\n\r\n";
-    stream
-        .write_all(header.as_bytes())
-        .map_err(|e| e.to_string())?;
+    write_head(
+        stream,
+        200,
+        "OK",
+        "Content-Type: text/event-stream\r\nCache-Control: no-cache\r\n",
+    )?;
     stream.flush().map_err(|e| e.to_string())
 }
 
 /// SSE writer that reuses one buffer instead of building a `String` per token.
 struct SseStream {
     buf: Vec<u8>,
+    /// Set as soon as a write fails: the peer is gone, so stop generating.
+    cancel: Arc<AtomicBool>,
 }
 
 impl SseStream {
-    fn new() -> Self {
+    fn new(cancel: Arc<AtomicBool>) -> Self {
         Self {
             buf: Vec::with_capacity(512),
+            cancel,
         }
+    }
+
+    /// Record that the client vanished and report the write as failed.
+    fn gone(&self) -> bool {
+        self.cancel.store(true, Ordering::Relaxed);
+        false
     }
 
     /// Write one `data: <json>\n\n` event. Returns `false` on a dead socket.
@@ -537,24 +610,59 @@ impl SseStream {
         self.buf.clear();
         self.buf.extend_from_slice(b"data: ");
         if serde_json::to_writer(&mut self.buf, val).is_err() {
-            return false;
+            return self.gone();
         }
         self.buf.extend_from_slice(b"\n\n");
-        stream
+        if stream
             .write_all(&self.buf)
             .and_then(|()| stream.flush())
             .is_ok()
+        {
+            return true;
+        }
+        self.gone()
     }
 
     /// Write the terminal `data: [DONE]` sentinel.
     fn done(&mut self, stream: &mut TcpStream) -> bool {
         self.buf.clear();
         self.buf.extend_from_slice(b"data: [DONE]\n\n");
-        stream
+        if stream
             .write_all(&self.buf)
             .and_then(|()| stream.flush())
             .is_ok()
+        {
+            return true;
+        }
+        self.gone()
     }
+}
+
+/// Methods a known route accepts, or `None` when the path is unknown.
+/// `OPTIONS` is accepted everywhere a route exists so CORS preflights succeed.
+fn allowed_methods(path: &str) -> Option<&'static str> {
+    match path {
+        "/health" | "/v1/models" => Some("GET"),
+        "/v1/chat/completions" | "/v1/completions" => Some("POST"),
+        p if model_id_from_path(p).is_some() => Some("GET"),
+        _ => None,
+    }
+}
+
+/// `{id}` from `/v1/models/{id}`, rejecting empty ids and deeper paths.
+fn model_id_from_path(path: &str) -> Option<&str> {
+    let id = path.strip_prefix("/v1/models/")?;
+    (!id.is_empty() && !id.contains('/')).then_some(id)
+}
+
+/// A single `model` object, shaped for both `/v1/models` and `/v1/models/{id}`.
+fn model_object(state: &ServerInfo) -> Value {
+    json!({
+        "id": state.model_id,
+        "object": "model",
+        "created": state.created,
+        "owned_by": "inkwell",
+    })
 }
 
 fn handle_conn(mut stream: TcpStream, state: &ServerInfo) -> Result<(), String> {
@@ -562,47 +670,84 @@ fn handle_conn(mut stream: TcpStream, state: &ServerInfo) -> Result<(), String> 
         Ok(req) => req,
         Err(e) => return write_error(&mut stream, 400, "invalid_request", &e),
     };
+    handle_request(&req, &mut stream, state)
+}
+
+/// Route one parsed request. Separated from [`handle_conn`] so the method/path
+/// matrix is testable without a socket read.
+fn handle_request(
+    req: &HttpRequest,
+    stream: &mut TcpStream,
+    state: &ServerInfo,
+) -> Result<(), String> {
     if req.method == "OPTIONS" {
-        let resp = "HTTP/1.1 204 No Content\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Allow-Headers: *\r\nAccess-Control-Allow-Methods: GET, POST, OPTIONS\r\nConnection: close\r\n\r\n";
-        stream
-            .write_all(resp.as_bytes())
-            .map_err(|e| e.to_string())?;
-        return Ok(());
+        // Only real routes answer a preflight; an unknown path stays a 404 so a
+        // client cannot mistake a typo'd endpoint for a working one.
+        return match allowed_methods(&req.path) {
+            Some(_) => write_no_content(stream),
+            None => write_error(
+                stream,
+                404,
+                "unknown_endpoint",
+                &format!("unknown endpoint: OPTIONS {}", req.path),
+            ),
+        };
     }
 
     match (req.method.as_str(), req.path.as_str()) {
         ("GET", "/health") => write_json(
-            &mut stream,
+            stream,
             200,
             "OK",
             &json!({
                 "status": "ok",
                 "model": state.model_id,
                 "max_ctx": state.max_ctx,
+                "active_conns": state.active_conns.load(Ordering::Relaxed),
             }),
         ),
         ("GET", "/v1/models") => write_json(
-            &mut stream,
+            stream,
             200,
             "OK",
             &json!({
                 "object": "list",
-                "data": [{
-                    "id": state.model_id,
-                    "object": "model",
-                    "created": state.created,
-                    "owned_by": "inkwell",
-                }],
+                "data": [model_object(state)],
             }),
         ),
-        ("POST", "/v1/chat/completions") => handle_chat(&mut stream, &req.body, state),
-        ("POST", "/v1/completions") => handle_completions(&mut stream, &req.body, state),
-        _ => write_error(
-            &mut stream,
-            404,
-            "unknown_endpoint",
-            &format!("unknown endpoint: {} {}", req.method, req.path),
-        ),
+        ("GET", path) if model_id_from_path(path).is_some() => {
+            let id = model_id_from_path(path).unwrap_or_default();
+            if id == state.model_id {
+                write_json(stream, 200, "OK", &model_object(state))
+            } else {
+                write_error(
+                    stream,
+                    404,
+                    "model_not_found",
+                    &format!("model '{id}' not found; this server serves '{}'", state.model_id),
+                )
+            }
+        }
+        ("POST", "/v1/chat/completions") => handle_chat(stream, &req.body, state),
+        ("POST", "/v1/completions") => handle_completions(stream, &req.body, state),
+        _ => match allowed_methods(&req.path) {
+            Some(allow) => write_error_with_headers(
+                stream,
+                405,
+                "method_not_allowed",
+                &format!(
+                    "method {} is not allowed for {}; use {}",
+                    req.method, req.path, allow
+                ),
+                &format!("Allow: {allow}, OPTIONS\r\n"),
+            ),
+            None => write_error(
+                stream,
+                404,
+                "unknown_endpoint",
+                &format!("unknown endpoint: {} {}", req.method, req.path),
+            ),
+        },
     }
 }
 
@@ -621,11 +766,19 @@ struct StreamOptions {
     include_usage: bool,
 }
 
-#[derive(Deserialize)]
-struct ChatRequest {
-    #[serde(default)]
-    model: Option<String>,
-    messages: Vec<ApiMessage>,
+/// Which framing the prompt uses; also selects the matching engine output parser.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PromptKind {
+    /// Chat template prompt: parse Inkling-2 thinking/text framing.
+    Chat,
+    /// Raw completion prompt: everything is visible text.
+    Raw,
+}
+
+/// Sampling knobs shared by both completion endpoints. One definition keeps the
+/// two request types from drifting apart.
+#[derive(Debug, Deserialize)]
+struct SamplingParams {
     #[serde(default)]
     temperature: Option<f32>,
     #[serde(default)]
@@ -637,7 +790,68 @@ struct ChatRequest {
     #[serde(default)]
     repeat_penalty: Option<f32>,
     #[serde(default)]
+    presence_penalty: Option<f32>,
+    #[serde(default)]
+    frequency_penalty: Option<f32>,
+    #[serde(default)]
     max_tokens: Option<usize>,
+    #[serde(default)]
+    stop: Option<Value>,
+    #[serde(default)]
+    seed: Option<u64>,
+    #[serde(default)]
+    n: Option<usize>,
+    #[serde(default)]
+    tools: Option<Value>,
+}
+
+impl SamplingParams {
+    /// Reject request options this server would otherwise silently ignore: a
+    /// silent ignore looks like a working feature that produces wrong output.
+    fn validate(&self) -> Result<(), String> {
+        if let Some(n) = self.n {
+            if n != 1 {
+                return Err(format!(
+                    "n={n} is not supported: this server returns exactly one choice per request"
+                ));
+            }
+        }
+        if let Some(tools) = &self.tools {
+            let unsupported = match tools {
+                Value::Null => false,
+                Value::Array(defs) => !defs.is_empty(),
+                _ => true,
+            };
+            if unsupported {
+                return Err("tools / function calling is not supported by this server".to_owned());
+            }
+        }
+        Ok(())
+    }
+
+    /// Build engine parameters from an already validated request.
+    fn to_gen(&self, kind: PromptKind, max_tokens: usize) -> Result<GenParams, String> {
+        Ok(GenParams {
+            max_tokens,
+            temperature: self.temperature.unwrap_or(0.0),
+            top_p: self.top_p.unwrap_or(0.95),
+            top_k: self.top_k.unwrap_or(40),
+            min_p: self.min_p.unwrap_or(0.05),
+            repeat_penalty: self.repeat_penalty.unwrap_or(1.0),
+            presence_penalty: self.presence_penalty.unwrap_or(0.0),
+            frequency_penalty: self.frequency_penalty.unwrap_or(0.0),
+            seed: self.seed,
+            stop: parse_stop(self.stop.as_ref())?,
+            chat_mode: kind == PromptKind::Chat,
+        })
+    }
+}
+
+#[derive(Deserialize)]
+struct ChatRequest {
+    #[serde(default)]
+    model: Option<String>,
+    messages: Vec<ApiMessage>,
     #[serde(default)]
     max_completion_tokens: Option<usize>,
     #[serde(default)]
@@ -645,11 +859,9 @@ struct ChatRequest {
     #[serde(default)]
     stream_options: Option<StreamOptions>,
     #[serde(default)]
-    stop: Option<Value>,
-    #[serde(default)]
-    seed: Option<u64>,
-    #[serde(default)]
     reasoning_effort: Option<String>,
+    #[serde(flatten)]
+    sampling: SamplingParams,
 }
 
 #[derive(Deserialize)]
@@ -658,23 +870,9 @@ struct CompletionRequest {
     model: Option<String>,
     prompt: Value,
     #[serde(default)]
-    temperature: Option<f32>,
-    #[serde(default)]
-    top_p: Option<f32>,
-    #[serde(default)]
-    top_k: Option<usize>,
-    #[serde(default)]
-    min_p: Option<f32>,
-    #[serde(default)]
-    repeat_penalty: Option<f32>,
-    #[serde(default)]
-    max_tokens: Option<usize>,
-    #[serde(default)]
     stream: bool,
-    #[serde(default)]
-    stop: Option<Value>,
-    #[serde(default)]
-    seed: Option<u64>,
+    #[serde(flatten)]
+    sampling: SamplingParams,
 }
 
 #[derive(Debug, Clone, Copy, Serialize)]
@@ -718,12 +916,12 @@ fn extract_content_text(v: &Value) -> Result<String, String> {
 }
 
 /// Roles the Inkling chat template understands. Validated up front so a bad
-/// request never reaches the engine.
+/// request never reaches the engine; the token table itself lives in
+/// [`ChatMessage::role_token`] so server and renderer cannot disagree.
 fn validate_chat_roles(messages: &[ApiMessage]) -> Result<(), String> {
     for (i, m) in messages.iter().enumerate() {
-        match m.role.as_str() {
-            "system" | "developer" | "user" | "assistant" | "tool" => {}
-            other => return Err(format!("messages[{i}]: unsupported message role: {other}")),
+        if ChatMessage::role_token(&m.role).is_none() {
+            return Err(format!("messages[{i}]: unsupported message role: {}", m.role));
         }
     }
     Ok(())
@@ -790,16 +988,65 @@ fn collect_reply(
     ))
 }
 
-fn parse_stop(v: Option<&Value>) -> Vec<String> {
+/// The API caps `stop` at four sequences.
+const MAX_STOP_SEQUENCES: usize = 4;
+
+/// JSON type name for a validation message.
+fn json_type_name(v: &Value) -> &'static str {
     match v {
-        Some(Value::String(s)) => vec![s.clone()],
-        Some(Value::Array(arr)) => arr
-            .iter()
-            .filter_map(Value::as_str)
-            .map(ToOwned::to_owned)
-            .collect(),
-        _ => Vec::new(),
+        Value::Null => "null",
+        Value::Bool(_) => "a boolean",
+        Value::Number(_) => "a number",
+        Value::String(_) => "a string",
+        Value::Array(_) => "an array",
+        Value::Object(_) => "an object",
     }
+}
+
+/// Validate and collect `stop` (a string or an array of up to four strings).
+///
+/// A non-string entry used to be dropped silently, which made the answer run
+/// past a stop sequence the client thought it had set.
+fn parse_stop(v: Option<&Value>) -> Result<Vec<String>, String> {
+    let Some(v) = v else { return Ok(Vec::new()) };
+    match v {
+        Value::Null => Ok(Vec::new()),
+        Value::String(s) => Ok(vec![s.clone()]),
+        Value::Array(arr) => {
+            if arr.len() > MAX_STOP_SEQUENCES {
+                return Err(format!(
+                    "stop accepts at most {MAX_STOP_SEQUENCES} sequences, got {}",
+                    arr.len()
+                ));
+            }
+            arr.iter()
+                .enumerate()
+                .map(|(i, entry)| match entry {
+                    Value::String(s) => Ok(s.clone()),
+                    other => Err(format!(
+                        "stop[{i}] must be a string, got {}",
+                        json_type_name(other)
+                    )),
+                })
+                .collect()
+        }
+        other => Err(format!(
+            "stop must be a string or an array of strings, got {}",
+            json_type_name(other)
+        )),
+    }
+}
+
+/// One request summary line, shared by both completion routes.
+fn log_stats(route: &str, stats: &GenStats) {
+    eprintln!(
+        "{route} prompt={} ({:.1} tok/s) gen={} ({:.1} tok/s) finish={}",
+        stats.prefilled_tokens,
+        stats.prefill_tps(),
+        stats.completion_tokens,
+        stats.decode_tps(),
+        stats.finish_reason
+    );
 }
 
 fn handle_chat(stream: &mut TcpStream, body: &[u8], state: &ServerInfo) -> Result<(), String> {
@@ -830,6 +1077,9 @@ fn handle_chat(stream: &mut TcpStream, body: &[u8], state: &ServerInfo) -> Resul
     if let Err(e) = validate_chat_roles(&req.messages) {
         return write_error(stream, 400, "invalid_request", &e);
     }
+    if let Err(e) = req.sampling.validate() {
+        return write_error(stream, 400, "invalid_request", &e);
+    }
     let mut msgs = Vec::with_capacity(req.messages.len());
     for m in &req.messages {
         let content = match extract_content_text(&m.content) {
@@ -843,19 +1093,13 @@ fn handle_chat(stream: &mut TcpStream, body: &[u8], state: &ServerInfo) -> Resul
         });
     }
 
-    let params = GenParams {
-        max_tokens: req
-            .max_completion_tokens
-            .or(req.max_tokens)
-            .unwrap_or(DEFAULT_MAX_TOKENS),
-        temperature: req.temperature.unwrap_or(0.0),
-        top_p: req.top_p.unwrap_or(0.95),
-        top_k: req.top_k.unwrap_or(40),
-        min_p: req.min_p.unwrap_or(0.05),
-        repeat_penalty: req.repeat_penalty.unwrap_or(1.0),
-        seed: req.seed,
-        stop: parse_stop(req.stop.as_ref()),
-        chat_mode: true,
+    let max_tokens = req
+        .max_completion_tokens
+        .or(req.sampling.max_tokens)
+        .unwrap_or(DEFAULT_MAX_TOKENS);
+    let params = match req.sampling.to_gen(PromptKind::Chat, max_tokens) {
+        Ok(p) => p,
+        Err(e) => return write_error(stream, 400, "invalid_request", &e),
     };
 
     let model_name = state.model_id.clone();
@@ -864,6 +1108,7 @@ fn handle_chat(stream: &mut TcpStream, body: &[u8], state: &ServerInfo) -> Resul
     let wants_stream = req.stream;
     let include_usage = req.stream_options.as_ref().is_some_and(|o| o.include_usage);
 
+    let cancel = Arc::new(AtomicBool::new(false));
     let (ev_tx, ev_rx) = mpsc::channel();
     if state
         .jobs
@@ -873,6 +1118,7 @@ fn handle_chat(stream: &mut TcpStream, body: &[u8], state: &ServerInfo) -> Resul
                 effort,
             },
             params,
+            cancel: Arc::clone(&cancel),
             reply: ev_tx,
         })
         .is_err()
@@ -887,9 +1133,10 @@ fn handle_chat(stream: &mut TcpStream, body: &[u8], state: &ServerInfo) -> Resul
 
     if wants_stream {
         if write_sse_headers(stream).is_err() {
+            cancel.store(true, Ordering::Relaxed);
             return Ok(());
         }
-        let mut sse = SseStream::new();
+        let mut sse = SseStream::new(cancel);
         let init_chunk = chat_chunk(
             &id,
             created,
@@ -936,14 +1183,7 @@ fn handle_chat(stream: &mut TcpStream, body: &[u8], state: &ServerInfo) -> Resul
                         }
                     }
                     let _ = sse.done(stream);
-                    eprintln!(
-                        "POST /v1/chat/completions stream=true prompt={} ({:.1} tok/s) gen={} ({:.1} tok/s) finish={}",
-                        stats.prefilled_tokens,
-                        stats.prefill_tps(),
-                        stats.completion_tokens,
-                        stats.decode_tps(),
-                        stats.finish_reason
-                    );
+                    log_stats("POST /v1/chat/completions stream=true", &stats);
                     return Ok(());
                 }
                 JobEvent::Err {
@@ -972,14 +1212,7 @@ fn handle_chat(stream: &mut TcpStream, body: &[u8], state: &ServerInfo) -> Resul
         message["reasoning_content"] = Value::String(reasoning);
     }
 
-    eprintln!(
-        "POST /v1/chat/completions stream=false prompt={} ({:.1} tok/s) gen={} ({:.1} tok/s) finish={}",
-        stats.prefilled_tokens,
-        stats.prefill_tps(),
-        stats.completion_tokens,
-        stats.decode_tps(),
-        stats.finish_reason
-    );
+    log_stats("POST /v1/chat/completions stream=false", &stats);
 
     write_json(
         stream,
@@ -1022,17 +1255,16 @@ fn handle_completions(
     if let Err(e) = validate_model(req.model.as_deref(), &state.model_id) {
         return write_error(stream, 404, "model_not_found", &e);
     }
+    if let Err(e) = req.sampling.validate() {
+        return write_error(stream, 400, "invalid_request", &e);
+    }
 
-    let params = GenParams {
-        max_tokens: req.max_tokens.unwrap_or(DEFAULT_MAX_TOKENS),
-        temperature: req.temperature.unwrap_or(0.0),
-        top_p: req.top_p.unwrap_or(0.95),
-        top_k: req.top_k.unwrap_or(40),
-        min_p: req.min_p.unwrap_or(0.05),
-        repeat_penalty: req.repeat_penalty.unwrap_or(1.0),
-        seed: req.seed,
-        stop: parse_stop(req.stop.as_ref()),
-        chat_mode: false,
+    let params = match req
+        .sampling
+        .to_gen(PromptKind::Raw, req.sampling.max_tokens.unwrap_or(DEFAULT_MAX_TOKENS))
+    {
+        Ok(p) => p,
+        Err(e) => return write_error(stream, 400, "invalid_request", &e),
     };
 
     let model_name = state.model_id.clone();
@@ -1040,12 +1272,14 @@ fn handle_completions(
     let created = unix_secs();
     let wants_stream = req.stream;
 
+    let cancel = Arc::new(AtomicBool::new(false));
     let (ev_tx, ev_rx) = mpsc::channel();
     if state
         .jobs
         .try_send(InferJob {
             prompt: PromptInput::Raw(prompt_text),
             params,
+            cancel: Arc::clone(&cancel),
             reply: ev_tx,
         })
         .is_err()
@@ -1060,9 +1294,10 @@ fn handle_completions(
 
     if wants_stream {
         if write_sse_headers(stream).is_err() {
+            cancel.store(true, Ordering::Relaxed);
             return Ok(());
         }
-        let mut sse = SseStream::new();
+        let mut sse = SseStream::new(cancel);
         for ev in ev_rx {
             match ev {
                 JobEvent::Chunk(GenChunk::Content(s)) => {
@@ -1096,6 +1331,7 @@ fn handle_completions(
                     });
                     let _ = sse.event(stream, &payload);
                     let _ = sse.done(stream);
+                    log_stats("POST /v1/completions stream=true", &stats);
                     return Ok(());
                 }
                 JobEvent::Err {
@@ -1115,6 +1351,7 @@ fn handle_completions(
         Ok(reply) => reply,
         Err((status, code, message)) => return write_error(stream, status, code, &message),
     };
+    log_stats("POST /v1/completions stream=false", &stats);
 
     write_json(
         stream,
@@ -1246,8 +1483,15 @@ mod tests {
         assert!(err.contains("missing ':'"), "unexpected error: {err}");
     }
 
-    /// Drive one handler against a real socket pair and parse its HTTP response.
-    fn capture_response(write: impl FnOnce(&mut TcpStream) -> Result<(), String>) -> (u16, Value) {
+    /// A response captured from a handler driven against a real socket pair.
+    struct RawResponse {
+        status: u16,
+        head: String,
+        body: String,
+    }
+
+    /// Drive one handler against a real socket pair and read its whole response.
+    fn capture(write: impl FnOnce(&mut TcpStream) -> Result<(), String>) -> RawResponse {
         let listener = TcpListener::bind("127.0.0.1:0").expect("bind test listener");
         let addr = listener.local_addr().expect("test listener addr");
         let mut client = TcpStream::connect(addr).expect("connect test client");
@@ -1263,7 +1507,32 @@ mod tests {
             .nth(1)
             .and_then(|s| s.parse::<u16>().ok())
             .expect("status code");
-        (status, serde_json::from_str(body).expect("json body"))
+        RawResponse {
+            status,
+            head: head.to_owned(),
+            body: body.to_owned(),
+        }
+    }
+
+    /// Same as [`capture`] for responses that carry a JSON body.
+    fn capture_response(write: impl FnOnce(&mut TcpStream) -> Result<(), String>) -> (u16, Value) {
+        let raw = capture(write);
+        (
+            raw.status,
+            serde_json::from_str(&raw.body).expect("json body"),
+        )
+    }
+
+    fn request(method: &str, path: &str, body: &[u8]) -> HttpRequest {
+        HttpRequest {
+            method: method.to_owned(),
+            path: path.to_owned(),
+            body: body.to_vec(),
+        }
+    }
+
+    fn route(req: &HttpRequest, state: &ServerInfo) -> RawResponse {
+        capture(|s| handle_request(req, s, state))
     }
 
     fn test_state() -> (ServerInfo, mpsc::Receiver<InferJob>) {
@@ -1388,5 +1657,185 @@ mod tests {
             engine_error_code(500, "decode error: bad utf8"),
             "internal_error"
         );
+    }
+
+    #[test]
+    fn parse_stop_accepts_a_string_an_array_or_nothing() {
+        assert_eq!(parse_stop(None).expect("no stop"), Vec::<String>::new());
+        assert_eq!(
+            parse_stop(Some(&json!(null))).expect("null stop"),
+            Vec::<String>::new()
+        );
+        assert_eq!(
+            parse_stop(Some(&json!("END"))).expect("string stop"),
+            vec!["END".to_owned()]
+        );
+        assert_eq!(
+            parse_stop(Some(&json!(["a", "b"]))).expect("array stop"),
+            vec!["a".to_owned(), "b".to_owned()]
+        );
+    }
+
+    #[test]
+    fn parse_stop_rejects_non_strings_and_more_than_four_sequences() {
+        let err = parse_stop(Some(&json!(["ok", 7]))).expect_err("non-string entry");
+        assert_eq!(err, "stop[1] must be a string, got a number");
+
+        let err = parse_stop(Some(&json!(5))).expect_err("non-string stop");
+        assert_eq!(
+            err,
+            "stop must be a string or an array of strings, got a number"
+        );
+
+        let err = parse_stop(Some(&json!(["1", "2", "3", "4", "5"]))).expect_err("too many");
+        assert_eq!(err, "stop accepts at most 4 sequences, got 5");
+        assert!(parse_stop(Some(&json!(["1", "2", "3", "4"]))).is_ok());
+    }
+
+    #[test]
+    fn sampling_params_plumb_presence_and_frequency_penalties() {
+        let req: ChatRequest = serde_json::from_str(
+            r#"{"messages":[{"role":"user","content":"hi"}],"presence_penalty":0.5,"frequency_penalty":0.25,"stop":["END"]}"#,
+        )
+        .expect("valid chat request");
+        let params = req.sampling.to_gen(PromptKind::Chat, 16).expect("gen params");
+        assert!((params.presence_penalty - 0.5).abs() < f32::EPSILON);
+        assert!((params.frequency_penalty - 0.25).abs() < f32::EPSILON);
+        assert_eq!(params.stop, vec!["END".to_owned()]);
+        assert!(params.chat_mode);
+        assert_eq!(params.max_tokens, 16);
+
+        // Omitted penalties stay disabled, so greedy decoding is unchanged.
+        let raw: CompletionRequest =
+            serde_json::from_str(r#"{"prompt":"hi"}"#).expect("valid completion request");
+        let params = raw.sampling.to_gen(PromptKind::Raw, 8).expect("gen params");
+        assert_eq!(params.presence_penalty, 0.0);
+        assert_eq!(params.frequency_penalty, 0.0);
+        assert!(!params.chat_mode);
+        assert_eq!(params.max_tokens, 8);
+    }
+
+    #[test]
+    fn handle_chat_rejects_multiple_choices_instead_of_ignoring_n() {
+        let (state, _jobs) = test_state();
+        let body = br#"{"messages":[{"role":"user","content":"hi"}],"n":2}"#;
+        let (status, json) = capture_response(|s| handle_chat(s, body, &state));
+        assert_eq!(status, 400);
+        assert_eq!(json["error"]["code"], json!("invalid_request"));
+        let message = json["error"]["message"].as_str().expect("message text");
+        assert!(message.contains("n=2"), "unexpected message: {message}");
+    }
+
+    #[test]
+    fn handle_chat_rejects_tool_definitions_instead_of_ignoring_them() {
+        let (state, _jobs) = test_state();
+        let body = br#"{"messages":[{"role":"user","content":"hi"}],"tools":[{"type":"function"}]}"#;
+        let (status, json) = capture_response(|s| handle_chat(s, body, &state));
+        assert_eq!(status, 400);
+        assert_eq!(json["error"]["code"], json!("invalid_request"));
+        let message = json["error"]["message"].as_str().expect("message text");
+        assert!(message.contains("tools"), "unexpected message: {message}");
+
+        // A client that sends an empty tool list must not be rejected.
+        let req: ChatRequest = serde_json::from_str(
+            r#"{"messages":[{"role":"user","content":"hi"}],"tools":[]}"#,
+        )
+        .expect("valid chat request");
+        assert!(req.sampling.validate().is_ok());
+    }
+
+    #[test]
+    fn wrong_method_on_a_known_path_is_405_with_allow() {
+        let (state, _jobs) = test_state();
+
+        let resp = route(&request("GET", "/v1/chat/completions", b""), &state);
+        assert_eq!(resp.status, 405);
+        assert!(
+            resp.head.contains("Allow: POST, OPTIONS"),
+            "405 must advertise the allowed methods: {}",
+            resp.head
+        );
+        let body: Value = serde_json::from_str(&resp.body).expect("json body");
+        assert_eq!(body["error"]["code"], json!("method_not_allowed"));
+        assert_eq!(body["error"]["type"], json!("invalid_request_error"));
+
+        let resp = route(&request("POST", "/v1/models", b"{}"), &state);
+        assert_eq!(resp.status, 405);
+        assert!(
+            resp.head.contains("Allow: GET, OPTIONS"),
+            "405 must advertise the allowed methods: {}",
+            resp.head
+        );
+    }
+
+    #[test]
+    fn options_is_204_on_known_routes_and_404_elsewhere() {
+        let (state, _jobs) = test_state();
+
+        let resp = route(&request("OPTIONS", "/health", b""), &state);
+        assert_eq!(resp.status, 204);
+        assert!(resp.head.contains("Access-Control-Allow-Origin: *"));
+
+        let resp = route(&request("OPTIONS", "/v1/models/inkling-test", b""), &state);
+        assert_eq!(resp.status, 204);
+
+        let resp = route(&request("OPTIONS", "/v1/unknown", b""), &state);
+        assert_eq!(resp.status, 404);
+        let body: Value = serde_json::from_str(&resp.body).expect("json body");
+        assert_eq!(body["error"]["code"], json!("unknown_endpoint"));
+    }
+
+    #[test]
+    fn models_by_id_returns_the_model_or_404() {
+        let (state, _jobs) = test_state();
+
+        let resp = route(&request("GET", "/v1/models/inkling-test", b""), &state);
+        assert_eq!(resp.status, 200);
+        let body: Value = serde_json::from_str(&resp.body).expect("json body");
+        assert_eq!(body["id"], json!("inkling-test"));
+        assert_eq!(body["object"], json!("model"));
+        assert_eq!(body["owned_by"], json!("inkwell"));
+
+        let resp = route(&request("GET", "/v1/models/nope", b""), &state);
+        assert_eq!(resp.status, 404);
+        let body: Value = serde_json::from_str(&resp.body).expect("json body");
+        assert_eq!(body["error"]["code"], json!("model_not_found"));
+        assert_eq!(body["error"]["type"], json!("not_found_error"));
+
+        // `/v1/models/` is not a model id, and `/v1/models` is the list route.
+        let resp = route(&request("GET", "/v1/models/", b""), &state);
+        assert_eq!(resp.status, 404);
+        let resp = route(&request("GET", "/v1/models", b""), &state);
+        assert_eq!(resp.status, 200);
+        let body: Value = serde_json::from_str(&resp.body).expect("json body");
+        assert_eq!(body["object"], json!("list"));
+        assert_eq!(body["data"][0]["id"], json!("inkling-test"));
+    }
+
+    #[test]
+    fn health_reports_active_connections() {
+        let (state, _jobs) = test_state();
+        state.active_conns.store(3, Ordering::Relaxed);
+        let resp = route(&request("GET", "/health", b""), &state);
+        assert_eq!(resp.status, 200);
+        let body: Value = serde_json::from_str(&resp.body).expect("json body");
+        assert_eq!(body["status"], json!("ok"));
+        assert_eq!(body["active_conns"], json!(3));
+        assert_eq!(body["max_ctx"], json!(4096));
+    }
+
+    #[test]
+    fn unavailable_responses_tell_the_client_to_retry() {
+        let resp = capture(|s| write_error(s, 503, "service_unavailable", "busy"));
+        assert_eq!(resp.status, 503);
+        assert!(
+            resp.head.contains("Retry-After: 1"),
+            "503 must carry Retry-After: {}",
+            resp.head
+        );
+
+        // No other status advertises a retry delay.
+        let resp = capture(|s| write_error(s, 400, "invalid_request", "bad"));
+        assert!(!resp.head.contains("Retry-After"));
     }
 }

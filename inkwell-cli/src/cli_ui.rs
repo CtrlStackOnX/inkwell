@@ -1,8 +1,9 @@
 //! Terminal UI/UX for `inkwell run` (one-shot) and `inkwell chat` (interactive REPL).
 
 use crate::chat_template::{encode_chat_prompt, parse_effort, ChatMessage};
-use crate::engine::{Engine, GenChunk, GenParams};
+use crate::engine::{Engine, GenChunk, GenParams, GenStats};
 use std::io::{self, BufRead, IsTerminal, Write};
+use std::sync::atomic::AtomicBool;
 
 /// Shared ANSI SGR styling so `main`, `cli_ui`, and `models` agree on colors.
 pub mod ansi {
@@ -47,7 +48,7 @@ pub struct CliRunOpts {
     pub top_k: usize,
     /// Optional system prompt.
     pub system: Option<String>,
-    /// Reasoning effort (`none`, `minimal`, `low`, `medium`, `high`, `max`).
+    /// Reasoning effort (`none`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max`).
     pub effort: String,
     /// One-shot prompt text (`inkwell run`).
     pub prompt: Option<String>,
@@ -257,7 +258,7 @@ fn read_chat_turn(tty_out: bool) -> Result<Option<String>, String> {
                         // arrive immediately (<20ms), treat as multi-line paste continuation.
                         if stdin_has_more(20) {
                             buf.push(b'\n');
-                            let _ = write!(out, "\n");
+                            let _ = writeln!(out);
                             let _ = out.flush();
                             continue;
                         }
@@ -329,16 +330,12 @@ fn read_chat_turn(tty_out: bool) -> Result<Option<String>, String> {
     }
 }
 
-/// One-shot prompt execution with live token streaming.
-pub fn run_oneshot(opts: &CliRunOpts) -> Result<(), String> {
-    let effort = parse_effort(Some(&opts.effort))?;
-    let prompt = opts
-        .prompt
-        .as_deref()
-        .ok_or_else(|| "missing prompt: pass -p \"<prompt>\"".to_owned())?;
-    let tty_out = io::stdout().is_terminal();
+/// Load the model behind the shared `inkwell loading …` banner.
+///
+/// The banner goes to stderr, so it is styled by stderr's tty-ness even when
+/// stdout is redirected to a file.
+fn load_engine(opts: &CliRunOpts) -> Result<Engine, String> {
     let tty_err = io::stderr().is_terminal();
-
     eprintln!(
         "{}inkwell{} loading {} (ctx={})...",
         color(tty_err, BOLD),
@@ -346,7 +343,143 @@ pub fn run_oneshot(opts: &CliRunOpts) -> Result<(), String> {
         opts.model,
         opts.ctx
     );
-    let mut engine = Engine::load(&opts.model, opts.ctx)?;
+    Engine::load(&opts.model, opts.ctx)
+}
+
+/// Streams generation chunks to stdout, owning the `[thinking]` → answer
+/// transition so `run` and `chat` render identical output.
+struct StreamPrinter {
+    /// Style escapes are only emitted on a terminal.
+    tty: bool,
+    /// Newline written before the `[thinking]` banner (chat prints on the same
+    /// line as its prompt, so it needs one).
+    thinking_lead: &'static str,
+    /// One-time prefix (e.g. the chat `inkwell ›` prompt marker).
+    prefix_printed: bool,
+    in_thinking: bool,
+}
+
+impl StreamPrinter {
+    /// Printer bound to stdout, styling only when stdout is a terminal.
+    fn stdout(thinking_lead: &'static str) -> Self {
+        Self {
+            tty: io::stdout().is_terminal(),
+            thinking_lead,
+            prefix_printed: false,
+            in_thinking: false,
+        }
+    }
+
+    /// Emit `prefix` before the first streamed byte; later calls do nothing.
+    fn begin<W: Write>(&mut self, out: &mut W, prefix: &str) {
+        if self.prefix_printed {
+            return;
+        }
+        self.prefix_printed = true;
+        let _ = write!(out, "{prefix}");
+    }
+
+    fn chunk<W: Write>(&mut self, out: &mut W, chunk: &GenChunk) {
+        match chunk {
+            GenChunk::Reasoning(s) => {
+                if !self.in_thinking {
+                    let _ = write!(
+                        out,
+                        "{}{}{}[thinking] ",
+                        self.thinking_lead,
+                        color(self.tty, DIM),
+                        color(self.tty, ITALIC)
+                    );
+                    self.in_thinking = true;
+                }
+                let _ = write!(out, "{s}");
+            }
+            GenChunk::Content(s) => {
+                if self.in_thinking {
+                    let _ = write!(out, "{}\n\n", color(self.tty, RESET));
+                    self.in_thinking = false;
+                }
+                let _ = write!(out, "{s}");
+            }
+        }
+        let _ = out.flush();
+    }
+
+    /// Close a `[thinking]` block left open by the last chunk.
+    fn finish<W: Write>(&mut self, out: &mut W) {
+        if self.in_thinking {
+            let _ = write!(out, "{}", color(self.tty, RESET));
+            self.in_thinking = false;
+        }
+    }
+}
+
+/// Shared `prefill … · decode … · finish=…` throughput line.
+fn format_stats(stats: &GenStats) -> String {
+    let trunc = if stats.finish_reason == "length" {
+        " · truncated (max_tokens)"
+    } else {
+        ""
+    };
+    format!(
+        "prefill {} tok ({:.1} tok/s) · decode {} tok ({:.1} tok/s) · finish={}{trunc}",
+        stats.prefilled_tokens,
+        stats.prefill_tps(),
+        stats.completion_tokens,
+        stats.decode_tps(),
+        stats.finish_reason
+    )
+}
+
+/// Commands shared by both the banner and `/help`.
+const COMMAND_HELP: &str =
+    "/clear  /effort <none|minimal|low|medium|high|xhigh|max>  /temp <f32>  /system <text>  /exit";
+
+/// One slash command from the interactive REPL.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ChatCommand<'a> {
+    /// `/exit`, `/quit`, `/q`
+    Quit,
+    /// `/clear`, `/reset`
+    Clear,
+    /// `/effort <level>` (validated by [`parse_effort`] at the call site)
+    Effort(&'a str),
+    /// `/temp <f32>` (validated at the call site)
+    Temp(&'a str),
+    /// `/system <text>`
+    System(&'a str),
+    /// `/help`
+    Help,
+    /// Unknown command name, without the leading slash.
+    Unknown(&'a str),
+}
+
+/// Parse one REPL line into a [`ChatCommand`], or `None` when the line is a
+/// chat message rather than a slash command.
+fn parse_command(input: &str) -> Option<ChatCommand<'_>> {
+    let cmd = input.strip_prefix('/')?;
+    let (name, arg) = cmd.split_once(' ').map_or((cmd, ""), |(n, a)| (n, a.trim()));
+    Some(match name {
+        "exit" | "quit" | "q" => ChatCommand::Quit,
+        "clear" | "reset" => ChatCommand::Clear,
+        "effort" => ChatCommand::Effort(arg),
+        "temp" => ChatCommand::Temp(arg),
+        "system" => ChatCommand::System(arg),
+        "help" => ChatCommand::Help,
+        other => ChatCommand::Unknown(other),
+    })
+}
+
+/// One-shot prompt execution with live token streaming.
+pub fn run_oneshot(opts: &CliRunOpts) -> Result<(), String> {
+    let effort = parse_effort(Some(&opts.effort))?;
+    let prompt = opts
+        .prompt
+        .as_deref()
+        .ok_or_else(|| "missing prompt: pass -p \"<prompt>\"".to_owned())?;
+    let tty_err = io::stderr().is_terminal();
+
+    let mut engine = load_engine(opts)?;
 
     let ids = if opts.raw {
         engine.tokenizer().encode(prompt)
@@ -376,45 +509,19 @@ pub fn run_oneshot(opts: &CliRunOpts) -> Result<(), String> {
         ..GenParams::default()
     };
 
+    let cancel = AtomicBool::new(false);
     let mut out = io::stdout().lock();
-    let mut in_thinking = false;
-    let stats = engine.generate(&ids, &params, |chunk| {
-        match chunk {
-            GenChunk::Reasoning(s) => {
-                if !in_thinking {
-                    let _ = write!(
-                        out,
-                        "{}{}[thinking] ",
-                        color(tty_out, DIM),
-                        color(tty_out, ITALIC)
-                    );
-                    in_thinking = true;
-                }
-                let _ = write!(out, "{s}");
-            }
-            GenChunk::Content(s) => {
-                if in_thinking {
-                    let _ = write!(out, "{}\n\n", color(tty_out, RESET));
-                    in_thinking = false;
-                }
-                let _ = write!(out, "{s}");
-            }
-        }
-        let _ = out.flush();
+    let mut printer = StreamPrinter::stdout("");
+    let stats = engine.generate(&ids, &params, &cancel, |chunk| {
+        printer.chunk(&mut out, &chunk);
         true
     })?;
-    if in_thinking {
-        let _ = write!(out, "{}", color(tty_out, RESET));
-    }
+    printer.finish(&mut out);
     let _ = writeln!(out);
     eprintln!(
-        "{}prefill {} tok ({:.1} tok/s) · decode {} tok ({:.1} tok/s) · finish={}{}",
+        "{}{}{}",
         color(tty_err, DIM),
-        stats.prefilled_tokens,
-        stats.prefill_tps(),
-        stats.completion_tokens,
-        stats.decode_tps(),
-        stats.finish_reason,
+        format_stats(&stats),
         color(tty_err, RESET)
     );
     Ok(())
@@ -422,16 +529,7 @@ pub fn run_oneshot(opts: &CliRunOpts) -> Result<(), String> {
 
 /// Interactive multi-turn terminal chat REPL (loads model, then runs [`run_chat_with_engine`]).
 pub fn run_chat(opts: &CliRunOpts) -> Result<Engine, String> {
-    // The loading banner goes to stderr, so it must be styled by stderr's tty-ness.
-    let tty_err = io::stderr().is_terminal();
-    eprintln!(
-        "{}inkwell{} loading {} (ctx={})...",
-        color(tty_err, BOLD),
-        color(tty_err, RESET),
-        opts.model,
-        opts.ctx
-    );
-    let mut engine = Engine::load(&opts.model, opts.ctx)?;
+    let mut engine = load_engine(opts)?;
     run_chat_with_engine(&mut engine, opts)?;
     Ok(engine)
 }
@@ -465,8 +563,9 @@ pub fn run_chat_with_engine(engine: &mut Engine, opts: &CliRunOpts) -> Result<()
         color(tty, RESET)
     );
     println!(
-        "{}commands: /clear  /effort <none|low|medium|high>  /temp <f32>  /system <text>  /exit{}\n",
+        "{}commands: {}{}\n",
         color(tty, DIM),
+        COMMAND_HELP,
         color(tty, RESET)
     );
 
@@ -481,20 +580,17 @@ pub fn run_chat_with_engine(engine: &mut Engine, opts: &CliRunOpts) -> Result<()
         if input.is_empty() {
             continue;
         }
-        if let Some(cmd) = input.strip_prefix('/') {
-            let mut parts = cmd.splitn(2, ' ');
-            let name = parts.next().unwrap_or("");
-            let arg = parts.next().map(str::trim).unwrap_or("");
-            match name {
-                "exit" | "quit" | "q" => break,
-                "clear" | "reset" => {
+        if let Some(cmd) = parse_command(input) {
+            match cmd {
+                ChatCommand::Quit => break,
+                ChatCommand::Clear => {
                     history.retain(|m| m.role == "system");
                     println!("{}history cleared.{}\n", color(tty, DIM), color(tty, RESET));
                 }
-                "effort" => match parse_effort(Some(arg)) {
+                ChatCommand::Effort(arg) => match parse_effort(Some(arg)) {
                     Ok(v) => {
                         effort = v;
-                        effort_label = arg.to_owned();
+                        arg.clone_into(&mut effort_label);
                         println!(
                             "{}effort set to {effort_label} ({effort}).{}\n",
                             color(tty, DIM),
@@ -503,7 +599,7 @@ pub fn run_chat_with_engine(engine: &mut Engine, opts: &CliRunOpts) -> Result<()
                     }
                     Err(e) => println!("{}{e}{}\n", color(tty, YELLOW), color(tty, RESET)),
                 },
-                "temp" => match arg.parse::<f32>() {
+                ChatCommand::Temp(arg) => match arg.parse::<f32>() {
                     // Finite range check: NaN and infinities fail `contains`.
                     Ok(v) if (0.0..=2.0).contains(&v) => {
                         temperature = v;
@@ -519,7 +615,7 @@ pub fn run_chat_with_engine(engine: &mut Engine, opts: &CliRunOpts) -> Result<()
                         color(tty, RESET)
                     ),
                 },
-                "system" => {
+                ChatCommand::System(arg) => {
                     history.retain(|m| m.role != "system");
                     if !arg.is_empty() {
                         history.insert(
@@ -533,14 +629,10 @@ pub fn run_chat_with_engine(engine: &mut Engine, opts: &CliRunOpts) -> Result<()
                     }
                     println!("{}system prompt updated.{}\n", color(tty, DIM), color(tty, RESET));
                 }
-                "help" => {
-                    println!(
-                        "{}/clear  /effort <none|low|medium|high>  /temp <f32>  /system <text>  /exit{}\n",
-                        color(tty, DIM),
-                        color(tty, RESET)
-                    );
+                ChatCommand::Help => {
+                    println!("{}{COMMAND_HELP}{}\n", color(tty, DIM), color(tty, RESET));
                 }
-                _ => println!(
+                ChatCommand::Unknown(name) => println!(
                     "{}unknown command: /{name} (try /help){}\n",
                     color(tty, YELLOW),
                     color(tty, RESET)
@@ -564,68 +656,36 @@ pub fn run_chat_with_engine(engine: &mut Engine, opts: &CliRunOpts) -> Result<()
             chat_mode: true,
             ..GenParams::default()
         };
+        let prompt = format!(
+            "{}{}inkwell ›{} ",
+            color(tty, BOLD),
+            color(tty, CYAN),
+            color(tty, RESET)
+        );
 
+        let cancel = AtomicBool::new(false);
         let mut reply = String::new();
         let mut reasoning = String::new();
-        let mut in_thinking = false;
-        let mut printed_prefix = false;
+        let mut printer = StreamPrinter::stdout("\n");
         let mut out = io::stdout().lock();
 
-        match engine.generate(&ids, &params, |chunk| {
-            if !printed_prefix {
-                let _ = write!(
-                    out,
-                    "{}{}inkwell ›{} ",
-                    color(tty, BOLD),
-                    color(tty, CYAN),
-                    color(tty, RESET)
-                );
-                printed_prefix = true;
+        match engine.generate(&ids, &params, &cancel, |chunk| {
+            printer.begin(&mut out, &prompt);
+            match &chunk {
+                GenChunk::Reasoning(s) => reasoning.push_str(s),
+                GenChunk::Content(s) => reply.push_str(s),
             }
-            match chunk {
-                GenChunk::Reasoning(s) => {
-                    if !in_thinking {
-                        let _ = write!(
-                            out,
-                            "\n{}{}[thinking] ",
-                            color(tty, DIM),
-                            color(tty, ITALIC)
-                        );
-                        in_thinking = true;
-                    }
-                    reasoning.push_str(&s);
-                    let _ = write!(out, "{s}");
-                }
-                GenChunk::Content(s) => {
-                    if in_thinking {
-                        let _ = write!(out, "{}\n\n", color(tty, RESET));
-                        in_thinking = false;
-                    }
-                    reply.push_str(&s);
-                    let _ = write!(out, "{s}");
-                }
-            }
-            let _ = out.flush();
+            printer.chunk(&mut out, &chunk);
             true
         }) {
             Ok(stats) => {
-                if in_thinking {
-                    let _ = write!(out, "{}", color(tty, RESET));
-                }
+                printer.finish(&mut out);
                 let _ = writeln!(out);
                 drop(out);
-                let trunc = if stats.finish_reason == "length" {
-                    " · truncated (max_tokens)"
-                } else {
-                    ""
-                };
                 println!(
-                    "{}prefill {} tok ({:.1} tok/s) · decode {} tok ({:.1} tok/s){trunc}{}\n",
+                    "{}{}{}\n",
                     color(tty, DIM),
-                    stats.prefilled_tokens,
-                    stats.prefill_tps(),
-                    stats.completion_tokens,
-                    stats.decode_tps(),
+                    format_stats(&stats),
                     color(tty, RESET)
                 );
                 history.push(ChatMessage {
@@ -656,4 +716,53 @@ pub fn run_chat_with_engine(engine: &mut Engine, opts: &CliRunOpts) -> Result<()
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{parse_command, ChatCommand};
+
+    #[test]
+    fn parse_command_recognizes_clear_and_reset() {
+        assert_eq!(parse_command("/clear"), Some(ChatCommand::Clear));
+        assert_eq!(parse_command("/reset"), Some(ChatCommand::Clear));
+    }
+
+    #[test]
+    fn parse_command_keeps_the_effort_argument_verbatim() {
+        assert_eq!(
+            parse_command("/effort xhigh"),
+            Some(ChatCommand::Effort("xhigh"))
+        );
+        // The level itself is validated by `parse_effort` at the call site.
+        assert_eq!(
+            parse_command("/effort bogus"),
+            Some(ChatCommand::Effort("bogus"))
+        );
+        assert_eq!(parse_command("/effort"), Some(ChatCommand::Effort("")));
+    }
+
+    #[test]
+    fn parse_command_passes_temperature_text_through_for_validation() {
+        // `nan` parses as f32 but must be rejected by the REPL's range check.
+        assert_eq!(parse_command("/temp nan"), Some(ChatCommand::Temp("nan")));
+        assert_eq!(parse_command("/temp 3.0"), Some(ChatCommand::Temp("3.0")));
+    }
+
+    #[test]
+    fn parse_command_keeps_spaces_in_the_system_prompt() {
+        assert_eq!(
+            parse_command("/system be terse and exact"),
+            Some(ChatCommand::System("be terse and exact"))
+        );
+        assert_eq!(parse_command("/system   padded  "), Some(ChatCommand::System("padded")));
+    }
+
+    #[test]
+    fn parse_command_reports_unknown_commands_and_ignores_plain_messages() {
+        assert_eq!(parse_command("/nope"), Some(ChatCommand::Unknown("nope")));
+        assert_eq!(parse_command("/"), Some(ChatCommand::Unknown("")));
+        assert_eq!(parse_command("hello /clear"), None);
+        assert_eq!(parse_command(""), None);
+    }
 }

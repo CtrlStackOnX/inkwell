@@ -135,18 +135,8 @@ fn verify_sha256(tarball: &Path, sums_path: &Path, asset_name: &str) -> Result<(
         })
         .ok_or_else(|| format!("entry for {asset_name} not found in SHA256SUMS"))?;
 
-    let out = Command::new("sha256sum")
-        .arg(tarball)
-        .output()
-        .map_err(|e| format!("failed to run sha256sum: {e}"))?;
-    if !out.status.success() {
-        return Err("sha256sum failed".to_owned());
-    }
-    let actual = String::from_utf8_lossy(&out.stdout)
-        .split_whitespace()
-        .next()
-        .unwrap_or("")
-        .to_ascii_lowercase();
+    // Pure-Rust digest: `sha256sum` is not installed on every target host.
+    let actual = crate::models::sha256_file(tarball)?;
     if actual != expected {
         return Err(format!(
             "SHA-256 mismatch for {asset_name}: expected {expected}, got {actual}"
@@ -465,10 +455,43 @@ pub fn run_update(mut args: std::vec::IntoIter<String>) -> Result<(), String> {
 
 #[cfg(test)]
 mod tests {
-    use super::{refresh_wrapper_to, sh_quote, validate_tag, wrapper_script, StagingDir};
+    use super::{refresh_wrapper_to, sh_quote, validate_tag, verify_sha256, wrapper_script, StagingDir};
     use std::fs;
     use std::path::PathBuf;
     use std::process::Command;
+
+    #[test]
+    fn verify_sha256_checks_the_named_asset_without_shelling_out() {
+        let base = std::env::temp_dir().join(format!(
+            "inkwell-verify-test-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        fs::create_dir_all(&base).expect("temp dir");
+        let tarball = base.join("inkwell.tar.gz");
+        fs::write(&tarball, b"abc").expect("write tarball");
+        let sums = base.join("SHA256SUMS");
+        fs::write(
+            &sums,
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad  inkwell.tar.gz\n",
+        )
+        .expect("write sums");
+
+        assert!(verify_sha256(&tarball, &sums, "inkwell.tar.gz").is_ok());
+        let err = verify_sha256(&tarball, &sums, "other.tar.gz")
+            .expect_err("missing entry must be rejected");
+        assert!(err.contains("not found in SHA256SUMS"), "got: {err}");
+
+        fs::write(
+            &sums,
+            "0000000000000000000000000000000000000000000000000000000000000000  inkwell.tar.gz\n",
+        )
+        .expect("rewrite sums");
+        let err = verify_sha256(&tarball, &sums, "inkwell.tar.gz")
+            .expect_err("hash mismatch must be rejected");
+        assert!(err.contains("SHA-256 mismatch"), "got: {err}");
+        let _ = fs::remove_dir_all(&base);
+    }
 
     #[test]
     fn validate_tag_rejects_path_separators() {
