@@ -26,6 +26,9 @@ pub enum StError {
     /// tensor entry missing a required field
     #[error("malformed tensor entry: {0}")]
     Malformed(String),
+    /// the same tensor name appears in more than one shard
+    #[error("duplicate tensor name {0}")]
+    DuplicateTensor(String),
 }
 
 /// One tensor's location and shape in the file.
@@ -238,7 +241,8 @@ impl StRepo {
     /// `*.safetensors` shards + `model.safetensors.index.json`.
     ///
     /// # Errors
-    /// `Io`/`Json`/`Malformed`/`Truncated` per `StFile::open`.
+    /// `Io`/`Json`/`Malformed`/`Truncated` per `StFile::open`, plus
+    /// `DuplicateTensor` when two shards declare the same tensor name.
     pub fn open(path: impl AsRef<Path>) -> Result<Self, StError> {
         let path = path.as_ref();
         if path.is_file() {
@@ -284,7 +288,11 @@ impl StRepo {
             }
             let f = StFile::open(path.join(rel))?;
             for (n, t) in &f.tensors {
-                tensors.insert(n.clone(), (i, t.clone()));
+                // A name that lives in two shards would silently resolve to the
+                // last file opened, so a broken index must fail loudly.
+                if tensors.insert(n.clone(), (i, t.clone())).is_some() {
+                    return Err(StError::DuplicateTensor(n.clone()));
+                }
             }
             files.push(f);
         }
@@ -412,6 +420,55 @@ mod tests {
         .expect("write index");
         let err = StRepo::open(&dir).expect_err("parent shard path must be rejected");
         assert!(matches!(err, StError::Malformed(_)));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// Two-shard repo in a temp dir; `weight_map` maps `x` to shard a and `y`
+    /// to shard b. Both shards hold the tensor named `x`, so every shard the
+    /// index names is opened and the duplicate can be detected.
+    fn duplicate_shard_repo(name: &str, second_shard_tensor: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "inkwell-st-dup-{name}-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create repo test dir");
+        std::fs::write(dir.join("a.safetensors"), st_bytes(&[2], [0, 2], b"ab"))
+            .expect("write shard a");
+        let hdr = format!(
+            r#"{{"{second_shard_tensor}":{{"dtype":"U8","shape":[2],"data_offsets":[0,2]}}}}"#
+        );
+        let mut shard_b = (hdr.len() as u64).to_le_bytes().to_vec();
+        shard_b.extend_from_slice(hdr.as_bytes());
+        shard_b.extend_from_slice(b"cd");
+        std::fs::write(dir.join("b.safetensors"), shard_b).expect("write shard b");
+        std::fs::write(
+            dir.join("model.safetensors.index.json"),
+            r#"{"weight_map":{"x":"a.safetensors","y":"b.safetensors"}}"#,
+        )
+        .expect("write index");
+        dir
+    }
+
+    #[test]
+    fn accepts_unique_tensors_across_shards() {
+        let dir = duplicate_shard_repo("unique", "y");
+        let repo = StRepo::open(&dir).expect("unique shards open");
+        assert_eq!(repo.files.len(), 2);
+        assert_eq!(repo.data("x"), Some(&b"ab"[..]));
+        assert_eq!(repo.data("y"), Some(&b"cd"[..]));
+        assert_eq!(repo.tensor("y").expect("y").name, "y");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn rejects_duplicate_tensor_names_across_shards() {
+        let dir = duplicate_shard_repo("dup", "x");
+        let err = StRepo::open(&dir).expect_err("duplicate tensor must be rejected");
+        assert!(
+            matches!(err, StError::DuplicateTensor(ref n) if n == "x"),
+            "{err:?}"
+        );
         let _ = std::fs::remove_dir_all(dir);
     }
 }

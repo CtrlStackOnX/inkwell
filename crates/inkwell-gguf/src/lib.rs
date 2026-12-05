@@ -1,8 +1,15 @@
 //! GGUF v3 reader: metadata + tensor map over mmap. No deserialization copies.
+//!
+//! Metadata strings are kept as `GgufStr` spans `(start, len)` into the backing
+//! bytes. Homogeneous string arrays (`tokenizer.ggml.tokens` = 200k entries,
+//! `tokenizer.ggml.merges` = 424k entries) become one `Vec<GgufStr>`, so
+//! opening a tokenizer costs two allocations instead of ~624k `String`s.
 
 use memmap2::Mmap;
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::fs::File;
+use std::ops::Deref;
 use std::path::Path;
 use thiserror::Error;
 
@@ -46,6 +53,21 @@ pub enum GgufError {
     /// the same tensor name appears twice in the tensor table
     #[error("duplicate tensor name {0}")]
     DuplicateTensor(String),
+    /// the same metadata key appears twice
+    #[error("duplicate metadata key {0}")]
+    DuplicateKey(String),
+}
+
+/// A UTF-8 string stored in the file: `start` byte offset, `len` bytes.
+///
+/// Resolve it through [`GgufFile::str_val`]; the span borrows the backing bytes
+/// and is not copied.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct GgufStr {
+    /// byte offset from the start of the file
+    pub start: u64,
+    /// byte length
+    pub len: u64,
 }
 
 /// A GGUF metadata value (single scalar or homogeneous array).
@@ -74,10 +96,12 @@ pub enum MetaValue {
     F64(f64),
     /// `bool`
     Bool(bool),
-    /// UTF-8 string
-    Str(String),
-    /// homogeneous array
+    /// UTF-8 string, stored as a span into the backing bytes
+    Str(GgufStr),
+    /// homogeneous array of scalars
     Arr(Vec<MetaValue>),
+    /// homogeneous array of strings, stored as spans into the backing bytes
+    StrArr(Vec<GgufStr>),
 }
 
 /// One tensor's location and shape in the file.
@@ -95,12 +119,42 @@ pub struct TensorInfo {
     pub nbytes: u64,
 }
 
-/// An opened GGUF file: mmap'd, metadata and tensor index parsed.
+/// Backing bytes of a [`GgufFile`]: a mapped file or an owned buffer.
+///
+/// Derefs to `[u8]`, so `&g.mmap[..]`, `g.mmap.as_ptr()` and `g.mmap.len()`
+/// work for both variants.
+#[derive(Debug)]
+pub enum GgufBytes {
+    /// memory map of a file opened with [`GgufFile::open`]
+    Mmap(Mmap),
+    /// in-memory buffer from [`GgufFile::from_bytes`]
+    Owned(Vec<u8>),
+}
+
+impl Deref for GgufBytes {
+    type Target = [u8];
+
+    fn deref(&self) -> &[u8] {
+        match self {
+            Self::Mmap(m) => m,
+            Self::Owned(v) => v,
+        }
+    }
+}
+
+impl AsRef<[u8]> for GgufBytes {
+    fn as_ref(&self) -> &[u8] {
+        self
+    }
+}
+
+/// An opened GGUF file: metadata and tensor index parsed.
 #[derive(Debug)]
 pub struct GgufFile {
-    /// shared memory map of the file
-    pub mmap: Mmap,
-    /// key-value metadata
+    /// backing bytes: the mmap for [`GgufFile::open`], the buffer for
+    /// [`GgufFile::from_bytes`]
+    pub mmap: GgufBytes,
+    /// key-value metadata; string values are spans into `mmap`
     pub meta: HashMap<String, MetaValue>,
     /// tensor index by name
     pub tensors: HashMap<String, TensorInfo>,
@@ -180,24 +234,55 @@ impl<'a> Reader<'a> {
             self.take(4)?.try_into().expect("fixed-width slice"),
         ))
     }
+    /// Read a counted string and record where its bytes live.
+    fn str_span(&mut self) -> Result<GgufStr, GgufError> {
+        let len = usize::try_from(self.u64()?).map_err(|_| GgufError::Truncated(self.pos))?;
+        let start = self.pos;
+        self.take(len)?;
+        Ok(GgufStr {
+            start: start as u64,
+            len: len as u64,
+        })
+    }
+    /// Read a counted string and copy it (keys and tensor names only).
     fn str(&mut self) -> Result<String, GgufError> {
-        let n = usize::try_from(self.u64()?).map_err(|_| GgufError::Truncated(self.pos))?;
-        Ok(String::from_utf8_lossy(self.take(n)?).into_owned())
+        let span = self.str_span()?;
+        Ok(String::from_utf8_lossy(span_bytes(self.b, span)).into_owned())
     }
 }
 
 impl GgufFile {
     /// Open and index a GGUF file: mmaps it, parses metadata and the tensor table.
     ///
+    /// Metadata strings are not copied: they are kept as spans into the map and
+    /// resolved through [`Self::str_val`] / [`Self::meta_str`].
+    ///
     /// # Errors
     ///
     /// `BadMagic`/`Version` on wrong files, `Truncated`/`UnknownType`/`Unaligned`/
     /// `UnknownMetaType`/`UnknownArrayElemType`/`InvalidAlignment` on malformed
-    /// contents, `DuplicateTensor` on repeated tensor names, `Io` on filesystem
-    /// failures.
+    /// contents, `DuplicateTensor`/`DuplicateKey` on repeated names or keys, `Io`
+    /// on filesystem failures.
     pub fn open(path: impl AsRef<Path>) -> Result<Self, GgufError> {
         let mmap = unsafe { Mmap::map(&File::open(path)?)? };
-        let mut r = Reader { b: &mmap, pos: 0 };
+        Self::parse(GgufBytes::Mmap(mmap))
+    }
+
+    /// Index a GGUF already in memory (unit tests, embedded checkpoints).
+    ///
+    /// # Errors
+    ///
+    /// Same as [`Self::open`], minus `Io`.
+    pub fn from_bytes(bytes: Vec<u8>) -> Result<Self, GgufError> {
+        Self::parse(GgufBytes::Owned(bytes))
+    }
+
+    fn parse(backing: GgufBytes) -> Result<Self, GgufError> {
+        let file_len = backing.len();
+        let mut r = Reader {
+            b: &backing,
+            pos: 0,
+        };
         if r.take(4)? != b"GGUF" {
             return Err(GgufError::BadMagic);
         }
@@ -215,7 +300,11 @@ impl GgufFile {
         let mut meta = HashMap::with_capacity(sane_cap(n_kv, r.b.len().saturating_sub(r.pos), 12));
         for _ in 0..n_kv {
             let key = r.str()?;
-            meta.insert(key, Self::value(&mut r)?);
+            let value = Self::value(&mut r)?;
+            if meta.contains_key(&key) {
+                return Err(GgufError::DuplicateKey(key));
+            }
+            meta.insert(key, value);
         }
 
         let mut tensor_list =
@@ -257,7 +346,7 @@ impl GgufFile {
             .ok_or_else(|| GgufError::SizeOverflow("tensor data alignment".to_owned()))?
             / align
             * align;
-        if data_start > mmap.len() as u64 {
+        if data_start > file_len as u64 {
             return Err(GgufError::Truncated(r.pos));
         }
         let mut tensors = HashMap::with_capacity(tensor_list.len());
@@ -269,40 +358,93 @@ impl GgufFile {
             let abs_end = data_start
                 .checked_add(rel_end)
                 .ok_or_else(|| GgufError::SizeOverflow(format!("tensor {} data range", t.name)))?;
-            if abs_end > mmap.len() as u64 {
+            if abs_end > file_len as u64 {
                 return Err(GgufError::TensorOutOfBounds(t.name));
             }
-            let name = t.name.clone();
-            if tensors.insert(name.clone(), t).is_some() {
-                return Err(GgufError::DuplicateTensor(name));
+            // One clone: the map key and the struct field are separate owners.
+            if tensors.contains_key(&t.name) {
+                return Err(GgufError::DuplicateTensor(t.name));
             }
+            tensors.insert(t.name.clone(), t);
         }
         Ok(GgufFile {
-            mmap,
+            mmap: backing,
             meta,
             tensors,
             data_start,
         })
     }
 
+    /// The whole file's bytes (`&g.mmap[..]` without going through `mmap`).
+    #[must_use]
+    pub fn bytes(&self) -> &[u8] {
+        &self.mmap
+    }
+
+    /// Resolve a metadata string span, borrowing when the bytes are valid UTF-8.
+    ///
+    /// Spans outside the backing bytes resolve to `""`; the parser never
+    /// produces one.
+    #[must_use]
+    pub fn str_val(&self, s: GgufStr) -> Cow<'_, str> {
+        let bytes = self.bytes_of(s);
+        match std::str::from_utf8(bytes) {
+            Ok(v) => Cow::Borrowed(v),
+            Err(_) => String::from_utf8_lossy(bytes),
+        }
+    }
+
+    /// A scalar string metadata value.
+    #[must_use]
+    pub fn meta_str(&self, key: &str) -> Option<Cow<'_, str>> {
+        match self.meta.get(key)? {
+            MetaValue::Str(s) => Some(self.str_val(*s)),
+            _ => None,
+        }
+    }
+
+    /// A homogeneous string array metadata value, unresolved.
+    ///
+    /// Resolve entries with [`Self::str_val`].
+    #[must_use]
+    pub fn meta_str_arr(&self, key: &str) -> Option<&[GgufStr]> {
+        match self.meta.get(key)? {
+            MetaValue::StrArr(a) => Some(a),
+            _ => None,
+        }
+    }
+
+    fn bytes_of(&self, s: GgufStr) -> &[u8] {
+        span_bytes(&self.mmap, s)
+    }
+
     fn value(r: &mut Reader) -> Result<MetaValue, GgufError> {
         let tag = r.u32()?;
-        if tag == 9 {
-            let elem_ty = r.u32()?;
-            if !is_scalar_tag(elem_ty) {
-                return Err(GgufError::UnknownArrayElemType(elem_ty));
-            }
-            let n = usize::try_from(r.u64()?).map_err(|_| GgufError::Truncated(r.pos))?;
-            // Every scalar is at least one byte. Capping the reserve at the
-            // remaining file size keeps a forged length from causing a huge
-            // allocation before the first bounds check.
-            let mut items = Vec::with_capacity(sane_cap(n, r.b.len().saturating_sub(r.pos), 1));
-            for _ in 0..n {
-                items.push(Self::scalar(r, elem_ty)?);
-            }
-            return Ok(MetaValue::Arr(items));
+        if tag != 9 {
+            return Self::scalar(r, tag);
         }
-        Self::scalar(r, tag)
+        let elem_ty = r.u32()?;
+        if !is_scalar_tag(elem_ty) {
+            return Err(GgufError::UnknownArrayElemType(elem_ty));
+        }
+        let n = usize::try_from(r.u64()?).map_err(|_| GgufError::Truncated(r.pos))?;
+        // Every scalar is at least one byte, every string at least its 8-byte
+        // length prefix. Capping the reserve at the remaining file size keeps a
+        // forged length from causing a huge allocation before the first bounds
+        // check.
+        let remaining = r.b.len().saturating_sub(r.pos);
+        if elem_ty == 8 {
+            let mut items = Vec::with_capacity(sane_cap(n, remaining, 8));
+            for _ in 0..n {
+                items.push(r.str_span()?);
+            }
+            return Ok(MetaValue::StrArr(items));
+        }
+        let mut items = Vec::with_capacity(sane_cap(n, remaining, 1));
+        for _ in 0..n {
+            items.push(Self::scalar(r, elem_ty)?);
+        }
+        Ok(MetaValue::Arr(items))
     }
 
     fn scalar(r: &mut Reader, ty: u32) -> Result<MetaValue, GgufError> {
@@ -323,7 +465,7 @@ impl GgufFile {
                 r.take(4)?.try_into().expect("fixed-width slice"),
             )),
             7 => MetaValue::Bool(r.u8()? != 0),
-            8 => MetaValue::Str(r.str()?),
+            8 => MetaValue::Str(r.str_span()?),
             10 => MetaValue::U64(r.u64()?),
             11 => MetaValue::I64(i64::from_le_bytes(
                 r.take(8)?.try_into().expect("fixed-width slice"),
@@ -334,6 +476,18 @@ impl GgufFile {
             t => return Err(GgufError::UnknownMetaType(t)),
         })
     }
+}
+
+/// Bytes addressed by a span, or `&[]` when it is outside `b` (the parser
+/// never produces such a span, but a hand-built `GgufStr` can).
+fn span_bytes(b: &[u8], s: GgufStr) -> &[u8] {
+    let Some(end) = s.start.checked_add(s.len) else {
+        return &[];
+    };
+    let (Ok(start), Ok(end)) = (usize::try_from(s.start), usize::try_from(end)) else {
+        return &[];
+    };
+    b.get(start..end).unwrap_or_default()
 }
 
 /// Whether `ty` is a GGUF scalar metadata tag (arrays tag `9` excluded).
@@ -454,11 +608,42 @@ mod tests {
         out
     }
 
-    fn open_bytes(name: &str, bytes: &[u8]) -> Result<GgufFile, GgufError> {
-        let path = write_tmp(name, bytes);
-        let res = GgufFile::open(&path);
-        let _ = std::fs::remove_file(path);
-        res
+    /// Padded GGUF with no tensors and the given metadata entries.
+    fn gguf_with_meta(entries: &[(&str, TestMeta)]) -> Vec<u8> {
+        let mut out = b"GGUF".to_vec();
+        out.extend_from_slice(&3u32.to_le_bytes());
+        out.extend_from_slice(&0u64.to_le_bytes());
+        out.extend_from_slice(&(entries.len() as u64).to_le_bytes());
+        for (key, value) in entries {
+            push_str(&mut out, key);
+            match value {
+                TestMeta::Str(s) => {
+                    out.extend_from_slice(&8u32.to_le_bytes());
+                    push_str(&mut out, s);
+                }
+                TestMeta::StrArr(items) => {
+                    out.extend_from_slice(&9u32.to_le_bytes());
+                    out.extend_from_slice(&8u32.to_le_bytes());
+                    out.extend_from_slice(&(items.len() as u64).to_le_bytes());
+                    for s in *items {
+                        push_str(&mut out, s);
+                    }
+                }
+            }
+        }
+        while !out.len().is_multiple_of(32) {
+            out.push(0);
+        }
+        out
+    }
+
+    enum TestMeta {
+        Str(&'static str),
+        StrArr(&'static [&'static str]),
+    }
+
+    fn from_bytes(bytes: &[u8]) -> Result<GgufFile, GgufError> {
+        GgufFile::from_bytes(bytes.to_vec())
     }
 
     #[test]
@@ -466,7 +651,7 @@ mod tests {
         for align in [32u32, 64, 4096] {
             let bytes = gguf_aligned(Some(align), &["x"]);
             let data_expected = u64::try_from(bytes.len() - 4).expect("fits u64");
-            let g = open_bytes(&format!("align-{align}"), &bytes).expect("valid gguf");
+            let g = from_bytes(&bytes).expect("valid gguf");
             assert_eq!(g.data_start, data_expected, "alignment {align}");
             assert!(g.data_start.is_multiple_of(u64::from(align)));
             assert_eq!(g.tensors["x"].nbytes, 4);
@@ -477,8 +662,7 @@ mod tests {
     fn rejects_invalid_alignment() {
         for align in [0u32, 3, 100, 1 << 21] {
             let bytes = gguf_aligned(Some(align), &["x"]);
-            let err = open_bytes(&format!("bad-align-{align}"), &bytes)
-                .expect_err("invalid alignment must be rejected");
+            let err = from_bytes(&bytes).expect_err("invalid alignment must be rejected");
             assert!(
                 matches!(err, GgufError::InvalidAlignment(_)),
                 "alignment {align}: {err:?}"
@@ -488,14 +672,14 @@ mod tests {
 
     #[test]
     fn rejects_unknown_metadata_type() {
-        let err = open_bytes("unknown-meta", &gguf_with_meta_tag(99, None))
+        let err = from_bytes(&gguf_with_meta_tag(99, None))
             .expect_err("unknown scalar tag must be rejected");
         assert!(matches!(err, GgufError::UnknownMetaType(99)), "{err:?}");
     }
 
     #[test]
     fn rejects_unknown_array_element_type() {
-        let err = open_bytes("unknown-elem", &gguf_with_meta_tag(9, Some(99)))
+        let err = from_bytes(&gguf_with_meta_tag(9, Some(99)))
             .expect_err("unknown array element tag must be rejected");
         assert!(
             matches!(err, GgufError::UnknownArrayElemType(99)),
@@ -505,7 +689,7 @@ mod tests {
 
     #[test]
     fn rejects_duplicate_tensor_names() {
-        let err = open_bytes("dup", &gguf_aligned(None, &["x", "x"]))
+        let err = from_bytes(&gguf_aligned(None, &["x", "x"]))
             .expect_err("duplicate tensor name must be rejected");
         assert!(
             matches!(err, GgufError::DuplicateTensor(ref n) if n == "x"),
@@ -514,30 +698,209 @@ mod tests {
     }
 
     #[test]
+    fn rejects_duplicate_metadata_keys() {
+        let bytes = gguf_with_meta(&[
+            ("general.name", TestMeta::Str("a")),
+            ("general.name", TestMeta::Str("b")),
+        ]);
+        let err = from_bytes(&bytes).expect_err("duplicate key must be rejected");
+        assert!(
+            matches!(err, GgufError::DuplicateKey(ref k) if k == "general.name"),
+            "{err:?}"
+        );
+    }
+
+    #[test]
+    fn rejects_bad_magic() {
+        let bytes = b"NOPE\x03\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0".to_vec();
+        let err = from_bytes(&bytes).expect_err("bad magic must be rejected");
+        assert!(matches!(err, GgufError::BadMagic), "{err:?}");
+    }
+
+    #[test]
+    fn rejects_unsupported_version() {
+        for ver in [0u32, 1, 2, 4] {
+            let mut bytes = b"GGUF".to_vec();
+            bytes.extend_from_slice(&ver.to_le_bytes());
+            bytes.extend_from_slice(&[0u8; 16]);
+            let err = from_bytes(&bytes).expect_err("version must be rejected");
+            assert!(matches!(err, GgufError::Version(v) if v == ver), "{err:?}");
+        }
+    }
+
+    #[test]
+    fn rejects_truncated_header_and_kv() {
+        // header cut inside the tensor/kv counts
+        let err = from_bytes(b"GGUF\x03\0\0\0").expect_err("short header");
+        assert!(matches!(err, GgufError::Truncated(_)), "{err:?}");
+
+        // a KV whose string length runs past the end of the file
+        let mut bytes = b"GGUF".to_vec();
+        bytes.extend_from_slice(&3u32.to_le_bytes());
+        bytes.extend_from_slice(&0u64.to_le_bytes());
+        bytes.extend_from_slice(&1u64.to_le_bytes());
+        bytes.extend_from_slice(&64u64.to_le_bytes());
+        bytes.extend_from_slice(b"short");
+        let err = from_bytes(&bytes).expect_err("short kv");
+        assert!(matches!(err, GgufError::Truncated(_)), "{err:?}");
+
+        // a KV array claiming more elements than the file can hold
+        let mut bytes = b"GGUF".to_vec();
+        bytes.extend_from_slice(&3u32.to_le_bytes());
+        bytes.extend_from_slice(&0u64.to_le_bytes());
+        bytes.extend_from_slice(&1u64.to_le_bytes());
+        push_str(&mut bytes, "k");
+        bytes.extend_from_slice(&9u32.to_le_bytes());
+        bytes.extend_from_slice(&8u32.to_le_bytes());
+        bytes.extend_from_slice(&u64::MAX.to_le_bytes());
+        let err = from_bytes(&bytes).expect_err("short array");
+        assert!(matches!(err, GgufError::Truncated(_)), "{err:?}");
+    }
+
+    #[test]
     fn rejects_tensor_element_count_overflow() {
         let bytes = gguf_with_tensor(&[u64::MAX, u64::MAX], 0, 0, &[]);
-        let path = write_tmp("overflow", &bytes);
-        let err =
-            GgufFile::open(&path).expect_err("overflowing tensor dimensions must be rejected");
+        let err = from_bytes(&bytes)
+            .expect_err("overflowing tensor dimensions must be rejected");
         assert!(matches!(err, GgufError::SizeOverflow(_)));
-        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn rejects_tensor_offset_plus_nbytes_overflow() {
+        let bytes = gguf_with_tensor(&[1], 0, u64::MAX - 1, &[0u8; 64]);
+        let err = from_bytes(&bytes)
+            .expect_err("offset + nbytes overflow must be rejected");
+        assert!(matches!(err, GgufError::SizeOverflow(_)), "{err:?}");
     }
 
     #[test]
     fn rejects_tensor_data_past_end_of_file() {
         let bytes = gguf_with_tensor(&[1024], 0, 0, &[]);
-        let path = write_tmp("out-of-bounds", &bytes);
-        let err = GgufFile::open(&path).expect_err("tensor outside file must be rejected");
+        let err = from_bytes(&bytes)
+            .expect_err("tensor outside file must be rejected");
         assert!(matches!(err, GgufError::TensorOutOfBounds(_)));
-        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn rejects_data_start_past_end_of_file() {
+        // 24-byte header with no padding: the aligned data start (32) is past
+        // the end of the file.
+        let mut bytes = b"GGUF".to_vec();
+        bytes.extend_from_slice(&3u32.to_le_bytes());
+        bytes.extend_from_slice(&0u64.to_le_bytes());
+        bytes.extend_from_slice(&0u64.to_le_bytes());
+        let err = from_bytes(&bytes).expect_err("data_start past end");
+        assert!(matches!(err, GgufError::Truncated(_)), "{err:?}");
+    }
+
+    #[test]
+    fn str_arr_is_zero_copy_and_resolves_in_place() {
+        let tokens: &[&str] = &["<unk>", "hello", " wörld", "!"];
+        let bytes = gguf_with_meta(&[
+            ("general.name", TestMeta::Str("inkling")),
+            ("tokenizer.ggml.tokens", TestMeta::StrArr(tokens)),
+        ]);
+        let g = from_bytes(&bytes).expect("valid gguf");
+
+        assert_eq!(g.meta_str("general.name").as_deref(), Some("inkling"));
+        let arr = g.meta_str_arr("tokenizer.ggml.tokens").expect("str arr");
+        assert_eq!(arr.len(), tokens.len());
+        for (span, want) in arr.iter().zip(tokens) {
+            match g.str_val(*span) {
+                Cow::Borrowed(s) => assert_eq!(s, *want),
+                Cow::Owned(s) => panic!("expected a borrowed slice, got {s:?}"),
+            }
+            // the span indexes straight into the backing buffer: no copy
+            let off = usize::try_from(span.start).expect("offset fits usize");
+            let end = off + usize::try_from(span.len).expect("len fits usize");
+            assert_eq!(&g.bytes()[off..end], want.as_bytes());
+        }
+        assert_eq!(g.meta_str("tokenizer.ggml.tokens"), None, "arrays are not scalars");
+        assert_eq!(g.bytes().len(), bytes.len());
     }
 
     #[test]
     fn accepts_minimal_valid_tensor() {
+        // exercise the mmap backing as well as the owned one
         let bytes = gguf_with_tensor(&[1], 0, 0, &0f32.to_le_bytes());
         let path = write_tmp("valid", &bytes);
         let g = GgufFile::open(&path).expect("valid gguf");
         assert_eq!(g.tensors["x"].nbytes, 4);
+        assert!(matches!(g.mmap, GgufBytes::Mmap(_)));
+        assert_eq!(g.bytes().len(), bytes.len());
         let _ = std::fs::remove_file(path);
+
+        let g = from_bytes(&bytes).expect("valid gguf");
+        assert!(matches!(g.mmap, GgufBytes::Owned(_)));
+        assert_eq!(g.tensors["x"].nbytes, 4);
+        let data = usize::try_from(g.data_start).expect("data start fits usize");
+        assert_eq!(&g.mmap[data..], &0f32.to_le_bytes());
+    }
+}
+
+/// Allocation accounting for the startup benchmark: opening a big tokenizer
+/// GGUF must not allocate per metadata string.
+#[cfg(test)]
+mod alloc_bench {
+    use super::*;
+    use std::alloc::{GlobalAlloc, Layout, System};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    static ALLOCS: AtomicUsize = AtomicUsize::new(0);
+    static BYTES: AtomicUsize = AtomicUsize::new(0);
+
+    struct Counting;
+
+    // SAFETY: every method forwards to `System`, which is a correct allocator;
+    // the counters are bookkeeping only.
+    unsafe impl GlobalAlloc for Counting {
+        unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+            ALLOCS.fetch_add(1, Ordering::Relaxed);
+            BYTES.fetch_add(layout.size(), Ordering::Relaxed);
+            unsafe { System.alloc(layout) }
+        }
+
+        unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
+            ALLOCS.fetch_add(1, Ordering::Relaxed);
+            BYTES.fetch_add(layout.size(), Ordering::Relaxed);
+            unsafe { System.alloc_zeroed(layout) }
+        }
+
+        unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
+            ALLOCS.fetch_add(1, Ordering::Relaxed);
+            BYTES.fetch_add(new_size, Ordering::Relaxed);
+            unsafe { System.realloc(ptr, layout, new_size) }
+        }
+
+        unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+            unsafe { System.dealloc(ptr, layout) }
+        }
+    }
+
+    #[global_allocator]
+    static ALLOCATOR: Counting = Counting;
+
+    #[test]
+    #[ignore = "benchmark; run alone so no other test allocates while counting"]
+    fn bench_open_allocations() {
+        const MODEL: &str = "/home/ash/models/inkling/Inkling-2-Mini-UD-IQ2_XXS.gguf";
+        if !std::path::Path::new(MODEL).is_file() {
+            println!("BENCH alloc: {MODEL} absent, skipped");
+            return;
+        }
+        ALLOCS.store(0, Ordering::Relaxed);
+        BYTES.store(0, Ordering::Relaxed);
+        let g = GgufFile::open(MODEL).expect("open model");
+        let allocs = ALLOCS.load(Ordering::Relaxed);
+        let bytes = BYTES.load(Ordering::Relaxed);
+        let n_tokens = g.meta_str_arr("tokenizer.ggml.tokens").map_or(0, <[GgufStr]>::len);
+        let n_merges = g.meta_str_arr("tokenizer.ggml.merges").map_or(0, <[GgufStr]>::len);
+        println!(
+            "BENCH alloc: open = {allocs} allocations / {} KiB requested \
+             ({n_tokens} tokens + {n_merges} merges in metadata, {} tensors)",
+            bytes >> 10,
+            g.tensors.len()
+        );
+        assert!(g.data_start > 0);
     }
 }

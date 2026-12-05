@@ -140,6 +140,9 @@ fn arr(m: &MetaMap, k: &str, i: usize) -> Result<u32, ConfigError> {
 impl InklingConfig {
     /// Read `inkling2_loop` config from GGUF metadata.
     ///
+    /// Every key here is an integer, float, or integer array, so the zero-copy
+    /// string spans of a big tokenizer GGUF are never touched or copied.
+    ///
     /// # Errors
     /// `ConfigError` when required metadata is missing, mistyped, or malformed.
     pub fn from_gguf(g: &GgufFile) -> Result<Self, ConfigError> {
@@ -190,10 +193,14 @@ impl InklingConfig {
         for (name, v) in [
             ("n_layer", self.n_layer),
             ("n_head", self.n_head),
-            ("n_kv_head", self.n_head_kv),
+            ("n_head_kv", self.n_head_kv),
             ("head_dim", self.head_dim),
             ("n_embd", self.n_embd),
             ("attn_res_block_size", self.attn_res_block_size),
+            // Kernels divide by these or use them as a window/vocab bound.
+            ("swa", self.swa),
+            ("rel_extent", self.rel_extent),
+            ("vocab", self.vocab),
         ] {
             if v == 0 {
                 return Err(ConfigError::Invalid(format!("{name} must be > 0")));
@@ -280,9 +287,6 @@ impl InklingConfig {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::atomic::{AtomicUsize, Ordering};
-
-    static FIXTURE_SEQ: AtomicUsize = AtomicUsize::new(0);
 
     enum TestMeta {
         U32(u32),
@@ -317,7 +321,7 @@ mod tests {
         }
     }
 
-    fn write_fixture(name: &str, entries: &[(&str, TestMeta)]) -> std::path::PathBuf {
+    fn fixture(entries: &[(&str, TestMeta)]) -> GgufFile {
         let mut bytes = b"GGUF".to_vec();
         bytes.extend_from_slice(&3u32.to_le_bytes());
         bytes.extend_from_slice(&0u64.to_le_bytes());
@@ -328,13 +332,7 @@ mod tests {
         while !bytes.len().is_multiple_of(32) {
             bytes.push(0);
         }
-        let seq = FIXTURE_SEQ.fetch_add(1, Ordering::Relaxed);
-        let path = std::env::temp_dir().join(format!(
-            "inkwell-core-config-test-{name}-{}-{seq}.gguf",
-            std::process::id()
-        ));
-        std::fs::write(&path, bytes).expect("write config fixture");
-        path
+        GgufFile::from_bytes(bytes).expect("open config fixture")
     }
 
     fn valid_entries() -> Vec<(&'static str, TestMeta)> {
@@ -387,16 +385,13 @@ mod tests {
         entries
     }
 
-    fn config_error(name: &str, entries: &[(&str, TestMeta)]) -> ConfigError {
-        let path = write_fixture(name, entries);
-        let gguf = GgufFile::open(&path).expect("open config fixture");
-        let err = InklingConfig::from_gguf(&gguf).expect_err("config must be rejected");
-        let _ = std::fs::remove_file(path);
-        err
+    fn config_error(entries: &[(&str, TestMeta)]) -> ConfigError {
+        let gguf = fixture(entries);
+        InklingConfig::from_gguf(&gguf).expect_err("config must be rejected")
     }
 
     /// Replace one entry of `valid_entries` and expect `ConfigError::Invalid`.
-    fn invalid(name: &str, key: &str, value: TestMeta) -> ConfigError {
+    fn invalid(key: &str, value: TestMeta) -> ConfigError {
         let mut entries = valid_entries();
         let mut found = false;
         for (k, v) in &mut entries {
@@ -407,23 +402,20 @@ mod tests {
             }
         }
         assert!(found, "fixture key {key} is missing");
-        let err = config_error(name, &entries);
+        let err = config_error(&entries);
         assert!(matches!(err, ConfigError::Invalid(_)), "got {err:?}");
         err
     }
 
     #[test]
     fn valid_minimal_config_metadata_is_accepted() {
-        let entries = valid_entries();
-        let path = write_fixture("valid", &entries);
-        let gguf = GgufFile::open(&path).expect("open config fixture");
+        let gguf = fixture(&valid_entries());
         InklingConfig::from_gguf(&gguf).expect("valid config");
-        let _ = std::fs::remove_file(path);
     }
 
     #[test]
     fn missing_config_key_is_an_error() {
-        let err = config_error("missing", &[]);
+        let err = config_error(&[]);
         assert!(
             matches!(err, ConfigError::MissingKey(k) if k == "inkling2_loop.block_count")
         );
@@ -437,7 +429,7 @@ mod tests {
                 *value = TestMeta::F32(1.0);
             }
         }
-        let err = config_error("wrong-type", &entries);
+        let err = config_error(&entries);
         assert!(
             matches!(err, ConfigError::WrongType(k, "u32") if k == "inkling2_loop.block_count")
         );
@@ -451,7 +443,7 @@ mod tests {
                 *value = TestMeta::U32Arr(Vec::new());
             }
         }
-        let err = config_error("empty-array", &entries);
+        let err = config_error(&entries);
         assert!(
             matches!(err, ConfigError::EmptyArray(k) if k == "inkling2_loop.attention.head_count")
         );
@@ -471,23 +463,19 @@ mod tests {
 
     #[test]
     fn loop_start_after_loop_end_is_rejected() {
-        let err = invalid("loop-start", "inkling2_loop.loop.start", TestMeta::U32(2));
+        let err = invalid("inkling2_loop.loop.start", TestMeta::U32(2));
         assert!(err.to_string().contains("loop_start"), "{err}");
     }
 
     #[test]
     fn loop_end_past_last_layer_is_rejected() {
-        let err = invalid("loop-end", "inkling2_loop.loop.end", TestMeta::U32(2));
+        let err = invalid("inkling2_loop.loop.end", TestMeta::U32(2));
         assert!(err.to_string().contains("n_layer"), "{err}");
     }
 
     #[test]
     fn zero_attn_res_block_size_is_rejected() {
-        let err = invalid(
-            "block-size",
-            "inkling2_loop.attn_res.block_size",
-            TestMeta::U32(0),
-        );
+        let err = invalid("inkling2_loop.attn_res.block_size", TestMeta::U32(0));
         assert!(err.to_string().contains("attn_res_block_size"), "{err}");
     }
 
@@ -499,30 +487,63 @@ mod tests {
                 *v = TestMeta::U32Arr(vec![0]);
             }
         }
-        let err = config_error("head-count", &entries);
+        let err = config_error(&entries);
         assert!(matches!(err, ConfigError::Invalid(_)), "{err:?}");
     }
 
     #[test]
     fn experts_used_above_expert_count_is_rejected() {
-        let err = invalid(
-            "experts-used",
-            "inkling2_loop.expert_used_count",
-            TestMeta::U32(2),
-        );
+        let err = invalid("inkling2_loop.expert_used_count", TestMeta::U32(2));
         assert!(err.to_string().contains("n_expert_used"), "{err}");
     }
 
     #[test]
     fn non_positive_rms_eps_is_rejected() {
-        for (name, eps) in [("rms-eps-zero", 0.0f32), ("rms-eps-negative", -1e-6)] {
+        for eps in [0.0f32, -1e-6] {
             let err = invalid(
-                name,
                 "inkling2_loop.attention.layer_norm_rms_epsilon",
                 TestMeta::F32(eps),
             );
             assert!(err.to_string().contains("rms_eps"), "{err}");
         }
+    }
+
+    #[test]
+    fn zero_sliding_window_is_rejected() {
+        let err = invalid("inkling2_loop.attention.sliding_window", TestMeta::U32(0));
+        assert!(err.to_string().contains("swa must be > 0"), "{err}");
+    }
+
+    #[test]
+    fn zero_relative_extent_is_rejected() {
+        let err = invalid("inkling2_loop.attention.relative_extent", TestMeta::U32(0));
+        assert!(err.to_string().contains("rel_extent must be > 0"), "{err}");
+    }
+
+    #[test]
+    fn zero_vocab_is_rejected() {
+        let err = invalid("inkling2_loop.vocab_size", TestMeta::U32(0));
+        assert!(err.to_string().contains("vocab must be > 0"), "{err}");
+    }
+
+    #[test]
+    fn zero_field_checks_name_the_struct_field() {
+        // the `swa`/`rel_extent`/`vocab` checks fire one at a time, and every
+        // message names the struct field so a bad checkpoint is diagnosable
+        let mut cfg = InklingConfig::rexl3();
+        cfg.swa = 0;
+        assert!(cfg.validate().unwrap_err().to_string().contains("swa"));
+        cfg.swa = 1024;
+        cfg.rel_extent = 0;
+        assert!(cfg.validate().unwrap_err().to_string().contains("rel_extent"));
+        cfg.rel_extent = 1024;
+        cfg.vocab = 0;
+        assert!(cfg.validate().unwrap_err().to_string().contains("vocab"));
+        cfg.vocab = 201_024;
+        cfg.n_head_kv = 0;
+        assert!(cfg.validate().unwrap_err().to_string().contains("n_head_kv"));
+        cfg.n_head_kv = 8;
+        cfg.validate().expect("restored config is valid");
     }
 
     #[test]

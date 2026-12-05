@@ -4,7 +4,6 @@ version = "0.1.2"
 edition = "2021"
 
 [dependencies]
-bytemuck = "1"
 thiserror = "2"
 memmap2 = "0.9"
 
