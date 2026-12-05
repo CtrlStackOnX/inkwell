@@ -30,6 +30,7 @@ const VOCAB: usize = 200_058;
 const CAP: f32 = 30.0;
 
 /// One EXL3 weight, device-resident (trellis + suh + svh + scratch).
+#[derive(Debug)]
 struct Exl {
     trel: inkwell_cuda::DevBuf,
     suh: inkwell_cuda::DevBuf,
@@ -56,7 +57,11 @@ impl Exl {
         let mut svh = inkwell_cuda::DevBuf::new_bytes(sv.nbytes() as usize);
         svh.write_bytes(repo.data(&format!("{base}.svh")).unwrap());
         // scratch must hold 8*k + 64*n f32 for the ntok path (and k + 8n for gemv)
-        Self { trel, suh, svh, k, n, ka, halfk, scratch: inkwell_cuda::DevBuf::new(8 * k + 64 * n + 64) }
+        let scratch = inkwell_cuda::DevBuf::new(8 * k + 64 * n + 64);
+        // fused gemv uses a strip of this scratch as atomic counters: it must
+        // start zeroed (cudaMalloc does not zero).
+        scratch.zero();
+        Self { trel, suh, svh, k, n, ka, halfk, scratch }
     }
     /// y [n] = self @ x [k]  (single token)
     unsafe fn gemv(&self, x: *const f32, y: *mut f32) {
@@ -76,11 +81,9 @@ impl Exl {
 
 /// Oracle: dequantize an Exl matrix by feeding unit vectors through gemv8.
 /// Writes column-major [k][n] f32: W[:,i] at byte offset i*n*4.
-#[cfg(feature = "nope")]
-fn _unused() {}
 unsafe fn dequant_dump(e: &Exl, path: &str) {
     let mut xh = inkwell_cuda::DevBuf::new(NB * e.k);
-    let mut y = inkwell_cuda::DevBuf::new(NB * e.n);
+    let y = inkwell_cuda::DevBuf::new(NB * e.n);
     let mut f = std::io::BufWriter::new(std::fs::File::create(path).unwrap());
     let mut buf = vec![0f32; NB * e.n];
     let mut c0 = 0usize;
@@ -89,7 +92,7 @@ unsafe fn dequant_dump(e: &Exl, path: &str) {
         let mut x = vec![0f32; NB * e.k];
         for t in 0..rows { x[t * e.k + c0 + t] = 1.0; }
         xh.write(&x);
-        e.gemv8(xh.dev_ptr().cast_const().cast::<f32>(), y.dev_ptr().cast::<f32>());
+        unsafe { e.gemv8(xh.dev_ptr().cast_const().cast::<f32>(), y.dev_ptr().cast::<f32>()) };
         inkwell_cuda::DevBuf::sync();
         y.read_bytes(&mut vec_to_bytes_mut(&mut buf));
         for t in 0..rows {
@@ -110,7 +113,7 @@ unsafe fn dev_dump(b: &inkwell_cuda::DevBuf, n: usize, path: &str) {
 /// dump raw bytes from a device ptr
 unsafe fn dev_dump_ptr(p: *const f32, n: usize, path: &str) {
     let mut v = vec![0f32; n];
-    inkwell_cuda::memcpy_d2h_sync(v.as_mut_ptr().cast(), p.cast(), n * 4);
+    unsafe { inkwell_cuda::memcpy_d2h_sync(v.as_mut_ptr().cast(), p.cast(), n * 4) };
     std::fs::write(path, f32_as_bytes(&v)).unwrap();
 }
 
@@ -130,6 +133,7 @@ fn norm_w(repo: &inkwell_st::StRepo, name: &str, n: usize) -> inkwell_cuda::DevB
     b
 }
 
+#[derive(Debug)]
 struct Lw {
     q: Exl, k: Exl, v: Exl, o: Exl,
     kctx: Exl, vctx: Exl,
@@ -138,8 +142,9 @@ struct Lw {
     qn: inkwell_cuda::DevBuf, kn: inkwell_cuda::DevBuf, knctx: inkwell_cuda::DevBuf,
 }
 
-/// DSpark draft head. One `cycle()` per verify pass:
-/// `accept` (ctx_append + bookkeeping) then `propose` -> next `[anchor, 7 drafts]`.
+/// DSpark draft head. One [`Self::propose`] per verify pass after
+/// [`Self::ctx_append`].
+#[derive(Debug)]
 pub struct Mtp {
     w: Vec<Lw>,
     rnn: Exl, hout: Exl,
@@ -177,9 +182,11 @@ pub struct Mtp {
     feats: *const f32,
     /// first ctx position ever written (rows below are zeros — mask them out).
     lo: i64,
+    /// row capacity of `kc`/`vc` (ctx_append writes `NB` rows past `c`).
+    maxctx: i64,
 }
 
-pub fn dev_sync() { unsafe { inkwell_cuda::DevBuf::sync() } }
+pub fn dev_sync() { inkwell_cuda::DevBuf::sync() }
 
 impl Mtp {
     /// `un_desc`: `(trel, suh, svh, k, n, ka, halfk, scratch)` of the target's
@@ -284,6 +291,7 @@ impl Mtp {
             _repo: repo,
             feats,
             lo: -1,
+            maxctx: maxctx as i64,
         };
         if std::env::var_os("INKWELL_MTP_ORACLE").is_some() {
             unsafe {
@@ -307,9 +315,14 @@ impl Mtp {
 
     /// ctx_append: write draft-ctx K/V of `feats` rows at `pos[c..c+7]` for all layers.
     /// `feats` = the runner's tap slab from the block at base position `c`.
+    ///
+    /// # Panics
+    /// When `c` would write past the `kc`/`vc` row capacity.
     pub fn ctx_append(&mut self, c: i64) {
         if std::env::var_os("INKWELL_MTP_NOCTX").is_some() { if self.lo < 0 { self.lo = c; } return; }
         if self.lo < 0 { self.lo = c; }
+        assert!(c + NB as i64 <= self.maxctx + NB as i64 + 8,
+            "draft ctx_append at {c} would write past the {}-row draft KV cache", self.maxctx + NB as i64 + 8);
         if std::env::var_os("INKWELL_MTP_DUMP").is_some() {
             unsafe {
                 inkwell_cuda::DevBuf::sync();
@@ -356,7 +369,7 @@ impl Mtp {
         unsafe {
             // x[0] = rms(embd[anchor]) * embed_norm (host) ; rows 1..7 = mask_embed
             let mut e = vec![0f32; H];
-            let row = unsafe { std::slice::from_raw_parts(self.embd.add(anchor as usize * self.embd_stride), H * 2) };
+            let row = std::slice::from_raw_parts(self.embd.add(anchor as usize * self.embd_stride), H * 2);
             bf16_to_f32(row, &mut e);
             let ss: f32 = e.iter().map(|v| v * v).sum::<f32>() / H as f32;
             let inv = (ss + EPS).sqrt().recip();
@@ -517,7 +530,6 @@ impl Mtp {
             for i in 1..NB {
                 let mx = self.dz[i].iter().copied().fold(f32::NEG_INFINITY, f32::max);
                 let lse = mx + self.dz[i].iter().map(|v| (v - mx).exp()).sum::<f32>().ln();
-                cum += 0.0; // keep f64
                 let p = (mx - lse).exp() as f64;
                 if cum * p < theta { break; }
                 cum *= p;
@@ -526,21 +538,6 @@ impl Mtp {
             *kp = (kd + 1).min(NB);
             out
         }
-    }
-
-    /// One draft-and-verify cycle: append ctx rows for the verify block at
-    /// `c_old`, then propose. `tgt[j]` = target argmax of verify row j;
-    /// `a` = accepted prefix length (drafts matched rows 0..a-1); emits
-    /// `a + 1` tokens ending with `tgt[a]`. Returns `[anchor, 7 drafts]` for
-    /// the next verify pass at position `c_old + a + 1`.
-    #[allow(dead_code)]
-    pub fn cycle(&mut self, tgt: &[u32; NB], a: usize, c_old: i64) -> ([u32; NB], i64) {
-        self.ctx_append(c_old);
-        let c_new = c_old + a as i64 + 1;
-        let anchor = tgt[a];
-        let mut kp = NB;
-        let out = self.propose(c_new, anchor, a, &mut kp);
-        (out, c_new)
     }
 }
 

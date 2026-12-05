@@ -293,7 +293,7 @@ unsafe extern "C" fn moe_cb(dst: *mut c_void, _ith: i32, _nth: i32, ud: *mut c_v
 /// Cast the callback to the `usize` the FFI boundary expects.
 #[must_use]
 pub fn moe_cb_addr() -> usize {
-    moe_cb as usize
+    moe_cb as *const () as usize
 }
 
 /// One EXL3 descriptor table (`u64[128][4]`). Default: device memory, so
@@ -350,6 +350,7 @@ pub fn exl3_descs_v2_ok(descs: &[u64]) -> bool {
     }))
 }
 
+#[derive(Debug)]
 pub struct MoeExl3Call {
     /// Shared per-layer EXL3 bindings.
     pub args: *const MoeArgsExl3,
@@ -590,7 +591,7 @@ unsafe extern "C" fn moe_cb_exl3(dst: *mut c_void, _ith: i32, _nth: i32, ud: *mu
 /// Callback address for the EXL3 MoE custom op.
 #[must_use]
 pub fn moe_cb_exl3_addr() -> usize {
-    moe_cb_exl3 as usize
+    moe_cb_exl3 as *const () as usize
 }
 
 /// Global VRAM expert pool shared by all layers' verify (ntok) calls:
@@ -653,12 +654,23 @@ fn vscratch() -> &'static VScratch {
     })
 }
 
-/// Union-batched MoE callback for the 8-token verify block.
-/// src = [x8 (n_embd×8 f32), ids8 (8×8 i32), w8 (8×8 f32)]; dst = [n_embd, 8].
-#[expect(clippy::cast_ptr_alignment, clippy::too_many_lines, reason = "custom op")]
 /// Verify-length bound for the union expand (kp*8 slots); 64 = full block.
 pub static SPEC_NSLOTS: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(64);
 
+/// Slots the verify-path [`VScratch`] arrays hold.
+const VSLOTS: i32 = 64;
+
+/// `SPEC_NSLOTS` clamped to what [`VScratch`] can hold, so a bogus
+/// `kp * 8` cannot make the union expand index past the scratch arrays.
+fn spec_nslots() -> i32 {
+    let n = SPEC_NSLOTS.load(std::sync::atomic::Ordering::Relaxed);
+    assert!(n > 0, "SPEC_NSLOTS must be positive, got {n}");
+    n.min(VSLOTS)
+}
+
+/// Union-batched MoE callback for the 8-token verify block.
+/// src = [x8 (n_embd×8 f32), ids8 (8×8 i32), w8 (8×8 f32)]; dst = [n_embd, 8].
+#[expect(clippy::cast_ptr_alignment, clippy::too_many_lines, reason = "custom op")]
 unsafe extern "C" fn moe_cb_exl3_ntok(dst: *mut c_void, _ith: i32, _nth: i32, ud: *mut c_void) {
     let a = unsafe { &*ud.cast::<MoeArgsExl3>() };
     let st = staging();
@@ -708,12 +720,28 @@ unsafe extern "C" fn moe_cb_exl3_ntok(dst: *mut c_void, _ith: i32, _nth: i32, ud
             st.sdescs_u.lock().expect("su").dev_ptr(),
             st.sdescs_d.lock().expect("sd").dev_ptr(),
             a.on_dev, a.v2_descs_ok, key_base,
-            SPEC_NSLOTS.load(std::sync::atomic::Ordering::Relaxed), hm, gexp, soff, fl);
+            spec_nslots(), hm, gexp, soff, fl);
     }
 }
 
 /// Callback address for the union-batched EXL3 MoE custom op.
 #[must_use]
 pub fn moe_cb_exl3_ntok_addr() -> usize {
-    moe_cb_exl3_ntok as usize
+    moe_cb_exl3_ntok as *const () as usize
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{spec_nslots, SPEC_NSLOTS, VSLOTS};
+    use std::sync::atomic::Ordering;
+
+    /// The verify expand indexes 64-slot scratch arrays: a larger
+    /// `kp * 8` bound must clamp instead of running past them.
+    #[test]
+    fn spec_nslots_clamps_to_the_vscratch_depth() {
+        let prev = SPEC_NSLOTS.swap(VSLOTS * 2, Ordering::Relaxed);
+        assert_eq!(spec_nslots(), VSLOTS);
+        SPEC_NSLOTS.store(prev.max(1), Ordering::Relaxed);
+        assert_eq!(spec_nslots(), prev.max(1).min(VSLOTS));
+    }
 }

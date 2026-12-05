@@ -61,7 +61,9 @@ fn top16(logits: &[f32], chosen: u32) -> [(u32, f32); 16] {
             top.insert(0, e);
         }
     } else {
-        let v = logits[usize::try_from(chosen).expect("chosen index fits usize")];
+        // A chosen id past the logits row must not index out of bounds: record
+        // it with a zero score instead of panicking on a corrupt id.
+        let v = logits.get(usize::try_from(chosen).unwrap_or(usize::MAX)).copied().unwrap_or(0.0);
         top.insert(0, (chosen, v));
         top.truncate(16);
     }
@@ -93,4 +95,27 @@ pub fn write_record(step: u32, token: u32, x: &[f32], logits: &[f32]) {
         .file
         .write_all(&rec)
         .expect("write INKWELL_DUMP_HEAD record");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::top16;
+
+    #[test]
+    fn top16_orders_by_score_and_pins_chosen_first() {
+        let logits = [0.5f32, 3.0, -1.0, 2.0];
+        let top = top16(&logits, 2);
+        assert_eq!(top[0], (2, -1.0), "chosen id must lead the record");
+        assert_eq!(top[1], (1, 3.0), "remaining entries stay score-ordered");
+        assert_eq!(top[2], (3, 2.0));
+        assert_eq!(top[3], (0, 0.5));
+    }
+
+    #[test]
+    fn top16_does_not_panic_on_out_of_range_chosen() {
+        let logits = [0.5f32, 3.0];
+        let top = top16(&logits, u32::MAX);
+        assert_eq!(top[0], (u32::MAX, 0.0), "out-of-range id records a zero score");
+        assert_eq!(top[1], (1, 3.0));
+    }
 }

@@ -16,13 +16,12 @@ impl Ptr {
 
 
 
-/// The whole compute context: ggml context + cuda backend + gallocr.
+/// The whole compute context: ggml context + cuda backend.
 #[derive(Debug)]
 pub struct Rt {
     ctx: Ptr,
     backend: Ptr,
     buft: Ptr,
-    galloc: Ptr,
 }
 
 impl Rt {
@@ -37,15 +36,8 @@ impl Rt {
             let backend = Ptr(inkwell_ggml::ink_backend_cuda(0));
             assert!(!backend.is_null(), "cuda backend init");
             let buft = Ptr(inkwell_ggml::ink_cuda_buft(0));
-            let galloc = Ptr(inkwell_ggml::ink_gallocr(buft.0));
-            Self { ctx, backend, buft, galloc }
+            Self { ctx, backend, buft }
         }
-    }
-
-    /// Host pinned buffer type (for experts streamed over `PCIe`).
-    #[must_use]
-    pub fn host_buft() -> Ptr {
-        Ptr(unsafe { inkwell_ggml::ink_cuda_host_buft() })
     }
 
     /// Device buffer type.
@@ -63,23 +55,6 @@ impl Rt {
         let b = unsafe { inkwell_ggml::ink_buf_alloc(buft.0, bytes) };
         assert!(!b.is_null(), "buf alloc {bytes}");
         Buf(Ptr(b))
-    }
-
-    /// New graph.
-    #[must_use]
-    pub fn graph(&self) -> Ptr {
-        Ptr(unsafe { inkwell_ggml::ink_graph_new(self.ctx.0, 32768) })
-    }
-
-    /// Alloc + compute a graph.
-    ///
-    /// # Panics
-    /// On alloc or compute failure.
-    pub fn compute(&self, graph: Ptr) {
-        unsafe {
-            assert!(inkwell_ggml::ink_alloc_graph(self.galloc.0, graph.0), "alloc graph");
-            assert_eq!(inkwell_ggml::ink_compute(self.backend.0, graph.0), 0, "compute");
-        }
     }
 
     /// The ggml context.
@@ -177,7 +152,6 @@ pub mod t {
     op2!(ssm_conv, ink_ssm_conv);
     op2!(get_rows, ink_get_rows);
     op2!(repeat, ink_repeat);
-    op2!(cpy, ink_cpy);
     /// concat on `dim`.
     #[must_use]
     pub fn concat(c: Ptr, a: Ptr, b: Ptr, dim: i32) -> Ptr {
@@ -187,11 +161,6 @@ pub mod t {
     #[must_use]
     pub fn mul_mat_id(c: Ptr, as_: Ptr, b: Ptr, ids: Ptr) -> Ptr {
         Ptr(unsafe { inkwell_ggml::ink_mul_mat_id(c.0, as_.0, b.0, ids.0) })
-    }
-    /// `add_id`.
-    #[must_use]
-    pub fn add_id(c: Ptr, a: Ptr, b: Ptr, ids: Ptr) -> Ptr {
-        Ptr(unsafe { inkwell_ggml::ink_add_id(c.0, a.0, b.0, ids.0) })
     }
     /// `set_rows` (dst, src, idx).
     #[must_use]
@@ -218,18 +187,10 @@ pub mod t {
     op1!(sqrt, ink_sqrt);
     op1!(log, ink_log);
     op1!(silu, ink_silu);
-    op1!(gelu, ink_gelu);
-    op1!(gelu_quick, ink_gelu_quick);
-    op1!(softplus, ink_softplus);
     /// `sum_rows`.
     #[must_use]
     pub fn sum_rows(c: Ptr, a: Ptr) -> Ptr {
         Ptr(unsafe { inkwell_ggml::ink_sum_rows(c.0, a.0) })
-    }
-    /// `dup`.
-    #[must_use]
-    pub fn dup(c: Ptr, a: Ptr) -> Ptr {
-        Ptr(unsafe { inkwell_ggml::ink_dup(c.0, a.0) })
     }
     op1!(cont, ink_cont);
     op1!(transpose, ink_transpose);
@@ -294,14 +255,6 @@ pub mod t {
     pub fn view3(c: Ptr, a: Ptr, n0: i64, n1: i64, n2: i64, s1: i64, s2: i64, off: i64) -> Ptr {
         Ptr(unsafe { inkwell_ggml::ink_view_3d(c.0, a.0, n0, n1, n2, s1, s2, off) })
     }
-    pub fn view4(c: Ptr, a: Ptr, n0: i64, n1: i64, n2: i64, n3: i64, s1: i64, s2: i64, s3: i64, off: i64) -> Ptr {
-        Ptr(unsafe { inkwell_ggml::ink_view_4d(c.0, a.0, n0, n1, n2, n3, s1, s2, s3, off) })
-    }
-    /// pad: [p0 p1 p2 p3] extra elements per dim.
-    #[must_use]
-    pub fn pad(c: Ptr, a: Ptr, p0: i32, p1: i32, p2: i32, p3: i32) -> Ptr {
-        Ptr(unsafe { inkwell_ggml::ink_pad(c.0, a.0, p0, p1, p2, p3) })
-    }
     /// `cast`.
     #[must_use]
     pub fn cast(c: Ptr, a: Ptr, ty: i32) -> Ptr {
@@ -311,20 +264,6 @@ pub mod t {
     #[must_use]
     pub fn soft_max(c: Ptr, a: Ptr, mask: Ptr, scale: f32, mb: f32) -> Ptr {
         Ptr(unsafe { inkwell_ggml::ink_soft_max_ext(c.0, a.0, mask.0, scale, mb) })
-    }
-    /// `flash_attn_ext` + sinks.
-    #[must_use]
-    pub fn flash_attn(c: Ptr, q: Ptr, k: Ptr, v: Ptr, mask: Ptr, sinks: Ptr, scale: f32, mb: f32, lsc: f32) -> Ptr {
-        let t = Ptr(unsafe { inkwell_ggml::ink_flash_attn_ext(c.0, q.0, k.0, v.0, mask.0, scale, mb, lsc) });
-        if !sinks.is_null() {
-            unsafe { inkwell_ggml::ink_flash_attn_ext_add_sinks(t.0, sinks.0) };
-        }
-        t
-    }
-    /// name (debug).
-    #[must_use]
-    pub fn named(t: Ptr, name: &std::ffi::CStr) -> Ptr {
-        Ptr(unsafe { inkwell_ggml::ink_set_name(t.0, name.as_ptr()) })
     }
     /// mark output.
     pub fn output(t: Ptr) {
