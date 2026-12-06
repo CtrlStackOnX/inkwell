@@ -147,38 +147,38 @@ impl InklingConfig {
     /// `ConfigError` when required metadata is missing, mistyped, or malformed.
     pub fn from_gguf(g: &GgufFile) -> Result<Self, ConfigError> {
         let m = &g.meta;
-        let p = "inkling2_loop.";
-        let k = |s: &str| format!("{p}{s}");
+        // Keys are `&'static str` literals so the lookup table costs no
+        // per-field allocation; the metadata map owns its `String` keys.
         let cfg = InklingConfig {
-            n_layer: meta_u32(m, &k("block_count"))?,
-            n_loop: meta_u32(m, &k("loop.count"))?,
-            loop_start: meta_u32(m, &k("loop.start"))?,
-            loop_end: meta_u32(m, &k("loop.end"))?,
-            loop_gate_rank: meta_u32(m, &k("loop.gate_rank"))?,
-            n_embd: meta_u32(m, &k("embedding_length"))?,
-            n_head: arr(m, &k("attention.head_count"), 0)?,
-            n_head_kv: arr(m, &k("attention.head_count_kv"), 0)?,
-            head_dim: meta_u32(m, &k("attention.key_length"))?,
-            n_rel: meta_u32(m, &k("attention.relative_length"))?,
-            rel_extent: meta_u32(m, &k("attention.relative_extent"))?,
-            swa: meta_u32(m, &k("attention.sliding_window"))?,
-            n_expert: meta_u32(m, &k("expert_count"))?,
-            n_expert_used: meta_u32(m, &k("expert_used_count"))?,
-            expert_ff: meta_u32(m, &k("expert_feed_forward_length"))?,
-            vocab: meta_u32(m, &k("vocab_size"))?,
-            ctx_train: meta_u32(m, &k("context_length"))?,
-            qk_clip: meta_f32(m, &k("attention.qk_clip"))?,
-            rel_clip: meta_f32(m, &k("attention.relative_clip"))?,
-            softcap: meta_f32(m, &k("final_logit_softcapping"))?,
-            attn_res_block_size: meta_u32(m, &k("attn_res.block_size"))?,
-            situ_beta: meta_f32(m, &k("activation.situ_beta"))?,
-            situ_linear_beta: meta_f32(m, &k("activation.situ_linear_beta"))?,
-            expert_weights_scale: meta_f32(m, &k("expert_weights_scale"))?,
-            log_scale_alpha: meta_f32(m, &k("attention.log_scale_alpha"))?,
-            log_scale_floor: meta_u32(m, &k("attention.log_scale_floor"))?,
-            sconv_l_cache: meta_u32(m, &k("shortconv.l_cache"))?,
-            vocab_unpadded: meta_u32(m, &k("vocab_size_unpadded"))?,
-            rms_eps: meta_f32(m, &k("attention.layer_norm_rms_epsilon"))?,
+            n_layer: meta_u32(m, "inkling2_loop.block_count")?,
+            n_loop: meta_u32(m, "inkling2_loop.loop.count")?,
+            loop_start: meta_u32(m, "inkling2_loop.loop.start")?,
+            loop_end: meta_u32(m, "inkling2_loop.loop.end")?,
+            loop_gate_rank: meta_u32(m, "inkling2_loop.loop.gate_rank")?,
+            n_embd: meta_u32(m, "inkling2_loop.embedding_length")?,
+            n_head: arr(m, "inkling2_loop.attention.head_count", 0)?,
+            n_head_kv: arr(m, "inkling2_loop.attention.head_count_kv", 0)?,
+            head_dim: meta_u32(m, "inkling2_loop.attention.key_length")?,
+            n_rel: meta_u32(m, "inkling2_loop.attention.relative_length")?,
+            rel_extent: meta_u32(m, "inkling2_loop.attention.relative_extent")?,
+            swa: meta_u32(m, "inkling2_loop.attention.sliding_window")?,
+            n_expert: meta_u32(m, "inkling2_loop.expert_count")?,
+            n_expert_used: meta_u32(m, "inkling2_loop.expert_used_count")?,
+            expert_ff: meta_u32(m, "inkling2_loop.expert_feed_forward_length")?,
+            vocab: meta_u32(m, "inkling2_loop.vocab_size")?,
+            ctx_train: meta_u32(m, "inkling2_loop.context_length")?,
+            qk_clip: meta_f32(m, "inkling2_loop.attention.qk_clip")?,
+            rel_clip: meta_f32(m, "inkling2_loop.attention.relative_clip")?,
+            softcap: meta_f32(m, "inkling2_loop.final_logit_softcapping")?,
+            attn_res_block_size: meta_u32(m, "inkling2_loop.attn_res.block_size")?,
+            situ_beta: meta_f32(m, "inkling2_loop.activation.situ_beta")?,
+            situ_linear_beta: meta_f32(m, "inkling2_loop.activation.situ_linear_beta")?,
+            expert_weights_scale: meta_f32(m, "inkling2_loop.expert_weights_scale")?,
+            log_scale_alpha: meta_f32(m, "inkling2_loop.attention.log_scale_alpha")?,
+            log_scale_floor: meta_u32(m, "inkling2_loop.attention.log_scale_floor")?,
+            sconv_l_cache: meta_u32(m, "inkling2_loop.shortconv.l_cache")?,
+            vocab_unpadded: meta_u32(m, "inkling2_loop.vocab_size_unpadded")?,
+            rms_eps: meta_f32(m, "inkling2_loop.attention.layer_norm_rms_epsilon")?,
         };
         cfg.validate()?;
         Ok(cfg)
@@ -192,24 +192,68 @@ impl InklingConfig {
     pub fn validate(&self) -> Result<(), ConfigError> {
         for (name, v) in [
             ("n_layer", self.n_layer),
+            // `n_loop == 0` silently empties the loop region in `visits`,
+            // `build_schedule` and `KvPlan`, so the model would run with the
+            // middle layers dropped instead of repeated.
+            ("n_loop", self.n_loop),
             ("n_head", self.n_head),
             ("n_head_kv", self.n_head_kv),
             ("head_dim", self.head_dim),
             ("n_embd", self.n_embd),
+            ("n_expert", self.n_expert),
+            ("expert_ff", self.expert_ff),
+            ("n_rel", self.n_rel),
+            ("loop_gate_rank", self.loop_gate_rank),
             ("attn_res_block_size", self.attn_res_block_size),
-            // Kernels divide by these or use them as a window/vocab bound.
+            // Kernels divide by these or use them as a window/vocab/log bound.
             ("swa", self.swa),
             ("rel_extent", self.rel_extent),
             ("vocab", self.vocab),
+            ("ctx_train", self.ctx_train),
+            ("log_scale_floor", self.log_scale_floor),
+            ("sconv_l_cache", self.sconv_l_cache),
         ] {
             if v == 0 {
                 return Err(ConfigError::Invalid(format!("{name} must be > 0")));
+            }
+        }
+        // A NaN/inf scale or clip would propagate into every kernel that
+        // multiplies by it.
+        for (name, v) in [
+            ("qk_clip", self.qk_clip),
+            ("rel_clip", self.rel_clip),
+            ("softcap", self.softcap),
+            ("situ_beta", self.situ_beta),
+            ("situ_linear_beta", self.situ_linear_beta),
+            ("expert_weights_scale", self.expert_weights_scale),
+            ("log_scale_alpha", self.log_scale_alpha),
+        ] {
+            if !v.is_finite() {
+                return Err(ConfigError::Invalid(format!(
+                    "{name} must be finite, got {v}"
+                )));
             }
         }
         if !(self.rms_eps.is_finite() && self.rms_eps > 0.0) {
             return Err(ConfigError::Invalid(format!(
                 "rms_eps must be finite and > 0, got {}",
                 self.rms_eps
+            )));
+        }
+        // Attention width is `n_head * head_dim`; reject a product that cannot
+        // be represented before it reaches the kernels. (No equality with
+        // `n_embd`: `attn_q` is [n_embd, n_head*head_dim] — 3072 vs 2304 on
+        // the shipped checkpoint.)
+        if self.n_head.checked_mul(self.head_dim).is_none() {
+            return Err(ConfigError::Invalid(format!(
+                "n_head {} * head_dim {} overflows u32",
+                self.n_head, self.head_dim
+            )));
+        }
+        if self.vocab_unpadded > self.vocab {
+            return Err(ConfigError::Invalid(format!(
+                "vocab_unpadded {} > vocab {}",
+                self.vocab_unpadded, self.vocab
             )));
         }
         if self.loop_start > self.loop_end {
@@ -233,11 +277,31 @@ impl InklingConfig {
         Ok(())
     }
 
+    /// Every `(layer, pass)` of the execution schedule, in order.
+    ///
+    /// Pre-loop layers `0..loop_start` run once with pass `0`, the middle
+    /// region `loop_start..loop_end` runs `n_loop` times (passes
+    /// `1..=n_loop`), then the post-loop layers `loop_end..n_layer` run once
+    /// with pass `0`. This is the single source of truth for the visit order:
+    /// [`Self::n_visits`], `KvPlan` and `build_schedule` all derive from it.
+    pub fn visits(&self) -> impl Iterator<Item = (u32, u32)> {
+        let (start, end, loop_passes, layers) =
+            (self.loop_start, self.loop_end, self.n_loop, self.n_layer);
+        (0..start)
+            .map(|layer| (layer, 0))
+            .chain(
+                (1..=loop_passes).flat_map(move |pass| {
+                    (start..end).map(move |layer| (layer, pass))
+                }),
+            )
+            .chain((end..layers).map(|layer| (layer, 0)))
+    }
+
     /// Layer-visits per token: `0..loop_start`, then `loop_start..loop_end`
     /// repeated `n_loop` times, then `loop_end..n_layer`.
     ///
-    /// Saturates instead of wrapping; `validate` makes the gaps non-negative
-    /// for configs obtained from [`Self::from_gguf`].
+    /// Equal to `self.visits().count()` for every config `validate` accepts;
+    /// saturates instead of wrapping at `u32::MAX`.
     #[must_use]
     pub fn n_visits(&self) -> u32 {
         let looped = self
@@ -579,5 +643,140 @@ mod tests {
         let mut huge = cfg.clone();
         huge.n_loop = u32::MAX;
         assert_eq!(huge.n_visits(), u32::MAX);
+    }
+
+    #[test]
+    fn visits_yields_the_checkpoint_schedule_in_order() {
+        let cfg = InklingConfig::rexl3();
+        let visits: Vec<(u32, u32)> = cfg.visits().collect();
+        assert_eq!(visits.len(), 48);
+        assert_eq!(visits.len(), cfg.n_visits() as usize);
+        // 0..6 once, 6..18 three times, 18..24 once
+        let mut want: Vec<(u32, u32)> = (0..6).map(|l| (l, 0)).collect();
+        for pass in 1..=3 {
+            want.extend((6..18).map(|l| (l, pass)));
+        }
+        want.extend((18..24).map(|l| (l, 0)));
+        assert_eq!(visits, want);
+        // every loop pass covers the loop region exactly once
+        for pass in 1..=cfg.n_loop {
+            let layers: Vec<u32> =
+                visits.iter().filter(|&&(_, p)| p == pass).map(|&(l, _)| l).collect();
+            assert_eq!(layers, (cfg.loop_start..cfg.loop_end).collect::<Vec<_>>());
+        }
+        // pass 0 appears only on the pre/post-loop layers
+        for &(layer, pass) in &visits {
+            if pass == 0 {
+                assert!(
+                    layer < cfg.loop_start || layer >= cfg.loop_end,
+                    "layer {layer} ran outside the loop region with pass 0"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn visits_count_agrees_with_n_visits() {
+        let mut cases = vec![InklingConfig::rexl3()];
+        // one pass, empty loop region, no loop region at all
+        let mut one = InklingConfig::rexl3();
+        one.n_loop = 1;
+        cases.push(one);
+        let mut empty = InklingConfig::rexl3();
+        empty.loop_end = empty.loop_start;
+        cases.push(empty);
+        let mut plain = InklingConfig::rexl3();
+        plain.loop_start = 0;
+        plain.loop_end = 0;
+        cases.push(plain);
+        // a short model: fewer layers than the loop region
+        let mut small = InklingConfig::rexl3();
+        small.n_layer = 4;
+        small.loop_start = 1;
+        small.loop_end = 3;
+        small.n_loop = 2;
+        cases.push(small);
+        // out-of-range loop bounds still agree (empty ranges both sides)
+        let mut broken = InklingConfig::rexl3();
+        broken.loop_start = 24;
+        broken.loop_end = 0;
+        cases.push(broken);
+        for cfg in cases {
+            assert_eq!(
+                cfg.visits().count(),
+                cfg.n_visits() as usize,
+                "visits/n_visits disagree for {cfg:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn zero_loop_passes_is_rejected() {
+        let err = invalid("inkling2_loop.loop.count", TestMeta::U32(0));
+        assert!(err.to_string().contains("n_loop"), "{err}");
+        let mut cfg = InklingConfig::rexl3();
+        cfg.n_loop = 0;
+        assert!(cfg.validate().unwrap_err().to_string().contains("n_loop"));
+    }
+
+    #[test]
+    fn zero_counts_that_shape_the_model_are_rejected() {
+        for (key, field) in [
+            ("inkling2_loop.expert_count", "n_expert"),
+            ("inkling2_loop.expert_feed_forward_length", "expert_ff"),
+            ("inkling2_loop.attention.relative_length", "n_rel"),
+            ("inkling2_loop.loop.gate_rank", "loop_gate_rank"),
+            ("inkling2_loop.shortconv.l_cache", "sconv_l_cache"),
+            ("inkling2_loop.context_length", "ctx_train"),
+            ("inkling2_loop.attention.log_scale_floor", "log_scale_floor"),
+        ] {
+            let err = invalid(key, TestMeta::U32(0));
+            assert!(err.to_string().contains(field), "{key}: {err}");
+        }
+    }
+
+    #[test]
+    fn non_finite_scalars_are_rejected() {
+        for key in [
+            "inkling2_loop.attention.qk_clip",
+            "inkling2_loop.attention.relative_clip",
+            "inkling2_loop.final_logit_softcapping",
+            "inkling2_loop.activation.situ_beta",
+            "inkling2_loop.activation.situ_linear_beta",
+            "inkling2_loop.expert_weights_scale",
+            "inkling2_loop.attention.log_scale_alpha",
+        ] {
+            for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+                let err = invalid(key, TestMeta::F32(bad));
+                assert!(err.to_string().contains("must be finite"), "{key}: {err}");
+            }
+        }
+    }
+
+    #[test]
+    fn attention_width_overflow_is_rejected() {
+        let mut cfg = InklingConfig::rexl3();
+        cfg.n_head = u32::MAX;
+        cfg.head_dim = 128;
+        let err = cfg.validate().unwrap_err().to_string();
+        assert!(err.contains("n_head"), "{err}");
+        assert!(err.contains("overflows"), "{err}");
+    }
+
+    #[test]
+    fn unpadded_vocab_above_vocab_is_rejected() {
+        let err = invalid("inkling2_loop.vocab_size_unpadded", TestMeta::U32(2));
+        assert!(err.to_string().contains("vocab_unpadded"), "{err}");
+        let mut cfg = InklingConfig::rexl3();
+        cfg.vocab_unpadded = cfg.vocab + 1;
+        assert!(cfg.validate().unwrap_err().to_string().contains("vocab_unpadded"));
+        // padding the vocab (unpadded < vocab) stays legal
+        cfg.vocab_unpadded = cfg.vocab - 1;
+        cfg.validate().expect("padded vocab is valid");
+    }
+
+    #[test]
+    fn shipped_config_validates() {
+        InklingConfig::rexl3().validate().expect("rexl3 config is valid");
     }
 }

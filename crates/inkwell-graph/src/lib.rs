@@ -146,6 +146,8 @@ pub struct Visit {
 fn layer_ops(cfg: &InklingConfig, layer: u32, pass: u32) -> Vec<Op> {
     let conv = cfg.is_conv_layer(layer);
     let in_loop = layer >= cfg.loop_start && layer < cfg.loop_end;
+    // channels of one K or V tensor: `n_head_kv * head_dim`
+    let kv_dim = cfg.n_head_kv * cfg.head_dim;
     let mut ops = Vec::with_capacity(40);
 
     // 1. depth mix for attention inputs (all layers except blk.0)
@@ -192,7 +194,7 @@ fn layer_ops(cfg: &InklingConfig, layer: u32, pass: u32) -> Vec<Op> {
     ops.push(Op::ShortConv {
         w: W("attn_v_conv"),
         dynamic: conv.then_some(W("attn_v_conv_proj")),
-        offset: cfg.n_head_kv * cfg.head_dim,
+        offset: kv_dim,
     });
     ops.push(Op::VNorm);
     ops.push(Op::Clip { scale: Some(W("attn_rel_clip")), threshold: cfg.rel_clip });
@@ -208,7 +210,7 @@ fn layer_ops(cfg: &InklingConfig, layer: u32, pass: u32) -> Vec<Op> {
     ops.push(Op::ShortConv {
         w: W("attn_post_conv"),
         dynamic: None,
-        offset: 2 * cfg.n_head_kv * cfg.head_dim,
+        offset: 2 * kv_dim,
     });
 
     // 7. residual/block-stack split
@@ -231,7 +233,7 @@ fn layer_ops(cfg: &InklingConfig, layer: u32, pass: u32) -> Vec<Op> {
     ops.push(Op::ShortConv {
         w: W("ffn_post_conv"),
         dynamic: None,
-        offset: 2 * cfg.n_head_kv * cfg.head_dim + cfg.n_embd,
+        offset: 2 * kv_dim + cfg.n_embd,
     });
     ops.push(Op::Residual);
 
@@ -254,21 +256,14 @@ pub struct Schedule {
 /// Build the decode/prefill schedule for `cfg`.
 #[must_use]
 pub fn build_schedule(cfg: &InklingConfig) -> Schedule {
+    // `InklingConfig::visits` is the single source of truth for the order:
+    // pre-loop pass 0, `n_loop` passes over the loop region, post-loop pass 0.
     let mut visits = Vec::with_capacity(cfg.n_visits() as usize);
-    // pre-loop layers
-    for layer in 0..cfg.loop_start {
-        visits.push(Visit { layer, pass: 0, ops: layer_ops(cfg, layer, 0) });
-    }
-    // loop passes 1..=n_loop
-    for pass in 1..=cfg.n_loop {
-        for layer in cfg.loop_start..cfg.loop_end {
-            visits.push(Visit { layer, pass, ops: layer_ops(cfg, layer, pass) });
-        }
-    }
-    // post-loop layers
-    for layer in cfg.loop_end..cfg.n_layer {
-        visits.push(Visit { layer, pass: 0, ops: layer_ops(cfg, layer, 0) });
-    }
+    visits.extend(cfg.visits().map(|(layer, pass)| Visit {
+        layer,
+        pass,
+        ops: layer_ops(cfg, layer, pass),
+    }));
     Schedule {
         embed: Op::Embed,
         visits,
@@ -308,6 +303,26 @@ mod tests {
         assert!(matches!(s.embed, Op::Embed));
         assert!(matches!(s.head, Op::Head));
         assert!(matches!(s.message, Op::LoopMessage));
+    }
+
+    #[test]
+    fn schedule_agrees_with_config_visits() {
+        let shipped = InklingConfig::rexl3();
+        let mut one_pass = InklingConfig::rexl3();
+        one_pass.n_loop = 1;
+        let mut small = InklingConfig::rexl3();
+        small.n_layer = 5;
+        small.loop_start = 1;
+        small.loop_end = 3;
+        small.n_loop = 2;
+        for cfg in [shipped, one_pass, small] {
+            let s = build_schedule(&cfg);
+            let want: Vec<(u32, u32)> = cfg.visits().collect();
+            let got: Vec<(u32, u32)> =
+                s.visits.iter().map(|v| (v.layer, v.pass)).collect();
+            assert_eq!(got, want, "schedule order differs from cfg.visits()");
+            assert_eq!(s.visits.len(), cfg.n_visits() as usize);
+        }
     }
 
     #[test]

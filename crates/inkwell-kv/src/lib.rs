@@ -134,7 +134,12 @@ impl KvPlan {
     pub fn new(cfg: &InklingConfig, max_ctx: usize, ty: KvType, share: Share) -> Self {
         let n_kv = cfg.n_head_kv as usize;
         let head_dim = cfg.head_dim as usize;
-        let bytes_per_token = 2 * n_kv * head_dim * ty.elem_size();
+        // Saturating so a 32-bit target (or an absurd `head_dim`) cannot wrap
+        // the per-token stride into a small value.
+        let bytes_per_token = 2usize
+            .saturating_mul(n_kv)
+            .saturating_mul(head_dim)
+            .saturating_mul(ty.elem_size());
         let swa_window = cfg.swa as usize;
 
         let mut arenas = Vec::new();
@@ -153,39 +158,36 @@ impl KvPlan {
                     ArenaKind::Full { capacity } => capacity,
                 };
                 let id = arenas.len();
-                arenas.push(Arena { id, kind, ty, bytes_per_token, bytes: cap * bytes_per_token });
+                arenas.push(Arena {
+                    id,
+                    kind,
+                    ty,
+                    bytes_per_token,
+                    bytes: cap.saturating_mul(bytes_per_token),
+                });
                 id
             })
         };
 
         let mut visits = Vec::with_capacity(cfg.n_visits() as usize);
-        for pass in 0..=cfg.n_loop {
-            // loop passes 1..=n_loop cover layers loop_start..loop_end
-            let (a, b) = if pass == 0 {
-                (0, cfg.loop_start)
-            } else {
-                (cfg.loop_start, cfg.loop_end)
-            };
-            for layer in a..b {
-                let full = cfg.is_conv_layer(layer);
-                let arena = arena_for(layer, pass, full);
-                visits.push(Visit { index: visits.len(), layer, pass, arena, full });
-            }
-        }
-        // post-loop layers loop_end..n_layer with pass 0
-        for layer in cfg.loop_end..cfg.n_layer {
+        for (layer, pass) in cfg.visits() {
             let full = cfg.is_conv_layer(layer);
-            let arena = arena_for(layer, 0, full);
-            visits.push(Visit { index: visits.len(), layer, pass: 0, arena, full });
+            let arena = arena_for(layer, pass, full);
+            visits.push(Visit { index: visits.len(), layer, pass, arena, full });
         }
 
         Self { arenas, visits, share, swa_window }
     }
 
     /// Total KV bytes across all arenas.
+    ///
+    /// Saturates: an arena sized near `usize::MAX` caps the total instead of
+    /// wrapping.
     #[must_use]
     pub fn total_bytes(&self) -> usize {
-        self.arenas.iter().map(|a| a.bytes).sum()
+        self.arenas
+            .iter()
+            .fold(0, |acc, a| acc.saturating_add(a.bytes))
     }
 
     /// Bytes held by full-attention arenas (the part that grows with ctx).
@@ -194,14 +196,13 @@ impl KvPlan {
         self.arenas
             .iter()
             .filter(|a| matches!(a.kind, ArenaKind::Full { .. }))
-            .map(|a| a.bytes)
-            .sum()
+            .fold(0, |acc, a| acc.saturating_add(a.bytes))
     }
 
     /// Bytes held by sliding rings (context-independent).
     #[must_use]
     pub fn swa_bytes(&self) -> usize {
-        self.total_bytes() - self.full_bytes()
+        self.total_bytes().saturating_sub(self.full_bytes())
     }
 }
 
@@ -334,5 +335,87 @@ mod tests {
             plan.arenas.iter().filter(|a| matches!(a.kind, ArenaKind::Full { .. })).count(),
             4
         );
+    }
+
+    #[test]
+    fn plan_visit_order_matches_config_visits() {
+        let shipped = InklingConfig::rexl3();
+        let mut one_pass = InklingConfig::rexl3();
+        one_pass.n_loop = 1;
+        let mut no_loop_region = InklingConfig::rexl3();
+        no_loop_region.loop_end = no_loop_region.loop_start;
+        let mut small = InklingConfig::rexl3();
+        small.n_layer = 4;
+        small.loop_start = 1;
+        small.loop_end = 3;
+        small.n_loop = 2;
+        for cfg in [shipped, one_pass, no_loop_region, small] {
+            for share in [Share::PerPass, Share::LoopShared] {
+                let plan = KvPlan::new(&cfg, 1024, KvType::F8E4m3, share);
+                let want: Vec<(u32, u32)> = cfg.visits().collect();
+                let got: Vec<(u32, u32)> =
+                    plan.visits.iter().map(|v| (v.layer, v.pass)).collect();
+                assert_eq!(got, want, "visit order differs");
+                assert_eq!(plan.visits.len(), cfg.n_visits() as usize);
+                // `index` is the position in the flattened schedule
+                for (i, v) in plan.visits.iter().enumerate() {
+                    assert_eq!(v.index, i);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn arena_bytes_use_the_per_token_stride() {
+        let cfg = InklingConfig::rexl3();
+        let plan = KvPlan::new(&cfg, 4096, KvType::F32, Share::LoopShared);
+        let bpt = 2 * cfg.n_head_kv as usize * cfg.head_dim as usize * 4;
+        for a in &plan.arenas {
+            assert_eq!(a.bytes_per_token, bpt);
+            let cap = match a.kind {
+                ArenaKind::Sliding { window } => window,
+                ArenaKind::Full { capacity } => capacity,
+            };
+            assert_eq!(a.bytes, cap * bpt);
+        }
+    }
+
+    #[test]
+    fn extreme_context_saturates_instead_of_wrapping() {
+        let cfg = InklingConfig::rexl3();
+        let plan = KvPlan::new(&cfg, usize::MAX, KvType::F32, Share::LoopShared);
+        // every arena is either capped at usize::MAX or at its small sliding
+        // window; none wrapped to a tiny value
+        for a in &plan.arenas {
+            match a.kind {
+                ArenaKind::Full { capacity } => {
+                    assert_eq!(capacity, usize::MAX);
+                    assert_eq!(a.bytes, usize::MAX);
+                }
+                ArenaKind::Sliding { window } => {
+                    assert_eq!(a.bytes, window * a.bytes_per_token);
+                }
+            }
+        }
+        assert_eq!(plan.total_bytes(), usize::MAX);
+        assert_eq!(plan.full_bytes(), usize::MAX);
+        assert_eq!(plan.swa_bytes(), 0);
+    }
+
+    #[test]
+    fn slot_for_stays_inside_every_arena() {
+        let cfg = InklingConfig::rexl3();
+        let plan = KvPlan::new(&cfg, 16, KvType::F8E4m3, Share::PerPass);
+        for a in &plan.arenas {
+            let cap = match a.kind {
+                ArenaKind::Sliding { window } => window,
+                ArenaKind::Full { capacity } => capacity,
+            };
+            for pos in [0, 1, cap - 1, cap, cap + 1, 2 * cap, usize::MAX] {
+                let slot = a.slot_for(pos);
+                assert!(slot < cap, "{slot} out of range for cap {cap}");
+                assert_eq!(slot, a.slot_for(pos), "slot_for must be pure");
+            }
+        }
     }
 }

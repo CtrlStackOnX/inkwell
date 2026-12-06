@@ -2,8 +2,8 @@
 //!
 //! Port of `llama-moe-cache.cpp` (the dp4a/strata stack): a
 //! frequency-class LRU over expert slots. The GPU holds `n_slots`
-//! expert-sized banks; `slot_map[layer][expert]` gives the bank or
-//! `NONE`. Hits are counted in usage classes
+//! expert-sized banks; `slot_map[layer * n_expert + expert]` gives the
+//! bank or `NONE`. Hits are counted in usage classes
 //! `class = floor(log2(uses))`, and evictions always take the LRU of
 //! the lowest populated class — frequently reused experts survive.
 //!
@@ -38,9 +38,14 @@ impl ExpertLayout {
 }
 
 /// One slot's bookkeeping in the class-LRU.
+///
+/// `layer`/`expert` are stored decoded rather than as a packed
+/// `key = layer * n_expert + expert`, so the hot paths never pay for a
+/// `u32` division to recover the layer.
 #[derive(Debug, Clone, Copy)]
 struct Slot {
-    key: u32,      // layer * n_expert + expert, NONE if free
+    layer: u32, // NONE if free
+    expert: u32,
     lru_prev: u32, // intrusive linked list within its class
     lru_next: u32,
     free_next: u32, // intrusive singly-linked free list
@@ -62,11 +67,17 @@ pub struct Pager {
     tail: [u32; N_CLASS],
     /// head of the singly-linked free list (slot indices), NONE if full
     free_head: u32,
-    /// `slot_map[layer][expert]` -> slot or NONE
-    slot_map: Vec<Vec<u32>>,
+    /// flattened `slot_map[layer * n_expert + expert]` -> slot or NONE,
+    /// one contiguous allocation so a lookup is a single indexed load
+    slot_map: Vec<u32>,
     layout: ExpertLayout,
+    /// `n_expert` cached as `u32` (hot-path index math)
+    n_expert: u32,
     /// fill plan for the current batch: (layer, expert, slot)
     fills: Vec<(u32, u32, u32)>,
+    /// `pending_fill[slot]` -> index into `fills`, NONE if the slot has no
+    /// pending fill. Guarantees at most one fill entry per slot.
+    pending_fill: Vec<u32>,
     /// stats
     pub hits: u64,
     /// demand misses
@@ -99,9 +110,11 @@ impl Pager {
             n_layers,
             "bytes_per_expert must cover every layer"
         );
-        let slot_map = vec![vec![NONE; layout.n_expert]; n_layers];
-        let mut slots =
-            vec![Slot { key: NONE, lru_prev: NONE, lru_next: NONE, free_next: NONE, uses: 0 }; n_slots];
+        let slot_map = vec![NONE; n_layers * layout.n_expert];
+        let mut slots = vec![
+            Slot { layer: NONE, expert: NONE, lru_prev: NONE, lru_next: NONE, free_next: NONE, uses: 0 };
+            n_slots
+        ];
         // free list: 0 -> 1 -> ... -> n_slots-1 -> NONE
         for (i, s) in slots.iter_mut().enumerate() {
             s.free_next = if i + 1 < n_slots { (i + 1) as u32 } else { NONE };
@@ -112,8 +125,10 @@ impl Pager {
             tail: [NONE; N_CLASS],
             free_head: 0,
             slot_map,
+            n_expert: layout.n_expert as u32,
             layout,
             fills: Vec::new(),
+            pending_fill: vec![NONE; n_slots],
             hits: 0,
             misses: 0,
             prefetch_bytes: 0,
@@ -124,11 +139,6 @@ impl Pager {
     #[must_use]
     pub fn n_slots(&self) -> usize {
         self.slots.len()
-    }
-
-    /// Layer a slot key belongs to.
-    fn key_layer(&self, key: u32) -> u32 {
-        key / self.layout.n_expert as u32
     }
 
     /// Pop the head of the free list — O(1).
@@ -142,19 +152,40 @@ impl Pager {
         Some(s)
     }
 
-    fn unlink(&mut self, s: u32) {
+    /// Detach `s` from the LRU list of class `c`.
+    fn unlink(&mut self, s: u32, c: usize) {
         let (p, n) = (self.slots[s as usize].lru_prev, self.slots[s as usize].lru_next);
-        let c = class_of(self.slots[s as usize].uses);
         if p == NONE { self.head[c] = n; } else { self.slots[p as usize].lru_next = n; }
         if n == NONE { self.tail[c] = p; } else { self.slots[n as usize].lru_prev = p; }
+        self.slots[s as usize].lru_prev = NONE;
+        self.slots[s as usize].lru_next = NONE;
     }
 
-    fn link_mru(&mut self, s: u32) {
-        let c = class_of(self.slots[s as usize].uses);
+    /// Append `s` at the MRU tail of class `c`.
+    fn link_mru(&mut self, s: u32, c: usize) {
         self.slots[s as usize].lru_prev = self.tail[c];
         self.slots[s as usize].lru_next = NONE;
         if self.tail[c] == NONE { self.head[c] = s; } else { self.slots[self.tail[c] as usize].lru_next = s; }
         self.tail[c] = s;
+    }
+
+    /// Record a demand hit on `s`: bump `uses`, then make the slot the
+    /// MRU tail of its (possibly promoted) class.
+    ///
+    /// The steady state in a decode loop is a hit on a slot that is already
+    /// the MRU tail of the class it stays in. Then the list is already in
+    /// the right shape and the pointer surgery is skipped entirely.
+    fn touch(&mut self, s: u32) {
+        let old_c = class_of(self.slots[s as usize].uses);
+        let uses = self.slots[s as usize].uses.saturating_add(1);
+        let new_c = class_of(uses);
+        self.slots[s as usize].uses = uses;
+        // `lru_next == NONE` means the slot already is its class tail.
+        if new_c == old_c && self.slots[s as usize].lru_next == NONE {
+            return;
+        }
+        self.unlink(s, old_c);
+        self.link_mru(s, new_c);
     }
 
     /// Victim: a free slot (O(1)) or the LRU slot of the lowest populated
@@ -168,7 +199,7 @@ impl Pager {
         for c in 0..N_CLASS {
             let mut s = self.head[c];
             while s != NONE {
-                if self.key_layer(self.slots[s as usize].key) != protected {
+                if self.slots[s as usize].layer != protected {
                     return Some(s);
                 }
                 s = self.slots[s as usize].lru_next;
@@ -186,7 +217,7 @@ impl Pager {
         }
         let mut s = self.head[0];
         while s != NONE {
-            if self.key_layer(self.slots[s as usize].key) != protected {
+            if self.slots[s as usize].layer != protected {
                 return Some(s);
             }
             s = self.slots[s as usize].lru_next;
@@ -194,21 +225,34 @@ impl Pager {
         None
     }
 
-    fn evict_into(&mut self, slot: u32, key: u32) {
-        let old = self.slots[slot as usize].key;
-        let n_e = self.layout.n_expert as u32;
-        if old != NONE {
-            let l = (old / n_e) as usize;
-            let e = (old % n_e) as usize;
-            self.slot_map[l][e] = NONE;
-            self.unlink(slot);
+    /// Point `slot` at `(layer, expert)` and update the fill plan.
+    ///
+    /// A slot that already carries a pending fill keeps exactly one entry
+    /// in `fills`: it is rewritten in place, so `take_fills` can never hand
+    /// the caller weights for an expert that has already been evicted from
+    /// that slot.
+    fn evict_into(&mut self, slot: u32, layer: u32, expert: u32) {
+        let n_e = self.n_expert as usize;
+        let old_layer = self.slots[slot as usize].layer;
+        let old_expert = self.slots[slot as usize].expert;
+        if old_layer != NONE {
+            self.slot_map[old_layer as usize * n_e + old_expert as usize] = NONE;
+            let c = class_of(self.slots[slot as usize].uses);
+            self.unlink(slot, c);
         }
-        self.slots[slot as usize].key = key;
+        self.slots[slot as usize].layer = layer;
+        self.slots[slot as usize].expert = expert;
         self.slots[slot as usize].uses = 0;
-        self.link_mru(slot);
-        let l = (key / n_e) as usize;
-        let e = (key % n_e) as usize;
-        self.slot_map[l][e] = slot;
+        self.link_mru(slot, 0);
+        self.slot_map[layer as usize * n_e + expert as usize] = slot;
+
+        let pending = self.pending_fill[slot as usize];
+        if pending == NONE {
+            self.pending_fill[slot as usize] = self.fills.len() as u32;
+            self.fills.push((layer, expert, slot));
+        } else {
+            self.fills[pending as usize] = (layer, expert, slot);
+        }
     }
 
     /// Demand-resolve a layer's selected experts. Returns slots
@@ -232,32 +276,29 @@ impl Pager {
     pub fn resolve_into(&mut self, layer: u32, ids: &[u32], out: &mut Vec<u32>) {
         out.clear();
         let l = layer as usize;
-        if l >= self.slot_map.len() {
+        if l >= self.n_layers() {
             out.resize(ids.len(), NONE);
             return;
         }
-        let n_e = self.layout.n_expert as u32;
+        let n_e = self.n_expert;
+        let base = l * n_e as usize;
         for &e in ids {
             if e >= n_e {
                 out.push(NONE);
                 continue;
             }
-            let slot = self.slot_map[l][e as usize];
+            let slot = self.slot_map[base + e as usize];
             if slot == NONE {
                 self.misses += 1;
                 let Some(v) = self.victim(layer) else {
                     out.push(NONE);
                     continue;
                 };
-                self.evict_into(v, layer * n_e + e);
-                self.fills.push((layer, e, v));
+                self.evict_into(v, layer, e);
                 out.push(v);
             } else {
                 self.hits += 1;
-                self.unlink(slot);
-                self.slots[slot as usize].uses =
-                    self.slots[slot as usize].uses.saturating_add(1);
-                self.link_mru(slot);
+                self.touch(slot);
                 out.push(slot);
             }
         }
@@ -269,10 +310,11 @@ impl Pager {
     /// soon as no cold/free slot remains.
     pub fn prefetch(&mut self, layer: u32, ids: &[u32], budget: &mut usize) -> u32 {
         let l = layer as usize;
-        if l >= self.slot_map.len() {
+        if l >= self.n_layers() {
             return 0;
         }
-        let n_e = self.layout.n_expert as u32;
+        let n_e = self.n_expert;
+        let base = l * n_e as usize;
         let Some(&need) = self.layout.bytes_per_expert.get(l) else {
             return 0;
         };
@@ -281,20 +323,24 @@ impl Pager {
             if e >= n_e {
                 continue;
             }
-            if self.slot_map[l][e as usize] != NONE {
+            if self.slot_map[base + e as usize] != NONE {
                 continue; // already cached
             }
             if *budget < need {
                 break;
             }
             let Some(v) = self.cold_victim(layer) else { break };
-            self.evict_into(v, layer * n_e + e);
+            self.evict_into(v, layer, e);
             *budget -= need;
             self.prefetch_bytes += need as u64;
-            self.fills.push((layer, e, v));
             n += 1;
         }
         n
+    }
+
+    /// Number of layers this pager tracks.
+    fn n_layers(&self) -> usize {
+        self.layout.bytes_per_expert.len()
     }
 
     /// Pending fill count (for splitting prefetch vs demand fills).
@@ -306,13 +352,19 @@ impl Pager {
     /// Consume the fill plan: one `(layer, expert, slot)` entry per pending
     /// fill, in the order the pager produced them.
     ///
-    /// Demand misses of one layer land in consecutive slots, so a batch
-    /// usually shows up as a run of rising experts into rising slots — the
-    /// shape a single H2D upload per run wants. The pager neither merges nor
-    /// reorders entries though: an eviction or a prefetch interleaved with a
-    /// demand batch breaks the run, so the caller has to group them.
+    /// A slot appears at most once: if a slot was evicted again before this
+    /// call, its entry was rewritten in place, so every returned entry is
+    /// the expert currently resident in that slot. Demand misses of one
+    /// layer land in consecutive slots, so a batch usually shows up as a run
+    /// of rising experts into rising slots — the shape a single H2D upload
+    /// per run wants. An eviction or a prefetch interleaved with a demand
+    /// batch breaks the run, so the caller still has to group them.
     pub fn take_fills(&mut self) -> Vec<(u32, u32, u32)> {
-        std::mem::take(&mut self.fills)
+        let fills = std::mem::take(&mut self.fills);
+        for &(_, _, slot) in &fills {
+            self.pending_fill[slot as usize] = NONE;
+        }
+        fills
     }
 }
 
@@ -330,6 +382,11 @@ mod tests {
 
     fn pager(n_slots: usize) -> Pager {
         Pager::new(layout(4, 8), 4, n_slots * 1024)
+    }
+
+    /// `slot_map[layer][expert]`, over the pager's flattened map.
+    fn slot_at(p: &Pager, l: usize, e: usize) -> u32 {
+        p.slot_map[l * p.layout.n_expert + e]
     }
 
     #[test]
@@ -350,9 +407,9 @@ mod tests {
         assert_eq!(p.resolve(1, &[1]), vec![1]);
         // both class 0: slot 0 (layer 1, expert 0) is LRU
         assert_eq!(p.resolve(0, &[2]), vec![0]);
-        assert_eq!(p.slot_map[1][0], NONE);
-        assert_eq!(p.slot_map[0][2], 0);
-        assert_eq!(p.slot_map[1][1], 1);
+        assert_eq!(slot_at(&p, 1, 0), NONE);
+        assert_eq!(slot_at(&p, 0, 2), 0);
+        assert_eq!(slot_at(&p, 1, 1), 1);
     }
 
     #[test]
@@ -366,9 +423,9 @@ mod tests {
         assert_eq!(class_of(p.slots[0].uses), 1);
         // eviction must now take the class-0 LRU (expert 1), not expert 0
         p.resolve(0, &[2]);
-        assert_eq!(p.slot_map[1][0], 0);
-        assert_eq!(p.slot_map[1][1], NONE);
-        assert_eq!(p.slot_map[0][2], 1);
+        assert_eq!(slot_at(&p, 1, 0), 0);
+        assert_eq!(slot_at(&p, 1, 1), NONE);
+        assert_eq!(slot_at(&p, 0, 2), 1);
     }
 
     #[test]
@@ -377,8 +434,8 @@ mod tests {
         p.resolve(1, &[0]);
         // the only slot belongs to layer 1, which is protected
         assert_eq!(p.resolve(1, &[1]), vec![NONE]);
-        assert_eq!(p.slot_map[1][0], 0);
-        assert_eq!(p.slot_map[1][1], NONE);
+        assert_eq!(slot_at(&p, 1, 0), 0);
+        assert_eq!(slot_at(&p, 1, 1), NONE);
     }
 
     #[test]
@@ -388,13 +445,13 @@ mod tests {
         assert_eq!(p.prefetch(1, &[0, 1, 2], &mut budget), 2);
         assert_eq!(budget, 2048);
         assert_eq!(p.prefetch_bytes, 2048);
-        assert_eq!(p.slot_map[1][0], 0);
-        assert_eq!(p.slot_map[1][1], 1);
+        assert_eq!(slot_at(&p, 1, 0), 0);
+        assert_eq!(slot_at(&p, 1, 1), 1);
         // cache is full of class-0 slots: prefetch may replace the LRU one
         let mut budget = 4096;
         assert_eq!(p.prefetch(0, &[2], &mut budget), 1);
-        assert_eq!(p.slot_map[1][0], NONE);
-        assert_eq!(p.slot_map[0][2], 0);
+        assert_eq!(slot_at(&p, 1, 0), NONE);
+        assert_eq!(slot_at(&p, 0, 2), 0);
     }
 
     #[test]
@@ -409,7 +466,7 @@ mod tests {
         // no cold/free slot left: stop instead of rescanning
         assert_eq!(p.prefetch(0, &[1, 2, 3], &mut budget), 0);
         assert_eq!(budget, 4096);
-        assert_eq!(p.slot_map[1][0], 0);
+        assert_eq!(slot_at(&p, 1, 0), 0);
     }
 
     #[test]
@@ -434,7 +491,7 @@ mod tests {
         let mut p = pager(2);
         assert_eq!(p.resolve(99, &[0, 1]), vec![NONE, NONE]);
         assert_eq!(p.resolve(0, &[0, 200]), vec![0, NONE]);
-        assert_eq!(p.slot_map[0][0], 0);
+        assert_eq!(slot_at(&p, 0, 0), 0);
         let mut budget = 4096;
         assert_eq!(p.prefetch(99, &[0], &mut budget), 0);
         assert_eq!(p.prefetch(0, &[200], &mut budget), 0);
@@ -449,7 +506,73 @@ mod tests {
         assert_eq!(p.resolve(2, &[2]), vec![0]);
         assert_eq!(p.misses, 3);
         assert_eq!(p.hits, 0);
-        assert_eq!(p.fills_len(), 3);
+        // One slot, so the three demand misses collapse into the single
+        // live fill for slot 0: layer 2 / expert 2.
+        assert_eq!(p.fills_len(), 1);
+        assert_eq!(p.take_fills(), vec![(2, 2, 0)]);
+        assert_eq!(p.fills_len(), 0);
+    }
+
+    /// Regression: a slot evicted twice before `take_fills` must not leave a
+    /// stale fill for the expert that was thrown out.
+    ///
+    /// Prefetch puts expert A into slot S; a demand miss then evicts S for
+    /// expert B. Uploading A's weights into S would corrupt the cache.
+    #[test]
+    fn evicting_a_pending_fill_slot_rewrites_the_fill() {
+        let mut p = pager(2);
+        let mut budget = 4096;
+        assert_eq!(p.prefetch(1, &[0, 1], &mut budget), 2);
+        assert_eq!(p.fills_len(), 2);
+        // No free slot left: the demand miss takes the class-0 LRU (slot 0).
+        assert_eq!(p.resolve(0, &[5]), vec![0]);
+        let fills = p.take_fills();
+        assert_eq!(fills.len(), 2, "one entry per pending slot: {fills:?}");
+        assert_eq!(fills, vec![(0, 5, 0), (1, 1, 1)]);
+        // Every entry names the expert actually resident in the slot.
+        for &(l, e, s) in &fills {
+            assert_eq!(slot_at(&p, l as usize, e as usize), s, "stale fill in {fills:?}");
+        }
+        assert!(p.pending_fill.iter().all(|&v| v == NONE), "pending_fill not cleared");
+    }
+
+    /// Regression: thrashing a single slot through prefetch and demand must
+    /// yield exactly one fill per `take_fills`, always the live resident.
+    #[test]
+    fn take_fills_returns_at_most_one_entry_per_slot() {
+        let mut p = pager(1);
+        let mut budget = 1 << 20;
+        for round in 0..8u32 {
+            assert_eq!(p.prefetch(1, &[round], &mut budget), 1);
+            assert_eq!(p.fills_len(), 1, "slot 0 already has a pending fill");
+            assert_eq!(p.prefetch(2, &[round], &mut budget), 1);
+            assert_eq!(p.fills_len(), 1, "re-evicting slot 0 rewrites in place");
+            assert_eq!(p.resolve(3, &[round]), vec![0]);
+            let fills = p.take_fills();
+            assert_eq!(fills, vec![(3, round, 0)], "round {round}");
+            assert_eq!(p.fills_len(), 0);
+        }
+        assert_eq!(p.misses, 8);
+        assert_eq!(p.hits, 0);
+    }
+
+    /// `touch` skips the list surgery when the slot already is the class
+    /// tail; the order of the other slots must survive that fast path.
+    #[test]
+    fn repeated_hits_keep_lru_order_intact() {
+        let mut p = pager(3);
+        p.resolve(1, &[0, 1, 2]);
+        // class-0 order, LRU -> MRU: 0, 1, 2
+        for _ in 0..3 {
+            p.resolve(1, &[2]);
+        }
+        assert_eq!(class_of(p.slots[2].uses), 1);
+        assert_eq!((p.head[0], p.tail[0]), (0, 1));
+        assert_eq!((p.head[1], p.tail[1]), (2, 2));
+        // Still evicts the class-0 LRU, not the promoted slot.
+        assert_eq!(p.resolve(0, &[7]), vec![0]);
+        assert_eq!(slot_at(&p, 1, 0), NONE);
+        assert_eq!(slot_at(&p, 1, 2), 2);
     }
 
     #[test]

@@ -47,9 +47,10 @@ const LAYER_TENSORS: &[&str] = &[
 /// lacks `attn_res_query`; every other non-conv layer has both).
 const STD_ATTN_TENSORS: &[&str] = &["attn_norm.weight", "attn_res_query.weight"];
 
-/// Expert scale tensors, present only on layers before the last block
-/// (`l < 20` on the shipped 24-layer checkpoint: layers 20-23 carry unscaled
-/// expert weights).
+/// Expert scale tensors, present on whatever layers the checkpoint stores
+/// scaled expert weights on (layers `0..20` on the shipped 24-layer
+/// checkpoint; 20-23 carry unscaled expert weights). They are optional, so
+/// the resolver keys off the file's tensor table, not a layer index.
 const EXPERT_SCALE_TENSORS: &[&str] = &["ffn_gate_up_exps.scale", "ffn_down_exps.scale"];
 
 /// Conv-gated attention tensors on the conv layers
@@ -122,6 +123,11 @@ pub struct ModelWeights<'a> {
     total_bytes: u64,
 }
 
+/// Full GGUF name of a per-layer tensor (`blk.N.short`).
+fn tensor_name(layer: u32, short: &str) -> String {
+    format!("blk.{layer}.{short}")
+}
+
 impl<'a> ModelWeights<'a> {
     /// Resolve all tensors for `inkling2_loop`.
     ///
@@ -152,8 +158,13 @@ impl<'a> ModelWeights<'a> {
         let mut layers = Vec::with_capacity(cfg.n_layer as usize);
         for l in 0..cfg.n_layer {
             let mut names: Vec<&'static str> = LAYER_TENSORS.to_vec();
-            if l < 20 {
-                names.extend(EXPERT_SCALE_TENSORS);
+            // Expert scales are optional per layer: take the ones the file
+            // actually carries. A hardcoded range (the shipped checkpoint's
+            // `l < 20`) breaks any checkpoint with another layer count.
+            for &short in EXPERT_SCALE_TENSORS {
+                if g.tensors.contains_key(&tensor_name(l, short)) {
+                    names.push(short);
+                }
             }
             // layer classes (verified against the checkpoint):
             // - blk.0: attn_norm only
@@ -171,7 +182,7 @@ impl<'a> ModelWeights<'a> {
             }
             let mut tensors = Vec::with_capacity(names.len());
             for &short in &names {
-                tensors.push(find(&format!("blk.{l}.{short}"))?);
+                tensors.push(find(&tensor_name(l, short))?);
             }
             for t in &tensors {
                 total_bytes = total_bytes.saturating_add(t.nbytes);
@@ -528,6 +539,74 @@ mod tests {
         // the router bias is not an expert matrix
         assert!(layer_names.iter().any(|n| n.ends_with("exp_probs_b.bias")));
         assert!(mw.expert_bytes() < mw.total_bytes());
+    }
+
+    /// The checkpoint layout for `cfg`, with expert scales placed by `scaled`
+    /// instead of the shipped `l < 20` rule.
+    fn layout_with_scales(
+        cfg: &InklingConfig,
+        scaled: impl Fn(u32) -> bool,
+    ) -> Vec<String> {
+        let mut names: Vec<String> = GLOBALS.iter().map(|s| (*s).to_owned()).collect();
+        for l in 0..cfg.n_layer {
+            let mut short: Vec<&str> = LAYER_TENSORS.to_vec();
+            if scaled(l) {
+                short.extend(EXPERT_SCALE_TENSORS);
+            }
+            if is_conv(cfg, l) {
+                short.extend(CONV_ATTN_TENSORS);
+            } else {
+                short.extend(STD_ATTN_TENSORS.iter().take(if l == 0 { 1 } else { 2 }));
+            }
+            if l >= cfg.loop_start && l < cfg.loop_end {
+                short.extend(LOOP_TENSORS);
+            }
+            names.extend(short.into_iter().map(|s| format!("blk.{l}.{s}")));
+        }
+        names
+    }
+
+    #[test]
+    fn expert_scales_follow_the_file_not_a_layer_index() {
+        // An 8-layer model whose file carries expert scales on the even
+        // layers only: the resolver must follow the tensor table, not `l < 20`.
+        let cfg = cfg_with(8, 2, 5, 4);
+        let names = layout_with_scales(&cfg, |l| l % 2 == 0);
+        let mw = resolve(&cfg, &names);
+        for l in 0..cfg.n_layer {
+            let has = mw.layers[l as usize].names.contains(&"ffn_gate_up_exps.scale");
+            assert_eq!(has, l % 2 == 0, "layer {l} scale presence");
+            let has_down = mw.layers[l as usize].names.contains(&"ffn_down_exps.scale");
+            assert_eq!(has_down, l % 2 == 0, "layer {l} down-scale presence");
+        }
+        let mut got = resolved_names(&mw);
+        let mut want = names[GLOBALS.len()..].to_vec();
+        got.sort();
+        want.sort();
+        assert_eq!(got, want);
+        assert_eq!(mw.total_bytes(), 4 * names.len() as u64);
+        assert_eq!(
+            mw.expert_bytes(),
+            4 * names.iter().filter(|n| n.contains("exps.")).count() as u64
+        );
+    }
+
+    #[test]
+    fn smaller_model_without_expert_scales_resolves_cleanly() {
+        let cfg = cfg_with(6, 1, 4, 3);
+        let names = layout_with_scales(&cfg, |_| false);
+        let mw = resolve(&cfg, &names);
+        assert_eq!(mw.layers.len(), 6);
+        for layer in &mw.layers {
+            assert!(!layer.names.contains(&"ffn_gate_up_exps.scale"));
+            assert!(!layer.names.contains(&"ffn_down_exps.scale"));
+        }
+        // the unscaled expert matrices still count as expert bytes
+        assert_eq!(
+            mw.expert_bytes(),
+            4 * names.iter().filter(|n| n.contains("exps.")).count() as u64
+        );
+        assert_eq!(mw.total_bytes(), 4 * names.len() as u64);
     }
 
     /// Set `INKWELL_TOK_GGUF` to the real checkpoint: every tensor must resolve
