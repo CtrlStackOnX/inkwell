@@ -69,6 +69,12 @@ const TOPP_SPAN_T: f32 = 88.0;
 /// edges and in the f64 geometric walk can never make a bound unsound.
 const TOPP_SLACK: f64 = 1e-5;
 
+/// Added to the tail bound as a fraction of the denominator bound. The tail is
+/// the remainder of two f64 sums walked in the same order, so its own rounding
+/// error is near 1e-16 relative; this keeps it an upper bound anyway, and it
+/// is orders of magnitude below [`TOPP_SLACK`].
+const TOPP_TAIL_EPS: f64 = 1e-12;
+
 /// Extra room on each bin edge, as a fraction of a bin. The bin index is a
 /// single f32 multiply plus a truncating cast, so a token can land a rounding
 /// step away from its true bin; 0.4% of a bin covers that error (measured at
@@ -101,26 +107,26 @@ pub fn apply_penalties(logits: &mut [f32], recent: &[u32], p: &Penalties) {
         &mut heap[..]
     };
     ids.sort_unstable();
-    let mut i = 0usize;
-    while i < ids.len() {
-        let t = ids[i];
-        let mut c = 1u32;
-        while i + (c as usize) < ids.len() && ids[i + c as usize] == t {
-            c += 1;
+    let mut pos = 0usize;
+    while pos < ids.len() {
+        let token = ids[pos];
+        let mut count = 1u32;
+        while pos + (count as usize) < ids.len() && ids[pos + count as usize] == token {
+            count += 1;
         }
-        i += c as usize;
-        let Some(l) = logits.get_mut(t as usize) else {
+        pos += count as usize;
+        let Some(logit) = logits.get_mut(token as usize) else {
             continue;
         };
         if repeat_on {
-            if *l > 0.0 {
-                *l /= p.repeat;
+            if *logit > 0.0 {
+                *logit /= p.repeat;
             } else {
-                *l *= p.repeat;
+                *logit *= p.repeat;
             }
         }
         if subtract_on {
-            *l -= p.frequency * c as f32 + p.presence;
+            *logit -= p.frequency * count as f32 + p.presence;
         }
     }
 }
@@ -152,7 +158,11 @@ impl Default for Sampler {
 impl Sampler {
     /// Sample a token id from `logits` (after penalties).
     ///
-    /// Exact float comparisons are intentional (greedy/disable flags).
+    /// A temperature that is zero, negative or non-finite samples greedily:
+    /// `t < 0` would invert the distribution and `NaN` would make every
+    /// weight `NaN`, while the `t -> 0` limit is the maximum. A `NaN` in
+    /// `top_p` disables it (`>= 1`) and a `NaN` in `min_p` disables it
+    /// (`<= 0`), so a misconfigured sampler never silently returns token 0.
     ///
     /// # Panics
     /// If `logits` is empty.
@@ -163,13 +173,20 @@ impl Sampler {
         let t = self.temperature;
         // Greedy path: linear argmax, no sort. Keep the best value in a
         // register instead of reloading logits[best] for every comparison.
-        if t == 0.0 {
+        if !t.is_finite() || t <= 0.0 {
             let i = argmax(logits);
             if logits[i].is_finite() {
                 return i as u32;
             }
             return argmax_finite(logits).map_or(0, |i| i as u32);
         }
+        // One reciprocal for every path below, so the hot loops multiply
+        // instead of dividing. A temperature below `1 / f32::MAX` overflows
+        // it; clamping keeps `0 * inv_t` at zero instead of `NaN`, and such a
+        // temperature degenerates to the maximum, which is the `t -> 0` limit.
+        let inv_t = (1.0 / t).min(f32::MAX);
+        let top_p = self.top_p_eff();
+        let min_p = self.min_p_eff();
 
         // The restricted candidate set: a small fixed top-k. Select it by
         // insertion into that small array instead of materializing and
@@ -181,19 +198,14 @@ impl Sampler {
                 return 0;
             }
             let max = cand[0].1;
-            let mut sum = 0.0f32;
-            // One `exp` pass: the weight is stored in place and accumulated.
-            for c in &mut cand {
-                c.1 = ((c.1 - max) / t).exp();
-                sum += c.1;
-            }
+            let sum = softmax_weights(&mut cand, max, inv_t);
             return self.pick(&mut cand, sum, rng);
         }
 
         // A top-p below 1 goes first: it locates its own nucleus with a value
         // histogram, so it needs the finite maximum only for the min-p
         // threshold.
-        if self.top_p < 1.0 {
+        if top_p < 1.0 {
             let cand = self.topp_nucleus(logits, t);
             if cand.is_empty() {
                 return 0;
@@ -207,29 +219,13 @@ impl Sampler {
             return 0;
         };
 
-        if self.min_p <= 0.0 {
+        if min_p <= 0.0 {
             // Default full-vocabulary sampling: no candidate vector, no sort.
-            // One pass for the denominator, one scan to draw.
-            let mut sum = 0.0f32;
-            for &l in logits {
-                if l.is_finite() {
-                    sum += ((l - max) / t).exp();
-                }
-            }
+            // One pass for the denominator and one scan to draw, eight wide
+            // with the FMA exponential on AVX2.
+            let sum = exp_sum(logits, max, inv_t);
             let target = rng.uniform() * sum;
-            let mut acc = 0.0f32;
-            let mut last = 0u32;
-            for (i, &l) in logits.iter().enumerate() {
-                if !l.is_finite() {
-                    continue;
-                }
-                last = i as u32;
-                acc += ((l - max) / t).exp();
-                if acc >= target {
-                    return i as u32;
-                }
-            }
-            return last;
+            return draw_weights(logits, max, inv_t, target);
         }
 
         // top-p off but min-p on: a full ordering is still required.
@@ -238,12 +234,29 @@ impl Sampler {
             return 0;
         }
         let max = cand[0].1;
-        let mut sum = 0.0f32;
-        for c in &mut cand {
-            c.1 = ((c.1 - max) / t).exp();
-            sum += c.1;
-        }
+        let sum = softmax_weights(&mut cand, max, inv_t);
         self.pick(&mut cand, sum, rng)
+    }
+
+    /// Nucleus threshold as the rest of the sampler uses it: `NaN` is the
+    /// "off" value, and the meaningful range is `[0, 1]` — 0 keeps only the
+    /// top token, 1 keeps everything.
+    fn top_p_eff(&self) -> f32 {
+        if self.top_p.is_nan() {
+            1.0
+        } else {
+            self.top_p.clamp(0.0, 1.0)
+        }
+    }
+
+    /// Min-p threshold as the rest of the sampler uses it: negative and `NaN`
+    /// are the "off" value the field documents.
+    fn min_p_eff(&self) -> f32 {
+        if self.min_p.is_nan() {
+            0.0
+        } else {
+            self.min_p.max(0.0)
+        }
     }
 
     /// Apply top-p and min-p to a candidate set whose `logit` field already
@@ -256,6 +269,8 @@ impl Sampler {
     /// Truncate `cand` (descending weights, `sum` = softmax denominator) to
     /// the top-p nucleus and then to the min-p set, in place.
     fn apply_thresholds(&self, cand: &mut Vec<(u32, f32)>, sum: f32) {
+        let top_p = self.top_p_eff();
+        let min_p = self.min_p_eff();
         // The iteration order (descending logit) and per-term division mirror
         // the original sampler chain.
         let mut cutoff = 0;
@@ -263,16 +278,16 @@ impl Sampler {
         for (i, c) in cand.iter().enumerate() {
             acc += c.1 / sum;
             cutoff = i + 1;
-            if acc >= self.top_p {
+            if acc >= top_p {
                 break;
             }
         }
         cand.truncate(cutoff);
-        if self.min_p > 0.0 && !cand.is_empty() {
+        if min_p > 0.0 && !cand.is_empty() {
             // A min-p above 1 would drop even the top token and make the
             // sampler silently return token 0, so the threshold clamps at 1:
             // the top candidate then always survives.
-            let thresh = cand[0].1 / sum * self.min_p.min(1.0);
+            let thresh = cand[0].1 / sum * min_p.min(1.0);
             let top = cand[0];
             cand.retain(|c| c.1 / sum >= thresh);
             if cand.is_empty() {
@@ -309,19 +324,23 @@ impl Sampler {
         let Some(max) = finite_max(logits) else {
             return Vec::new();
         };
+        let min_p = self.min_p_eff();
         // min-p drops every weight under `min_p` times the top weight, i.e.
         // every logit under `max + temperature * ln(min_p)`. Clamped at 1 so
         // it can never empty the set, and lowered by a hair so the exact
         // comparison in `apply_thresholds` never sees a token this scan
         // dropped.
-        let mp_cut = if self.min_p > 0.0 {
-            let c = t.mul_add(self.min_p.min(1.0).ln(), max);
+        let mp_cut = if min_p > 0.0 {
+            let c = t.mul_add(min_p.min(1.0).ln(), max);
             c - 1e-4 * (1.0 + c.abs())
         } else {
             f32::NEG_INFINITY
         };
-        let cut = topp_cut(logits, max, t, self.top_p, mp_cut);
-        let mut packed = Vec::with_capacity(cut.n_above.min(1 << 16));
+        let cut = topp_cut(logits, max, t, self.top_p_eff(), mp_cut);
+        // `n_above` is only a size hint and can over-count by the whole tail
+        // of the histogram, so it is capped tight: the nucleus is normally a
+        // small minority of the vocabulary and the vector grows if it is not.
+        let mut packed = Vec::with_capacity(cut.n_above.min(1024));
         collect_topp(logits, cut.thr, &mut packed);
         if packed.is_empty() {
             return Vec::new();
@@ -331,10 +350,11 @@ impl Sampler {
         // so ties break by id and no comparator runs.
         packed.sort_unstable();
         let top = key_logit((packed[0] >> 32) as u32);
+        let inv_t = (1.0 / t).min(f32::MAX);
         let mut cand = Vec::with_capacity(packed.len());
         let mut sum = 0.0f64;
         for p in packed {
-            let w = ((key_logit((p >> 32) as u32) - top) / t).exp();
+            let w = exp_fast((key_logit((p >> 32) as u32) - top) * inv_t);
             sum += f64::from(w);
             cand.push((p as u32, w));
         }
@@ -349,6 +369,291 @@ impl Sampler {
         self.apply_thresholds(&mut cand, z);
         cand
     }
+}
+
+// ---------------------------------------------------------------------------
+// Fast exponential
+// ---------------------------------------------------------------------------
+
+/// `log2(e)`: turns `exp(x)` into `2**k * exp(r)` by giving `k ≈ x * log2(e)`.
+const EXP_LOG2E: f32 = std::f32::consts::LOG2_E;
+/// High half of `ln(2)`. It carries 12 significant bits, so `k * EXP_LN2_HI`
+/// is exact for every `k` the reduction produces (`|k| <= 128`).
+const EXP_LN2_HI: f32 = 0.693_145_75;
+/// `ln(2) - EXP_LN2_HI`: subtracting it removes the leading reduction error.
+const EXP_LN2_LO: f32 = 1.428_606_8e-6;
+/// Below this exponent `exp(x)` is under f32's smallest normal, where the
+/// `2**k` bit trick stops working, so the fast path answers zero instead.
+const EXP_MIN: f32 = -88.0;
+/// Above this exponent `exp(x)` overflows f32 and the exponent field would
+/// spill into the sign bit.
+const EXP_MAX: f32 = 88.7;
+/// `1/2!` .. `1/7!`: the even-power tail of `exp(r)`, evaluated as
+/// `1 + r + r**2 * (C1 + r * (C2 + ... + r**6 * C7))`. Truncating after
+/// `r**8` keeps the relative error near 5e-8 on the reduced range
+/// `|r| <= ln(2)/2`, and still below 1e-6 if a rounding tie leaves `r` a full
+/// `ln(2)` away.
+const EXP_C1: f32 = 0.5;
+const EXP_C2: f32 = 0.166_666_67;
+const EXP_C3: f32 = 0.041_666_668;
+const EXP_C4: f32 = 0.008_333_334;
+const EXP_C5: f32 = 0.001_388_888_9;
+const EXP_C6: f32 = 0.000_198_412_7;
+const EXP_C7: f32 = 0.000_024_801_588;
+
+/// `exp(x)` to within 1e-6 relative, without a libm call.
+///
+/// Range reduction (`k = round(x * log2 e)`, `r = x - k * ln(2)`), the
+/// degree-8 polynomial above on `|r| <= ln(2)/2`, and an exact `2**k` read out
+/// of the IEEE-754 exponent field. Every call site feeds it `x <= 0`, which a
+/// softmax guarantees; `x < -88` returns 0.0 (the true value is under f32's
+/// smallest normal), `x > 88.7` returns `+inf`, and `NaN` propagates.
+///
+/// Multiplication and addition are written out rather than fused: on a target
+/// without FMA `mul_add` is a libm call, which costs more than the whole
+/// polynomial. The AVX2 variant below does use FMA.
+#[inline]
+#[expect(
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    clippy::many_single_char_names,
+    reason = "the clamps pin k to -127..=128; x/k/r/p/y are the standard range-reduction symbols"
+)]
+fn exp_fast(x: f32) -> f32 {
+    if x < EXP_MIN {
+        return 0.0;
+    }
+    if x > EXP_MAX {
+        return f32::INFINITY;
+    }
+    let k = (x * EXP_LOG2E).round();
+    let mut r = k.mul_add(-EXP_LN2_HI, x);
+    r = k.mul_add(-EXP_LN2_LO, r);
+    let mut p = EXP_C7;
+    p = p * r + EXP_C6;
+    p = p * r + EXP_C5;
+    p = p * r + EXP_C4;
+    p = p * r + EXP_C3;
+    p = p * r + EXP_C2;
+    p = p * r + EXP_C1;
+    // 1 + r + r^2 * p
+    let y = (p * r + 1.0) * r + 1.0;
+    let scale = f32::from_bits(((k as i32 + 127) << 23) as u32);
+    y * scale
+}
+
+/// Replace every candidate's logit with its softmax weight
+/// `exp((logit - max) * inv_t)` and return the denominator, which is the mass
+/// the draw has to walk.
+fn softmax_weights(cand: &mut [(u32, f32)], max: f32, inv_t: f32) -> f32 {
+    let mut sum = 0.0f32;
+    for c in cand.iter_mut() {
+        c.1 = exp_fast((c.1 - max) * inv_t);
+        sum += c.1;
+    }
+    sum
+}
+
+/// Softmax denominator over the finite logits: `Σ exp((l - max) * inv_t)`.
+fn exp_sum(logits: &[f32], max: f32, inv_t: f32) -> f32 {
+    #[cfg(target_arch = "x86_64")]
+    if avx2_fma() {
+        // SAFETY: AVX2 and FMA are present (checked above).
+        return unsafe { exp_sum_avx2(logits, max, inv_t) };
+    }
+    exp_sum_scalar(logits, max, inv_t)
+}
+
+fn exp_sum_scalar(logits: &[f32], max: f32, inv_t: f32) -> f32 {
+    let mut sum = 0.0f32;
+    for &l in logits {
+        if l.is_finite() {
+            sum += exp_fast((l - max) * inv_t);
+        }
+    }
+    sum
+}
+
+/// Draw an index proportionally to `exp((l - max) * inv_t)`, walking the
+/// vocabulary in order so that the same `target` always lands on the same
+/// token.
+fn draw_weights(logits: &[f32], max: f32, inv_t: f32, target: f32) -> u32 {
+    #[cfg(target_arch = "x86_64")]
+    if avx2_fma() {
+        // SAFETY: AVX2 and FMA are present (checked above).
+        return unsafe { draw_weights_avx2(logits, max, inv_t, target) };
+    }
+    draw_weights_scalar(logits, max, inv_t, target)
+}
+
+#[expect(clippy::cast_possible_truncation, reason = "vocab < u32::MAX")]
+fn draw_weights_scalar(logits: &[f32], max: f32, inv_t: f32, target: f32) -> u32 {
+    let mut acc = 0.0f32;
+    for (i, &l) in logits.iter().enumerate() {
+        if !l.is_finite() {
+            continue;
+        }
+        acc += exp_fast((l - max) * inv_t);
+        if acc >= target {
+            return i as u32;
+        }
+    }
+    last_finite(logits)
+}
+
+/// Last finite index: the answer for a degenerate draw, where the target sits
+/// at or beyond the accumulated mass. Only reachable through rounding in a
+/// vectorized sum, but it still has to name a real token.
+#[expect(clippy::cast_possible_truncation, reason = "vocab < u32::MAX")]
+fn last_finite(logits: &[f32]) -> u32 {
+    logits.iter().rposition(|l| l.is_finite()).unwrap_or(0) as u32
+}
+
+/// AVX2 plus FMA: the vector exponential needs both, since its polynomial is
+/// a chain of fused multiply-adds.
+#[cfg(target_arch = "x86_64")]
+fn avx2_fma() -> bool {
+    static OK: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *OK.get_or_init(|| {
+        std::arch::is_x86_feature_detected!("avx2") && std::arch::is_x86_feature_detected!("fma")
+    })
+}
+
+/// Eight [`exp_fast`] lanes at once: the same reduction, the same polynomial
+/// and the same `2**k` exponent-field scale. The clamps also fold a `NaN` lane
+/// to the lower bound, which the callers mask out as a zero weight.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+#[expect(
+    clippy::many_single_char_names,
+    reason = "x/k/r/p/y are the standard range-reduction symbols"
+)]
+fn exp8_avx2(x_in: core::arch::x86_64::__m256) -> core::arch::x86_64::__m256 {
+    use core::arch::x86_64::{
+        _mm256_add_epi32, _mm256_and_ps, _mm256_castsi256_ps, _mm256_cmp_ps, _mm256_cvtps_epi32,
+        _mm256_fmadd_ps, _mm256_fnmadd_ps, _mm256_max_ps, _mm256_min_ps, _mm256_mul_ps,
+        _mm256_round_ps, _mm256_set1_epi32, _mm256_set1_ps, _mm256_slli_epi32, _CMP_GE_OQ,
+        _MM_FROUND_NO_EXC, _MM_FROUND_TO_NEAREST_INT,
+    };
+    let vmin = _mm256_set1_ps(EXP_MIN);
+    let in_range = _mm256_cmp_ps(x_in, vmin, _CMP_GE_OQ);
+    let x = _mm256_min_ps(_mm256_max_ps(x_in, vmin), _mm256_set1_ps(EXP_MAX));
+    let k = _mm256_round_ps::<{ _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC }>(_mm256_mul_ps(
+        x,
+        _mm256_set1_ps(EXP_LOG2E),
+    ));
+    let hi = _mm256_fnmadd_ps(k, _mm256_set1_ps(EXP_LN2_HI), x);
+    let r = _mm256_fnmadd_ps(k, _mm256_set1_ps(EXP_LN2_LO), hi);
+    let mut p = _mm256_set1_ps(EXP_C7);
+    p = _mm256_fmadd_ps(p, r, _mm256_set1_ps(EXP_C6));
+    p = _mm256_fmadd_ps(p, r, _mm256_set1_ps(EXP_C5));
+    p = _mm256_fmadd_ps(p, r, _mm256_set1_ps(EXP_C4));
+    p = _mm256_fmadd_ps(p, r, _mm256_set1_ps(EXP_C3));
+    p = _mm256_fmadd_ps(p, r, _mm256_set1_ps(EXP_C2));
+    p = _mm256_fmadd_ps(p, r, _mm256_set1_ps(EXP_C1));
+    let one = _mm256_set1_ps(1.0);
+    let y = _mm256_fmadd_ps(_mm256_fmadd_ps(p, r, one), r, one);
+    // 2^k from the exponent field: `k` is an integer in -127..=128, so
+    // `k + 127` is exactly the biased exponent (255 overflows to +inf).
+    let bits = _mm256_slli_epi32(_mm256_add_epi32(_mm256_cvtps_epi32(k), _mm256_set1_epi32(127)), 23);
+    _mm256_and_ps(in_range, _mm256_mul_ps(y, _mm256_castsi256_ps(bits)))
+}
+
+/// Lanes that are finite (neither `NaN`, `+inf`, nor `-inf`): `|v| <= f32::MAX`.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+fn finite_lanes(v: core::arch::x86_64::__m256) -> core::arch::x86_64::__m256 {
+    use core::arch::x86_64::{_mm256_andnot_ps, _mm256_cmp_ps, _mm256_set1_ps, _CMP_LE_OQ};
+    let abs_v = _mm256_andnot_ps(_mm256_set1_ps(-0.0), v);
+    _mm256_cmp_ps(abs_v, _mm256_set1_ps(f32::MAX), _CMP_LE_OQ)
+}
+
+/// Eight-wide [`exp_sum_scalar`].
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn exp_sum_avx2(logits: &[f32], max: f32, inv_t: f32) -> f32 {
+    use core::arch::x86_64::{
+        _mm256_add_ps, _mm256_and_ps, _mm256_loadu_ps, _mm256_mul_ps, _mm256_set1_ps,
+        _mm256_setzero_ps, _mm256_storeu_ps, _mm256_sub_ps,
+    };
+    let vmax = _mm256_set1_ps(max);
+    let vinv = _mm256_set1_ps(inv_t);
+    let mut acc = _mm256_setzero_ps();
+    let mut i = 0usize;
+    while i + 8 <= logits.len() {
+        // SAFETY: `i + 8 <= len`, so the eight lanes are in bounds.
+        let v = unsafe { _mm256_loadu_ps(logits.as_ptr().add(i)) };
+        let live = finite_lanes(v);
+        let x = _mm256_mul_ps(_mm256_sub_ps(v, vmax), vinv);
+        let w = exp8_avx2(x);
+        acc = _mm256_add_ps(acc, _mm256_and_ps(live, w));
+        i += 8;
+    }
+    let mut lanes = [0f32; 8];
+    // SAFETY: `lanes` holds exactly the eight lanes of the accumulator.
+    unsafe { _mm256_storeu_ps(lanes.as_mut_ptr(), acc) };
+    let mut sum: f32 = lanes.iter().sum();
+    while i < logits.len() {
+        let l = logits[i];
+        if l.is_finite() {
+            sum += exp_fast((l - max) * inv_t);
+        }
+        i += 1;
+    }
+    sum
+}
+
+/// Eight-wide [`draw_weights_scalar`]: one exponential and one horizontal sum
+/// per vector, and the exact lane walk only for the vector that holds the
+/// target.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+#[expect(clippy::cast_possible_truncation, reason = "vocab < u32::MAX")]
+unsafe fn draw_weights_avx2(logits: &[f32], max: f32, inv_t: f32, target: f32) -> u32 {
+    use core::arch::x86_64::{
+        _mm256_and_ps, _mm256_loadu_ps, _mm256_mul_ps, _mm256_set1_ps, _mm256_storeu_ps,
+        _mm256_sub_ps,
+    };
+    let vmax = _mm256_set1_ps(max);
+    let vinv = _mm256_set1_ps(inv_t);
+    let mut acc = 0.0f32;
+    let mut lanes = [0f32; 8];
+    let mut i = 0usize;
+    while i + 8 <= logits.len() {
+        // SAFETY: `i + 8 <= len`, so the eight lanes are in bounds.
+        let v = unsafe { _mm256_loadu_ps(logits.as_ptr().add(i)) };
+        let live = finite_lanes(v);
+        let x = _mm256_mul_ps(_mm256_sub_ps(v, vmax), vinv);
+        let w = exp8_avx2(x);
+        // SAFETY: `lanes` holds exactly the eight lanes of the weight vector.
+        unsafe { _mm256_storeu_ps(lanes.as_mut_ptr(), _mm256_and_ps(live, w)) };
+        let chunk: f32 = lanes.iter().sum();
+        if acc + chunk < target {
+            acc += chunk;
+            i += 8;
+            continue;
+        }
+        // The target falls inside this vector: walk its lanes with the same
+        // partial sums the scalar reference builds.
+        for (lane, &weight) in lanes.iter().enumerate() {
+            acc += weight;
+            if acc >= target {
+                return (i + lane) as u32;
+            }
+        }
+        i += 8;
+    }
+    while i < logits.len() {
+        let l = logits[i];
+        if l.is_finite() {
+            acc += exp_fast((l - max) * inv_t);
+            if acc >= target {
+                return i as u32;
+            }
+        }
+        i += 1;
+    }
+    last_finite(logits)
 }
 
 /// Where the top-p nucleus starts, derived from a value histogram.
@@ -417,32 +722,48 @@ fn topp_cut(logits: &[f32], max: f32, t: f32, top_p: f32, min_thr: f32) -> ToppC
     let widen = (TOPP_BIN_MARGIN * et).exp();
     let up = (1.0 / ratio) * widen;
     let down = ratio / widen;
-    let mut z_hi = 0.0f64;
+    // First walk: the denominator bound, every bin at its upper edge.
+    let mut z_sum = 0.0f64;
     let mut w = ratio;
     for &c in counts.iter().rev() {
         if c != 0 {
-            z_hi += f64::from(c) * (w * up);
+            z_sum += f64::from(c) * (w * up);
         }
         w *= ratio;
     }
-    z_hi *= 1.0 + TOPP_SLACK;
-    let target = f64::from(top_p) * z_hi;
+    let target = f64::from(top_p) * (z_sum * (1.0 + TOPP_SLACK));
+    // The bin the min-p floor sits in. It is the bin the cutoff can be raised
+    // to, and it is known before the walk, which is what lets the walk below
+    // keep both tail sums it might need.
+    let mp_bin = topp_bin(min_thr, lo, inv_width);
+    // Second walk: find the start bin, and in the same pass sum the upper-edge
+    // mass of the bins the cutoff leaves out. `above` counts the bins from the
+    // start bin up, `above_mp` the bins strictly above the min-p bin.
     let mut cum_lo = 0.0f64;
+    let mut above = 0.0f64;
+    let mut above_mp = 0.0f64;
+    let mut start_mass = 0.0f64;
     let mut n_above = 0usize;
     let mut w = ratio;
-    let mut start_bin = 0usize;
-    let mut found = false;
+    let mut start_bin = None;
     for i in (0..TOPP_BINS).rev() {
-        n_above += counts[i] as usize;
-        cum_lo += f64::from(counts[i]) * (w * down);
+        let c = counts[i];
+        let term = f64::from(c);
+        let upper = term * (w * up);
+        n_above += c as usize;
+        cum_lo += term * (w * down);
+        above += upper;
+        if i > mp_bin {
+            above_mp += upper;
+        }
         if cum_lo >= target {
-            start_bin = i;
-            found = true;
+            start_bin = Some(i);
+            start_mass = upper;
             break;
         }
         w *= ratio;
     }
-    if !found {
+    let Some(start_bin) = start_bin else {
         // No bin reaches the threshold (a top-p very close to 1): keep every
         // token and let the exact pass decide.
         return ToppCut {
@@ -450,34 +771,33 @@ fn topp_cut(logits: &[f32], max: f32, t: f32, top_p: f32, min_thr: f32) -> ToppC
             tail_upper: 0.0,
             n_above: logits.len(),
         };
-    }
+    };
     // A sliver under the bin edge so f32 rounding in `lo + i*width` can never
     // put the cutoff above a token the histogram counted in bin `i`.
     let edge = (lo + start_bin as f32 * width) - width * 1e-3;
     let thr = edge.max(min_thr);
-    // Every token in a bin above `tail_hi` is collected, so the per-bin upper
-    // bounds up to `tail_hi` cover everything the collector leaves out.
+    let raised = thr > edge;
+    // Every token in a bin above the tail's top bin is collected, so the upper
+    // edges of the bins up to it cover everything the collector leaves out.
     // When min-p raised the cutoff above the bin edge, the bin holding it
     // straddles the threshold and is counted whole (a safe over-estimate of a
-    // couple of tokens); otherwise the cutoff sits exactly on a bin edge and
-    // that bin is fully collected, so it must not be counted at all. Summing
-    // the bins directly keeps the bound independent of any cancellation
-    // between larger numbers.
-    let raised = thr > edge;
-    let (tail_hi, tail_inclusive) = if raised {
-        (topp_bin(thr, lo, inv_width).max(start_bin), true)
+    // couple of tokens); otherwise the cutoff sits exactly on the start bin's
+    // edge and that bin is fully collected, so it must not be counted at all.
+    let tail_hi = if raised { mp_bin.max(start_bin) } else { start_bin };
+    let above_cut = if tail_hi > start_bin {
+        above_mp
+    } else if raised {
+        // min-p's bin rounded a step below the start bin, so the start bin is
+        // the top of the tail.
+        above - start_mass
     } else {
-        (start_bin, false)
+        above
     };
-    let mut tail_upper = 0.0f64;
-    let mut w = ratio;
-    for i in (0..TOPP_BINS).rev() {
-        let below_cut = if tail_inclusive { i <= tail_hi } else { i < tail_hi };
-        if below_cut && counts[i] != 0 {
-            tail_upper += f64::from(counts[i]) * (w * up);
-        }
-        w *= ratio;
-    }
+    // What is left of the denominator bound is the tail bound. Both sums walk
+    // the same geometric weights in the same order and in f64, so the
+    // subtraction costs a couple of ulps; the epsilon keeps it an upper bound
+    // regardless.
+    let tail_upper = (z_sum - above_cut).max(0.0) + z_sum * TOPP_TAIL_EPS;
     ToppCut { thr, tail_upper, n_above }
 }
 
@@ -583,11 +903,17 @@ unsafe fn collect_topp_avx2(logits: &[f32], thr: f32, out: &mut Vec<u64>) {
     }
 }
 
+/// Descending order for the candidate lists.
+#[expect(
+    clippy::trivially_copy_pass_by_ref,
+    reason = "the signature is the one sort_unstable_by and select_nth_unstable_by take"
+)]
 fn desc_cmp(a: &(u32, f32), b: &(u32, f32)) -> std::cmp::Ordering {
     b.1.total_cmp(&a.1)
 }
 
 /// Every finite logit as a candidate, in vocabulary order.
+#[expect(clippy::cast_possible_truncation, reason = "vocab < u32::MAX")]
 fn finite_candidates(logits: &[f32]) -> Vec<(u32, f32)> {
     logits
         .iter()
@@ -608,6 +934,7 @@ fn all_candidates(logits: &[f32]) -> Vec<(u32, f32)> {
 /// insertion into a `k`-sized array, which needs no vocabulary-sized
 /// allocation; large `k` partitions the candidate list once, because repeated
 /// insertion there costs `O(V * k)` memmove.
+#[expect(clippy::cast_possible_truncation, reason = "vocab < u32::MAX")]
 fn top_k_candidates(logits: &[f32], k: usize) -> Vec<(u32, f32)> {
     let k = k.min(logits.len());
     if k == 0 {
@@ -647,6 +974,7 @@ fn better_total(l: f32, cutoff: f32) -> bool {
 }
 
 #[inline]
+#[expect(clippy::cast_possible_truncation, reason = "vocab < u32::MAX")]
 fn insert_topk(cand: &mut Vec<(u32, f32)>, i: usize, l: f32) {
     // Descending order; partition_point inserts after equal values, so exact
     // ties retain input order.
@@ -789,32 +1117,37 @@ fn finite_max(logits: &[f32]) -> Option<f32> {
 /// vacant (-inf) rather than as a value that poisons that lane.
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2")]
+#[expect(
+    clippy::cast_sign_loss,
+    clippy::float_cmp,
+    reason = "lane indices are built from 0 and 8-strides, and the exact equality is the tie-break"
+)]
 unsafe fn argmax_avx2(logits: &[f32]) -> usize {
     use core::arch::x86_64::{
         _mm256_add_epi32, _mm256_blendv_epi8, _mm256_blendv_ps, _mm256_castps_si256, _mm256_cmp_ps,
         _mm256_loadu_ps, _mm256_set1_epi32, _mm256_set1_ps, _mm256_setr_epi32, _mm256_storeu_ps,
         _mm256_storeu_si256, _CMP_GT_OQ, _CMP_UNORD_Q,
     };
-    let mut bestv = unsafe { _mm256_loadu_ps(logits.as_ptr()) };
-    let unord = _mm256_cmp_ps(bestv, bestv, _CMP_UNORD_Q);
-    bestv = _mm256_blendv_ps(bestv, _mm256_set1_ps(f32::NEG_INFINITY), unord);
+    let mut best_vals = unsafe { _mm256_loadu_ps(logits.as_ptr()) };
+    let unord = _mm256_cmp_ps(best_vals, best_vals, _CMP_UNORD_Q);
+    best_vals = _mm256_blendv_ps(best_vals, _mm256_set1_ps(f32::NEG_INFINITY), unord);
     let step = _mm256_set1_epi32(8);
-    let mut curi = _mm256_add_epi32(_mm256_setr_epi32(0, 1, 2, 3, 4, 5, 6, 7), step);
-    let mut besti = _mm256_setr_epi32(0, 1, 2, 3, 4, 5, 6, 7);
+    let mut cur_idx = _mm256_add_epi32(_mm256_setr_epi32(0, 1, 2, 3, 4, 5, 6, 7), step);
+    let mut best_idx = _mm256_setr_epi32(0, 1, 2, 3, 4, 5, 6, 7);
     let mut i = 8usize;
     while i + 8 <= logits.len() {
         let v = unsafe { _mm256_loadu_ps(logits.as_ptr().add(i)) };
-        let mask = _mm256_cmp_ps(v, bestv, _CMP_GT_OQ);
-        bestv = _mm256_blendv_ps(bestv, v, mask);
-        besti = _mm256_blendv_epi8(besti, curi, _mm256_castps_si256(mask));
-        curi = _mm256_add_epi32(curi, step);
+        let mask = _mm256_cmp_ps(v, best_vals, _CMP_GT_OQ);
+        best_vals = _mm256_blendv_ps(best_vals, v, mask);
+        best_idx = _mm256_blendv_epi8(best_idx, cur_idx, _mm256_castps_si256(mask));
+        cur_idx = _mm256_add_epi32(cur_idx, step);
         i += 8;
     }
     let mut vals = [0f32; 8];
     let mut idxs = [0i32; 8];
     unsafe {
-        _mm256_storeu_ps(vals.as_mut_ptr(), bestv);
-        _mm256_storeu_si256(idxs.as_mut_ptr().cast(), besti);
+        _mm256_storeu_ps(vals.as_mut_ptr(), best_vals);
+        _mm256_storeu_si256(idxs.as_mut_ptr().cast(), best_idx);
     }
     let mut bi = idxs[0] as usize;
     let mut bv = vals[0];
@@ -840,8 +1173,9 @@ mod tests {
     use super::*;
     use std::time::Instant;
 
+    #[expect(clippy::cast_precision_loss, reason = "synthetic logits")]
     fn test_logits(n: usize) -> Vec<f32> {
-        let mut x = 0x243f6a8885a308d3u64;
+        let mut x = 0x243f_6a88_85a3_08d3_u64;
         (0..n)
             .map(|_| {
                 x ^= x << 13;
@@ -1599,6 +1933,7 @@ mod tests {
     }
 
     #[test]
+    #[expect(clippy::cast_possible_truncation, reason = "test vocab <= 1027")]
     fn top_k_matches_sorted_reference_for_unique_logits() {
         for n in [17usize, 128, 1027] {
             let logits = test_logits(n);
@@ -1614,6 +1949,80 @@ mod tests {
                 assert_eq!(got, all);
             }
         }
+    }
+
+    #[test]
+    fn exp_fast_matches_std_exp_across_softmax_range() {
+        assert!((exp_fast(0.0) - 1.0).abs() < 1e-6);
+        assert_eq!(exp_fast(-88.5), 0.0);
+        assert_eq!(exp_fast(f32::NEG_INFINITY), 0.0);
+        for step in 0..=870 {
+            let x = -f32::from(u16::try_from(step).expect("step fits u16")) * 0.1;
+            let got = exp_fast(x);
+            let want = x.exp();
+            let rel = (got - want).abs() / want.max(f32::MIN_POSITIVE);
+            assert!(rel < 1e-6, "x={x}: got={got}, want={want}, rel={rel}");
+        }
+    }
+
+    #[test]
+    fn default_full_avx2_matches_scalar_reference() {
+        let mut logits = test_logits(257);
+        logits[3] = f32::NAN;
+        logits[17] = f32::INFINITY;
+        logits[42] = f32::NEG_INFINITY;
+        let max = finite_max(&logits).expect("has finite logits");
+        let inv_t = 1.0 / 0.8_f32;
+        let sum_fast = exp_sum(&logits, max, inv_t);
+        let sum_scalar = exp_sum_scalar(&logits, max, inv_t);
+        let rel = (sum_fast - sum_scalar).abs() / sum_scalar;
+        assert!(
+            rel < 1e-5,
+            "exp_sum mismatch: fast={sum_fast}, scalar={sum_scalar}, rel={rel}"
+        );
+        // Verify draws match scalar across 64 distinct RNG probes (catches inverted SIMD mask).
+        let mut rng = Rng::new(0x1234_5678);
+        let mut nonzero = 0usize;
+        for _ in 0..64 {
+            let u = rng.uniform();
+            let target = u * sum_fast;
+            let tok_fast = draw_weights(&logits, max, inv_t, target);
+            let tok_scalar = draw_weights_scalar(&logits, max, inv_t, u * sum_scalar);
+            assert_eq!(tok_fast, tok_scalar);
+            if tok_fast != 0 {
+                nonzero += 1;
+            }
+        }
+        assert!(nonzero > 0, "default_full unexpectedly returned only token 0");
+    }
+
+    #[test]
+    fn negative_and_non_finite_temperature_are_greedy() {
+        let logits = [0.5_f32, 3.0, 1.5, -2.0, 2.5, 0.0, 1.0, -1.0, 2.0];
+        for temp in [-1.0_f32, -0.001, 0.0, f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            let s = Sampler {
+                top_k: 0,
+                top_p: 0.9,
+                min_p: 0.05,
+                temperature: temp,
+            };
+            let mut rng = Rng::new(7);
+            assert_eq!(s.sample(&logits, &mut rng), 1, "temp={temp}");
+        }
+    }
+
+    #[test]
+    fn nan_top_p_and_min_p_do_not_corrupt_sampling() {
+        let logits = test_logits(32);
+        let s = Sampler {
+            top_k: 0,
+            top_p: f32::NAN,
+            min_p: f32::NAN,
+            temperature: 0.8,
+        };
+        let mut rng = Rng::new(99);
+        let tok = s.sample(&logits, &mut rng);
+        assert!((tok as usize) < logits.len());
     }
 
 }
