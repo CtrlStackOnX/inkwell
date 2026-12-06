@@ -32,12 +32,43 @@ pub enum TokError {
     TooBig(&'static str),
 }
 
-/// Merge-table key: the two symbol ids being merged.
-type MergeKey = (u32, u32);
-/// Merge-table value: `(merge_rank, merged_token)`.
-type MergeRank = (u32, u32);
-/// One parsed merge-table entry.
-type MergeEntry = (MergeKey, MergeRank);
+/// One resolved merge-table row, before the CSR table is built.
+#[derive(Debug, Clone, Copy)]
+struct MergeEntry {
+    /// left symbol id
+    left: u32,
+    /// right symbol id
+    right: u32,
+    /// token id the pair merges into
+    merged: u32,
+    /// merge precedence; lower wins
+    rank: u32,
+}
+
+/// One slot of the counting-sorted merge table: 12 bytes per merge.
+#[derive(Debug, Clone, Copy)]
+struct MergeSlot {
+    /// right symbol id
+    right: u32,
+    /// token id the pair merges into
+    merged: u32,
+    /// merge precedence; lower wins
+    rank: u32,
+}
+
+/// Merge table in counting-sorted (CSR) form: `offsets[left]..offsets[left + 1]`
+/// is the bucket of pairs for one left symbol, sorted by right symbol.
+///
+/// Replaces an `FxHashMap<(u32, u32), (u32, u32)>`, which costs ~40 bytes per
+/// entry plus table slack; 424k merges fit in 5 MB here and every lookup is one
+/// offset read plus a short scan of adjacent memory.
+#[derive(Debug)]
+struct MergeTable {
+    /// left id → bucket bounds into `slots`; length is `vocab_len + 1`
+    offsets: Vec<u32>,
+    /// bucket contents, grouped by `left` and sorted by `right`
+    slots: Vec<MergeSlot>,
+}
 
 // The active llama.cpp GPT4O branch (llama-vocab.cpp): the o200k case-aware
 // pattern, not the HF "gpt-4o" simplification.
@@ -57,15 +88,34 @@ fn split_regex() -> Result<&'static Regex, TokError> {
     }
 }
 
-/// `FxHash` of a token's bytes, used to index [`Vocab`].
+/// `FxHash` of a token's bytes, used as the tag of [`Vocab`]'s index slots.
 #[expect(
     clippy::cast_possible_truncation,
-    reason = "index seed: any 32-bit prefix of the hash is fine"
+    reason = "index tag: any 32-bit prefix of the hash is fine"
 )]
-fn token_hash(s: &str) -> usize {
+fn token_hash(s: &str) -> u32 {
     let mut h = FxHasher::default();
     h.write(s.as_bytes());
-    h.finish() as usize
+    h.finish() as u32
+}
+
+/// Pack `(hash tag, id + 1)` into one index slot.
+///
+/// The tag sits in the high half so a mismatched slot is rejected by a single
+/// compare, without loading `spans` or `buf`. The low half is `id + 1`, which is
+/// never zero, so `0` still means "empty slot".
+fn pack_slot(hash: u32, id: u32) -> u64 {
+    (u64::from(hash) << 32) | (u64::from(id) + 1)
+}
+
+/// Hash tag of a non-empty slot.
+fn slot_hash(slot: u64) -> u32 {
+    u32::try_from(slot >> 32).expect("hash tag is 32 bits")
+}
+
+/// Token id of a non-empty slot.
+fn slot_id(slot: u64) -> u32 {
+    u32::try_from(slot & u64::from(u32::MAX)).expect("packed id is 32 bits") - 1
 }
 
 /// Vocabulary stored as one contiguous `String` plus per-id spans, with an
@@ -79,8 +129,8 @@ struct Vocab {
     buf: String,
     /// `(start, len)` in `buf`, indexed by token id
     spans: Vec<(u32, u32)>,
-    /// open-addressed `id + 1` slots (0 = empty), length is a power of two
-    slots: Vec<u32>,
+    /// open-addressed `(hash << 32) | (id + 1)` slots (0 = empty), power of two
+    slots: Vec<u64>,
     mask: usize,
 }
 
@@ -109,72 +159,278 @@ impl Vocab {
         if self.spans.is_empty() {
             return None;
         }
-        let mut i = token_hash(s) & self.mask;
+        let hash = token_hash(s);
+        let mut i = usize::try_from(hash).expect("u32 fits usize") & self.mask;
         loop {
             let slot = self.slots[i];
             if slot == 0 {
                 return None;
             }
-            if self.get(slot as usize - 1) == s {
-                return Some(slot - 1);
+            if slot_hash(slot) == hash {
+                let id = slot_id(slot);
+                if self.get(usize::try_from(id).expect("u32 fits usize")) == s {
+                    return Some(id);
+                }
             }
             i = (i + 1) & self.mask;
         }
     }
 
-    /// Append a token and index it. A duplicate string keeps the later id,
-    /// matching `HashMap::insert` (llama.cpp keeps the last occurrence).
-    fn insert(&mut self, s: &str) -> Result<u32, TokError> {
+    /// Append a token to the arena without indexing it.
+    fn push(&mut self, s: &str) -> Result<u32, TokError> {
         // `id + 1` is the slot payload, so ids stop one short of the u32 space.
         let id = u32::try_from(self.spans.len())
             .ok()
             .filter(|&i| i < u32::MAX)
             .ok_or(TokError::TooBig("vocabulary"))?;
-        // Probe first: the slot found is either empty (new token) or already
-        // holds this string (duplicate). Nothing is written until the arena
-        // has accepted the string.
-        let mut i = token_hash(s) & self.mask;
-        while self.slots[i] != 0 {
-            if self.get(self.slots[i] as usize - 1) == s {
-                break;
-            }
-            i = (i + 1) & self.mask;
-        }
         let start = u32::try_from(self.buf.len()).map_err(|_| TokError::TooBig("vocabulary"))?;
         let len = u32::try_from(s.len()).map_err(|_| TokError::TooBig("vocabulary"))?;
         start.checked_add(len).ok_or(TokError::TooBig("vocabulary"))?;
         self.buf.push_str(s);
         self.spans.push((start, len));
+        Ok(id)
+    }
+
+    /// Append a token and index it. A duplicate string keeps the later id,
+    /// matching `HashMap::insert` (llama.cpp keeps the last occurrence).
+    ///
+    /// Test-only: [`Self::from_gguf`] appends with [`Self::push`] and indexes
+    /// once with [`Self::build_index`], which never rehashes.
+    #[cfg(test)]
+    fn insert(&mut self, s: &str) -> Result<u32, TokError> {
+        let id = self.push(s)?;
+        let hash = token_hash(s);
+        let mut i = usize::try_from(hash).expect("u32 fits usize") & self.mask;
+        while self.slots[i] != 0 {
+            let slot = self.slots[i];
+            if slot_hash(slot) == hash
+                && self.get(usize::try_from(slot_id(slot)).expect("u32 fits usize")) == s
+            {
+                break;
+            }
+            i = (i + 1) & self.mask;
+        }
         // New token or duplicate: the newest id wins either way.
-        self.slots[i] = id + 1;
+        self.slots[i] = pack_slot(hash, id);
         if self.spans.len().saturating_mul(2) > self.slots.len() {
             self.grow();
         }
         Ok(id)
     }
 
+    /// Index every token in the arena, hashing across cores.
+    ///
+    /// Two-phase: all tokens are appended first, the hashes are computed in
+    /// parallel chunks, then the slots are filled serially in id order so a
+    /// duplicate token keeps its highest id (same as [`Self::insert`]).
+    fn build_index(&mut self) {
+        let n = self.spans.len();
+        let cap = n.saturating_mul(2).next_power_of_two().max(8);
+        if self.slots.len() < cap {
+            self.slots = vec![0; cap];
+            self.mask = cap - 1;
+        } else {
+            // Rebuilding over a live index: start from empty slots.
+            self.slots.fill(0);
+        }
+        let mut hashes = vec![0u32; n];
+        let nth = std::thread::available_parallelism()
+            .map_or(1, usize::from)
+            .min(8);
+        if nth <= 1 || n < 16_384 {
+            for (hash, id) in hashes.iter_mut().zip(0..n) {
+                *hash = token_hash(self.get(id));
+            }
+        } else {
+            let chunk = n.div_ceil(nth);
+            let spans = &self.spans;
+            let buf = &self.buf;
+            std::thread::scope(|scope| {
+                let mut jobs = Vec::with_capacity(nth);
+                for (ci, out) in hashes.chunks_mut(chunk).enumerate() {
+                    let lo = ci * chunk;
+                    jobs.push(scope.spawn(move || {
+                        for (hash, &(start, len)) in out.iter_mut().zip(&spans[lo..]) {
+                            *hash = token_hash(&buf[start as usize..(start + len) as usize]);
+                        }
+                    }));
+                }
+                for job in jobs {
+                    job.join().expect("hash worker panicked");
+                }
+            });
+        }
+        for (id, &hash) in hashes.iter().enumerate() {
+            let s = self.get(id);
+            let mut i = usize::try_from(hash).expect("u32 fits usize") & self.mask;
+            while self.slots[i] != 0 {
+                let slot = self.slots[i];
+                if slot_hash(slot) == hash
+                    && self.get(usize::try_from(slot_id(slot)).expect("u32 fits usize")) == s
+                {
+                    break;
+                }
+                i = (i + 1) & self.mask;
+            }
+            self.slots[i] = pack_slot(hash, u32::try_from(id).expect("id fits u32"));
+        }
+    }
+
     /// Rebuild the index at twice the size, keeping the highest id per token.
+    #[cfg(test)]
     fn grow(&mut self) {
         let cap = self.slots.len().saturating_mul(2);
         let mask = cap - 1;
-        let mut slots = vec![0u32; cap];
-        for (id, _) in self.spans.iter().enumerate() {
+        let mut slots = vec![0u64; cap];
+        for id in 0..self.spans.len() {
             let s = self.get(id);
-            let mut i = token_hash(s) & mask;
-            loop {
-                if slots[i] == 0 {
-                    slots[i] = u32::try_from(id).expect("id fits u32") + 1;
-                    break;
-                }
-                if self.get(slots[i] as usize - 1) == s {
-                    slots[i] = u32::try_from(id).expect("id fits u32") + 1;
+            let hash = token_hash(s);
+            let mut i = usize::try_from(hash).expect("u32 fits usize") & mask;
+            while slots[i] != 0 {
+                let slot = slots[i];
+                if slot_hash(slot) == hash
+                    && self.get(usize::try_from(slot_id(slot)).expect("u32 fits usize")) == s
+                {
                     break;
                 }
                 i = (i + 1) & mask;
             }
+            slots[i] = pack_slot(hash, u32::try_from(id).expect("id fits u32"));
         }
         self.slots = slots;
         self.mask = mask;
+    }
+}
+
+impl MergeTable {
+    /// Build from chunked rows in any order; a repeated `(left, right)` pair
+    /// keeps its lowest rank, matching llama.cpp's first-wins merge table.
+    fn build(vocab_len: usize, parts: &[&[MergeEntry]]) -> Result<Self, TokError> {
+        // Count rows per left symbol.
+        let mut counts = vec![0u32; vocab_len];
+        let mut total = 0usize;
+        for part in parts {
+            total = total
+                .checked_add(part.len())
+                .ok_or(TokError::TooBig("merge table"))?;
+            for e in *part {
+                let left = usize::try_from(e.left).map_err(|_| TokError::BadMerge)?;
+                let Some(c) = counts.get_mut(left) else {
+                    return Err(TokError::BadMerge);
+                };
+                *c = c.checked_add(1).ok_or(TokError::TooBig("merge table"))?;
+            }
+        }
+        // Prefix sum into bucket bounds.
+        let mut offsets = Vec::with_capacity(vocab_len + 1);
+        let mut acc = 0u32;
+        offsets.push(acc);
+        for &c in &counts {
+            acc = acc.checked_add(c).ok_or(TokError::TooBig("merge table"))?;
+            offsets.push(acc);
+        }
+        // Scatter directly from chunks into one contiguous slot array.
+        let mut slots = vec![
+            MergeSlot {
+                right: 0,
+                merged: 0,
+                rank: 0,
+            };
+            total
+        ];
+        let mut next = offsets[..vocab_len].to_vec();
+        for part in parts {
+            for e in *part {
+                let left = usize::try_from(e.left).map_err(|_| TokError::BadMerge)?;
+                let Some(at) = next.get_mut(left) else {
+                    return Err(TokError::BadMerge);
+                };
+                let slot_at = usize::try_from(*at).map_err(|_| TokError::TooBig("merge table"))?;
+                *at = at.checked_add(1).ok_or(TokError::TooBig("merge table"))?;
+                let Some(slot) = slots.get_mut(slot_at) else {
+                    return Err(TokError::BadMerge);
+                };
+                *slot = MergeSlot {
+                    right: e.right,
+                    merged: e.merged,
+                    rank: e.rank,
+                };
+            }
+        }
+        // Sort each bucket in place and detect whether any duplicate `right`
+        // exists. Real BPE tables have zero duplicates, so the fast path avoids
+        // allocating or copying a second 5 MiB slot array.
+        let mut has_dup = false;
+        for w in offsets.windows(2) {
+            let lo = usize::try_from(w[0]).expect("offset fits usize");
+            let hi = usize::try_from(w[1]).expect("offset fits usize");
+            let len = hi - lo;
+            if len <= 1 {
+                continue;
+            }
+            let Some(bucket) = slots.get_mut(lo..hi) else {
+                return Err(TokError::BadMerge);
+            };
+            if len == 2 {
+                if bucket[0].right > bucket[1].right
+                    || (bucket[0].right == bucket[1].right && bucket[0].rank > bucket[1].rank)
+                {
+                    bucket.swap(0, 1);
+                }
+                if bucket[0].right == bucket[1].right {
+                    has_dup = true;
+                }
+                continue;
+            }
+            bucket.sort_unstable_by_key(|s| (s.right, s.rank));
+            if !has_dup && bucket.windows(2).any(|p| p[0].right == p[1].right) {
+                has_dup = true;
+            }
+        }
+        if !has_dup {
+            return Ok(Self { offsets, slots });
+        }
+        // Slow path: compact in place, keeping the lowest-rank row per `right`.
+        let mut write = 0usize;
+        let mut prev_hi = 0usize;
+        for off in offsets.iter_mut().skip(1) {
+            let hi = usize::try_from(*off).expect("offset fits usize");
+            let mut last_right: Option<u32> = None;
+            for read in prev_hi..hi {
+                let slot = slots[read];
+                if last_right == Some(slot.right) {
+                    continue;
+                }
+                last_right = Some(slot.right);
+                slots[write] = slot;
+                write += 1;
+            }
+            prev_hi = hi;
+            *off = u32::try_from(write).map_err(|_| TokError::TooBig("merge table"))?;
+        }
+        slots.truncate(write);
+        Ok(Self { offsets, slots })
+    }
+
+    /// `(rank, merged)` for the pair `left + right`, if the table has it.
+    #[inline]
+    fn find(&self, left: u32, right: u32) -> Option<(u32, u32)> {
+        let left = usize::try_from(left).ok()?;
+        let lo = usize::try_from(*self.offsets.get(left)?).ok()?;
+        let hi = usize::try_from(*self.offsets.get(left + 1)?).ok()?;
+        let bucket = self.slots.get(lo..hi)?;
+        // Wide buckets are sorted by `right`, so skip the scan.
+        if bucket.len() > 8 {
+            let at = bucket.binary_search_by_key(&right, |s| s.right).ok()?;
+            let slot = bucket.get(at)?;
+            return Some((slot.rank, slot.merged));
+        }
+        for slot in bucket {
+            if slot.right == right {
+                return Some((slot.rank, slot.merged));
+            }
+        }
+        None
     }
 }
 
@@ -183,17 +439,20 @@ impl Vocab {
 pub struct Tokenizer {
     /// token strings, contiguous
     vocab: Vocab,
-    /// `(left_token, right_token) -> (merge_rank, merged_token)`.
+    /// `(left, right) -> (merge_rank, merged_token)` in counting-sorted form.
     /// Interning merge strings as token ids avoids nearly a million small
     /// allocations for the 424k-merge inkling vocabulary and makes every hot
-    /// BPE lookup two integer hashes instead of two string hashes.
-    merge_ranks: FxHashMap<MergeKey, MergeRank>,
+    /// BPE lookup one offset read plus a short scan instead of two string
+    /// hashes.
+    merges: MergeTable,
     byte_token: [u32; 256],
     char_to_byte: [u16; 512],
     split_re: &'static Regex,
     eos_id: u32,
     /// ids of `<|...|>` tokens, longest token first
     special_tokens: Vec<u32>,
+    /// exact string → id for the same `<|...|>` tokens
+    specials: FxHashMap<String, u32>,
 }
 
 /// The GPT-2 bytes-to-unicode map: printable bytes map to themselves,
@@ -254,17 +513,14 @@ fn parse_merge_chunk(
         merged.push_str(b);
         let out = vocab.find(&merged).ok_or(TokError::BadMerge)?;
         let rank = u32::try_from(base + j).map_err(|_| TokError::TooBig("merge table"))?;
-        entries.push(((aid, bid), (rank, out)));
+        entries.push(MergeEntry {
+            left: aid,
+            right: bid,
+            merged: out,
+            rank,
+        });
     }
     Ok(entries)
-}
-
-/// Insert parsed entries, keeping the first rank for a repeated pair
-/// (llama.cpp behaviour).
-fn insert_merges(map: &mut FxHashMap<MergeKey, MergeRank>, entries: Vec<MergeEntry>) {
-    for (key, rank) in entries {
-        map.entry(key).or_insert(rank);
-    }
 }
 
 impl Tokenizer {
@@ -288,45 +544,54 @@ impl Tokenizer {
         let toks = g
             .meta_str_arr("tokenizer.ggml.tokens")
             .ok_or(TokError::BadKey("tokenizer.ggml.tokens"))?;
+        // Two-phase build: append every token to the arena (one pass over the
+        // GGUF spans, no per-token allocation), then hash across cores and fill
+        // the index once.
         let mut vocab = Vocab::with_capacity(toks.len());
-        for span in toks {
-            vocab.insert(&g.str_val(*span))?;
+        for span in g.str_arr_iter(toks) {
+            vocab.push(&g.str_val(span))?;
         }
+        vocab.build_index();
 
-        let merges = g
+        let merge_arr = g
             .meta_str_arr("tokenizer.ggml.merges")
             .ok_or(TokError::BadKey("tokenizer.ggml.merges"))?;
-        let mut merge_ranks: FxHashMap<MergeKey, MergeRank> = FxHashMap::default();
-        merge_ranks.reserve(merges.len());
+        let n_merges = merge_arr.len();
         // Resolving merge strings into token ids is read-only against the
         // vocabulary and dominates tokenizer construction (424k merges on
-        // inkling). Split it over the cores; insertion of the compact integer
-        // entries stays serial and deterministic. Capped at 8 because the
+        // inkling). Split it over the cores; the compact rows are collected in
+        // order and the table is built once after. Capped at 8 because the
         // parse is memory-bound well before that.
+        let spans: Vec<GgufStr> = g.str_arr_iter(merge_arr).collect();
         let nth = std::thread::available_parallelism()
             .map_or(1, usize::from)
             .min(8);
-        if nth <= 1 || merges.len() < 16_384 {
-            insert_merges(&mut merge_ranks, parse_merge_chunk(&vocab, g, merges, 0)?);
+        let parts: Vec<Vec<MergeEntry>> = if nth <= 1 || n_merges < 16_384 {
+            vec![parse_merge_chunk(&vocab, g, &spans, 0)?]
         } else {
-            let chunk_len = merges.len().div_ceil(nth);
-            let mut parsed = Vec::with_capacity(nth);
-            std::thread::scope(|scope| {
+            let chunk_len = n_merges.div_ceil(nth);
+            let results: Vec<Result<Vec<MergeEntry>, TokError>> = std::thread::scope(|scope| {
                 let mut jobs = Vec::with_capacity(nth);
-                for (ci, chunk) in merges.chunks(chunk_len).enumerate() {
+                for (ci, chunk) in spans.chunks(chunk_len).enumerate() {
                     let vocab = &vocab;
                     jobs.push(
                         scope.spawn(move || parse_merge_chunk(vocab, g, chunk, ci * chunk_len)),
                     );
                 }
-                for job in jobs {
-                    parsed.push(job.join().expect("merge parser panicked"));
-                }
+                jobs.into_iter()
+                    .map(|job| job.join().expect("merge parser panicked"))
+                    .collect()
             });
-            for part in parsed {
-                insert_merges(&mut merge_ranks, part?);
+            let mut out = Vec::with_capacity(results.len());
+            for part in results {
+                out.push(part?);
             }
-        }
+            out
+        };
+        drop(spans);
+        let slices: Vec<&[MergeEntry]> = parts.iter().map(Vec::as_slice).collect();
+        let merges = MergeTable::build(vocab.len(), &slices)?;
+        drop(parts);
 
         let (byte_to_char, char_to_byte) = byte_maps();
         let mut byte_token = [u32::MAX; 256];
@@ -336,11 +601,18 @@ impl Tokenizer {
             *id = vocab.find(s).ok_or(TokError::MissingByteToken)?;
         }
 
+        // An out-of-vocab id would index past `spans` on the first sample, so
+        // clamp: meta id (if in range) -> named special -> last id.
         let eos_id = match g.meta.get("tokenizer.ggml.eos_token_id") {
-            Some(MetaValue::U32(id)) => *id,
+            Some(MetaValue::U32(id))
+                if usize::try_from(*id).is_ok_and(|i| i < vocab.len()) =>
+            {
+                *id
+            }
             _ => vocab
                 .find("<|content_model_end_sampling|>")
-                .unwrap_or(200_006),
+                .or_else(|| u32::try_from(vocab.len().saturating_sub(1)).ok())
+                .unwrap_or(0),
         };
         let mut special_tokens: Vec<u32> = (0..vocab.len())
             .filter(|&i| {
@@ -351,15 +623,22 @@ impl Tokenizer {
             .collect();
         // Longest first, so `<|content_text|>` wins over a `<|content|>` prefix.
         special_tokens.sort_by_key(|&id| std::cmp::Reverse(vocab.get(id as usize).len()));
+        // Exact-string index for the single most common match: `<|` + the next
+        // `|>` is one hash lookup instead of a scan over every special.
+        let specials: FxHashMap<String, u32> = special_tokens
+            .iter()
+            .map(|&id| (vocab.get(id as usize).to_owned(), id))
+            .collect();
 
         Ok(Self {
             vocab,
-            merge_ranks,
+            merges,
             byte_token,
             char_to_byte,
             split_re,
             eos_id,
             special_tokens,
+            specials,
         })
     }
 
@@ -388,23 +667,37 @@ impl Tokenizer {
     }
 
     /// Encode text while recognizing `<|...|>` special tokens verbatim.
+    ///
+    /// A special token is the registered `<|...|>` string ending at the first
+    /// `|>` after the marker; the exact-string index answers that in one hash
+    /// lookup, with the length-sorted table as the fallback for exotic tokens
+    /// whose body contains `|>`.
     #[must_use]
     pub fn encode_with_special(&self, text: &str) -> Vec<u32> {
         let mut out = Vec::with_capacity(text.len() / 4 + 8);
         let mut rest = text;
         while !rest.is_empty() {
             // Scan once for the next `<|` instead of running one full-string
-            // search per special token (60 tokens on inkling). At each marker,
-            // the length-sorted table gives the longest verbatim match.
+            // search per special token (60 tokens on inkling).
             let mut next_match: Option<(usize, usize, u32)> = None;
             let mut search = 0usize;
             while let Some(rel) = rest[search..].find("<|") {
                 let pos = search + rel;
-                if let Some(&id) = self
-                    .special_tokens
-                    .iter()
-                    .find(|&&id| rest[pos..].starts_with(self.token_str(id as usize)))
-                {
+                let tail = &rest[pos..];
+                let mut hit = tail
+                    .get(2..)
+                    .and_then(|body| body.find("|>"))
+                    .and_then(|e| tail.get(..e + 4))
+                    .and_then(|cand| self.specials.get(cand))
+                    .copied();
+                if hit.is_none() {
+                    hit = self
+                        .special_tokens
+                        .iter()
+                        .copied()
+                        .find(|&id| tail.starts_with(self.token_str(id as usize)));
+                }
+                if let Some(id) = hit {
                     next_match = Some((pos, self.token_str(id as usize).len(), id));
                     break;
                 }
@@ -414,11 +707,11 @@ impl Tokenizer {
                 }
             }
             let Some((pos, len, id)) = next_match else {
-                out.extend(self.encode(rest));
+                self.encode_into(rest, &mut out);
                 break;
             };
             if pos > 0 {
-                out.extend(self.encode(&rest[..pos]));
+                self.encode_into(&rest[..pos], &mut out);
             }
             out.push(id);
             rest = &rest[pos + len..];
@@ -442,6 +735,12 @@ impl Tokenizer {
     /// `BadId` when `id` is out of range.
     pub fn decode_bytes_into(&self, id: u32, out: &mut Vec<u8>) -> Result<(), TokError> {
         let tok = self.token_str_checked(id)?;
+        // ASCII tokens are their own bytes under the GPT-2 byte map, so skip
+        // the per-character table walk entirely (most merge results land here).
+        if tok.is_ascii() {
+            out.extend_from_slice(tok.as_bytes());
+            return Ok(());
+        }
         out.reserve(tok.len());
         out.extend(tok.chars().filter_map(|c| self.decode_byte_char(c)));
         Ok(())
@@ -459,15 +758,25 @@ impl Tokenizer {
 
     /// Encode text to token ids (no BOS — inkling2 has none by default).
     #[must_use]
+    pub fn encode(&self, text: &str) -> Vec<u32> {
+        let mut out = Vec::with_capacity(text.len() / 4 + 8);
+        self.encode_into(text, &mut out);
+        out
+    }
+
+    /// Encode text to token ids, appending to `out` (no BOS).
+    ///
+    /// Reusing `out` keeps `encode_with_special` from allocating a temporary
+    /// `Vec<u32>` per special-token-delimited segment.
     #[expect(
         clippy::single_match_else,
         reason = "the no-match and backtrack-failure fallbacks share one arm"
     )]
-    pub fn encode(&self, text: &str) -> Vec<u32> {
+    pub fn encode_into(&self, text: &str, out: &mut Vec<u32>) {
         // GPT-4o pre-split runs on the RAW text (llama.cpp order). Initial
         // byte-level token ids are table lookups, so no per-word byte-mapped
         // Unicode string is materialized at all.
-        let mut out = Vec::with_capacity(text.len() / 4 + 8);
+        out.reserve(text.len() / 4 + 8);
         let bytes = text.as_bytes();
         let mut pos = 0usize;
         while pos < text.len() {
@@ -482,21 +791,20 @@ impl Tokenizer {
                     }
                     if start > pos {
                         // The splitter can leave gaps; never drop input bytes.
-                        self.bpe_word_into(&bytes[pos..start], &mut out);
+                        self.bpe_word_into(&bytes[pos..start], out);
                     }
-                    self.bpe_word_into(&bytes[start..end], &mut out);
+                    self.bpe_word_into(&bytes[start..end], out);
                     pos = end;
                 }
                 // A backtracking failure (pathological untrusted input) must
                 // not panic a long-running server: encode the rest without
                 // splitting. Byte-level BPE needs no character boundaries.
                 Ok(None) | Err(_) => {
-                    self.bpe_word_into(&bytes[pos..], &mut out);
+                    self.bpe_word_into(&bytes[pos..], out);
                     break;
                 }
             }
         }
-        out
     }
 
     /// Decode token ids back to text (lossy on invalid UTF-8).
@@ -552,7 +860,7 @@ impl Tokenizer {
             // first pair on equal rank, matching the old left-to-right scan.
             let mut best: Option<(usize, u32, u32)> = None;
             for i in 0..len - 1 {
-                if let Some(&(rank, merged)) = self.merge_ranks.get(&(syms[i], syms[i + 1])) {
+                if let Some((rank, merged)) = self.merges.find(syms[i], syms[i + 1]) {
                     if best.is_none_or(|(_, br, _)| rank < br) {
                         best = Some((i, rank, merged));
                     }
@@ -603,7 +911,7 @@ impl Tokenizer {
         }
         let mut heap: BinaryHeap<Reverse<(u32, usize)>> = BinaryHeap::with_capacity(n);
         for i in 0..n - 1 {
-            if let Some(&(rank, _)) = self.merge_ranks.get(&(syms[i], syms[i + 1])) {
+            if let Some((rank, _)) = self.merges.find(syms[i], syms[i + 1]) {
                 heap.push(Reverse((rank, i)));
             }
         }
@@ -613,8 +921,7 @@ impl Tokenizer {
                 continue;
             }
             // Stale-entry check: the pair must still exist at this rank.
-            let Some(&(cur_rank, merged)) = self.merge_ranks.get(&(nodes[l].tok, nodes[r].tok))
-            else {
+            let Some((cur_rank, merged)) = self.merges.find(nodes[l].tok, nodes[r].tok) else {
                 continue;
             };
             if cur_rank != rank {
@@ -628,12 +935,12 @@ impl Tokenizer {
             }
             let p = nodes[l].prev;
             if p != END {
-                if let Some(&(prank, _)) = self.merge_ranks.get(&(nodes[p].tok, nodes[l].tok)) {
+                if let Some((prank, _)) = self.merges.find(nodes[p].tok, nodes[l].tok) {
                     heap.push(Reverse((prank, p)));
                 }
             }
             if rn != END {
-                if let Some(&(nrank, _)) = self.merge_ranks.get(&(nodes[l].tok, nodes[rn].tok)) {
+                if let Some((nrank, _)) = self.merges.find(nodes[l].tok, nodes[rn].tok) {
                     heap.push(Reverse((nrank, l)));
                 }
             }
@@ -764,11 +1071,12 @@ mod tests {
         // merges resolve to ranks and merged ids
         let id = |s: &str| tk.token_id(s).unwrap_or_else(|| panic!("{s} in vocab"));
         assert_eq!(
-            tk.merge_ranks[&(id("h"), id("e"))],
-            (0, id("he")),
+            tk.merges.find(id("h"), id("e")),
+            Some((0, id("he"))),
             "first merge has rank 0"
         );
-        assert_eq!(tk.merge_ranks[&(id("hell"), id("o"))], (3, id("hello")));
+        assert_eq!(tk.merges.find(id("hell"), id("o")), Some((3, id("hello"))));
+        assert_eq!(tk.merges.find(id("o"), id("hell")), None, "pairs are ordered");
         assert_eq!(tk.encode("hello"), vec![id("hello")]);
         assert_eq!(
             tk.encode("hell"),
@@ -798,11 +1106,68 @@ mod tests {
             tk.token_id("a").expect("a"),
             tk.token_id("b").expect("b"),
         );
-        assert_eq!(tk.merge_ranks[&(a, b)].0, 0, "llama.cpp keeps the first");
+        assert_eq!(
+            tk.merges.find(a, b).expect("a b merge").0,
+            0,
+            "llama.cpp keeps the first"
+        );
     }
 
     #[test]
-    fn from_gguf_eos_falls_back_to_the_special_token_then_a_constant() {
+    fn merge_table_duplicate_pairs_keep_the_lowest_rank() {
+        let mut entries = vec![
+            MergeEntry {
+                left: 3,
+                right: 1,
+                merged: 10,
+                rank: 5,
+            },
+            MergeEntry {
+                left: 3,
+                right: 1,
+                merged: 11,
+                rank: 2,
+            },
+            MergeEntry {
+                left: 3,
+                right: 2,
+                merged: 12,
+                rank: 9,
+            },
+            MergeEntry {
+                left: 0,
+                right: 1,
+                merged: 13,
+                rank: 0,
+            },
+        ];
+        let table = MergeTable::build(4, &[&entries]).expect("table builds");
+        assert_eq!(table.find(3, 1), Some((2, 11)), "lowest rank wins");
+        assert_eq!(table.find(3, 2), Some((9, 12)));
+        assert_eq!(table.find(0, 1), Some((0, 13)));
+        assert_eq!(table.find(0, 0), None, "missing pair");
+        assert_eq!(table.find(4, 1), None, "left id outside the vocabulary");
+
+        // A wide bucket takes the sorted lookup path; every row must survive.
+        entries.clear();
+        for i in 0..12u32 {
+            entries.push(MergeEntry {
+                left: 1,
+                right: i,
+                merged: 100 + i,
+                rank: 11 - i,
+            });
+        }
+        let table = MergeTable::build(2, &[&entries]).expect("wide table builds");
+        for i in 0..12u32 {
+            assert_eq!(table.find(1, i), Some((11 - i, 100 + i)), "right {i}");
+        }
+        assert_eq!(table.find(1, 12), None);
+        assert_eq!(table.find(0, 0), None, "empty bucket");
+    }
+
+    #[test]
+    fn from_gguf_eos_falls_back_to_the_special_token_then_the_last_id() {
         let tk = hello_fixture(None).pop().expect("one tokenizer");
         assert_eq!(
             tk.eos_id(),
@@ -811,7 +1176,24 @@ mod tests {
         let tokens = byte_tokens();
         let tokens = as_strs(&tokens);
         let tk = load(&gguf_tokenizer(&tokens, &[], None)).expect("tokenizer builds");
-        assert_eq!(tk.eos_id(), 200_006);
+        assert_eq!(
+            tk.eos_id(),
+            255,
+            "the 200_006 default is out of range for 256 ids"
+        );
+    }
+
+    #[test]
+    fn from_gguf_eos_out_of_vocab_falls_back_safely() {
+        let tokens = byte_tokens();
+        let tokens = as_strs(&tokens);
+        let last = u32::try_from(tokens.len()).expect("fits u32") - 1;
+        // an id past the vocabulary must not reach `spans`
+        let tk = load(&gguf_tokenizer(&tokens, &[], Some(1_000_000))).expect("tokenizer builds");
+        assert_eq!(tk.eos_id(), last);
+        // an in-range id is honoured verbatim
+        let tk = load(&gguf_tokenizer(&tokens, &[], Some(7))).expect("tokenizer builds");
+        assert_eq!(tk.eos_id(), 7);
     }
 
     #[test]
@@ -881,6 +1263,79 @@ mod tests {
     }
 
     #[test]
+    fn decode_bytes_into_handles_ascii_and_byte_level_tokens() {
+        let tk = hello_fixture(None).pop().expect("one tokenizer");
+        let mut out = Vec::new();
+        // ASCII takes the copy fast path
+        let hello = tk.token_id("hello").expect("hello");
+        tk.decode_bytes_into(hello, &mut out).expect("valid id");
+        assert_eq!(out, b"hello");
+        // byte-level tokens map their Unicode stand-in back to the raw byte
+        let (b2c, _) = byte_maps();
+        for b in [0x00u8, 0x0a, 0x20, 0x7f, 0x80, 0xc3, 0xff] {
+            let s = b2c[usize::from(b)].to_string();
+            let id = tk.token_id(&s).expect("byte token in vocab");
+            out.clear();
+            tk.decode_bytes_into(id, &mut out).expect("valid id");
+            assert_eq!(u32::from(out[0]), u32::from(b), "byte {b:#04x}");
+            assert_eq!(out.len(), 1, "byte {b:#04x} is one byte");
+        }
+        // a multi-byte UTF-8 token survives the non-ASCII path
+        let chars = "ünïcode ✓";
+        let ids = tk.encode(chars);
+        let mut joined = Vec::new();
+        for &id in &ids {
+            tk.decode_bytes_into(id, &mut joined).expect("valid id");
+        }
+        assert_eq!(String::from_utf8(joined).expect("valid utf8"), chars);
+    }
+
+    #[test]
+    fn encode_with_special_tolerates_unmatched_markers() {
+        let tk = hello_fixture(Some(1)).pop().expect("one tokenizer");
+        let end = tk.token_id("<|end|>").expect("special");
+        let long = tk
+            .token_id("<|content_model_end_sampling|>")
+            .expect("special");
+        for text in [
+            "<|",
+            "<|<|",
+            "<|<|<|",
+            "<|end",
+            "<|end|",
+            "<|nope|>",
+            "<|end|>",
+            "<|end|>x",
+            "a<|end|>b<|end|>c",
+            "<|content_model_end_sampling|>",
+            "<|end|><|content_model_end_sampling|>",
+        ] {
+            let ids = tk.encode_with_special(text);
+            assert_eq!(tk.decode(&ids).expect("valid ids"), text, "round trip {text:?}");
+        }
+        assert_eq!(tk.encode_with_special("<|end|>"), vec![end]);
+        assert_eq!(
+            tk.encode_with_special("a<|end|>b<|end|>c"),
+            [
+                tk.encode("a"),
+                vec![end],
+                tk.encode("b"),
+                vec![end],
+                tk.encode("c")
+            ]
+            .concat()
+        );
+        assert_eq!(tk.encode_with_special("<|content_model_end_sampling|>"), vec![long]);
+        // an unknown `<|...|>` is plain text, not a special
+        assert!(!tk.encode_with_special("<|nope|>").contains(&end));
+        // encode_into appends without clearing what is already there
+        let mut out = vec![7u32];
+        tk.encode_into("hi", &mut out);
+        assert_eq!(out[0], 7);
+        assert_eq!(&out[1..], tk.encode("hi").as_slice());
+    }
+
+    #[test]
     fn tokenizer_is_send_sync_static() {
         fn assert_bounds<T: Send + Sync + 'static>() {}
         assert_bounds::<Tokenizer>();
@@ -906,12 +1361,53 @@ mod tests {
         assert_eq!(vocab.get(dup as usize), "t0");
     }
 
-    fn add_merge(
-        vocab: &mut Vocab,
-        merges: &mut FxHashMap<MergeKey, MergeRank>,
-        a: &str,
-        b: &str,
-    ) {
+    #[test]
+    fn vocab_growth_keeps_every_token_findable() {
+        // Deliberately start at the smallest table so every insert rehashes.
+        let mut vocab = Vocab::with_capacity(1);
+        let mut names: Vec<String> = Vec::new();
+        for (step, n) in [9usize, 150, 3_000].iter().enumerate() {
+            for k in 0..*n {
+                let s = format!("s{step}t{k}");
+                let id = vocab.insert(&s).expect("fits u32");
+                assert_eq!(usize::try_from(id).expect("fits usize"), names.len());
+                names.push(s);
+            }
+            // after each growth step the whole index is still intact
+            assert!(vocab.slots.len() >= vocab.len() * 2, "load factor held");
+            for (id, name) in names.iter().enumerate() {
+                assert_eq!(
+                    vocab.find(name),
+                    Some(u32::try_from(id).expect("fits u32")),
+                    "{name} lost after growing"
+                );
+            }
+            assert_eq!(vocab.find("nope"), None);
+        }
+    }
+
+    #[test]
+    fn vocab_bulk_index_finds_every_token() {
+        // Past the 16k threshold, so the hashes are computed by worker threads.
+        const N: usize = 20_000;
+        let mut vocab = Vocab::with_capacity(N);
+        for i in 0..N {
+            vocab.push(&format!("b{i}")).expect("fits u32");
+        }
+        vocab.build_index();
+        for i in 0..N {
+            assert_eq!(
+                vocab.find(&format!("b{i}")),
+                Some(u32::try_from(i).expect("fits u32"))
+            );
+        }
+        assert_eq!(vocab.find("b20000"), None);
+        assert!(vocab.slots.len() >= N * 2, "index stays under half load");
+    }
+
+    /// Append `a + b` to the vocabulary and record the merge. The rank is the
+    /// row's position in `entries`, so later rows lose to earlier ones.
+    fn add_merge(vocab: &mut Vocab, entries: &mut Vec<MergeEntry>, a: &str, b: &str) {
         let aid = vocab.find(a).expect("left symbol in vocab");
         let bid = vocab.find(b).expect("right symbol in vocab");
         let mut joined = String::with_capacity(a.len() + b.len());
@@ -921,16 +1417,39 @@ mod tests {
             Some(id) => id,
             None => vocab.insert(&joined).expect("vocab < 4G"),
         };
-        let rank = u32::try_from(merges.len()).expect("merges < 4G");
-        merges.insert((aid, bid), (rank, out));
+        let rank = u32::try_from(entries.len()).expect("merges < 4G");
+        entries.push(MergeEntry {
+            left: aid,
+            right: bid,
+            merged: out,
+            rank,
+        });
     }
 
-    /// Synthetic but realistic tokenizer: the full 256 byte alphabet plus
+    /// Build a `Tokenizer` around a vocabulary and its merge rows.
+    fn tokenizer_from(
+        vocab: Vocab,
+        entries: &[MergeEntry],
+        byte_token: &[u32; 256],
+    ) -> Tokenizer {
+        Tokenizer {
+            merges: MergeTable::build(vocab.len(), &[entries]).expect("merge table fits u32"),
+            vocab,
+            byte_token: *byte_token,
+            char_to_byte: byte_maps().1,
+            split_re: split_regex().expect("GPT4O pattern compiles"),
+            eos_id: 0,
+            special_tokens: Vec::new(),
+            specials: FxHashMap::default(),
+        }
+    }
+
+    /// Synthetic but realistic tokenizer parts: the full 256 byte alphabet plus
     /// doubling merges for whitespace runs, base64-ish letter runs and common
     /// English words. Construction is cheap, so it serves both benchmarks and
     /// parity tests against the reference BPE.
-    fn synth_tokenizer() -> Tokenizer {
-        let (byte_to_char, char_to_byte) = byte_maps();
+    fn synth_parts() -> (Vocab, Vec<MergeEntry>, [u32; 256]) {
+        let (byte_to_char, _) = byte_maps();
         let mut vocab = Vocab::with_capacity(1024);
         let mut byte_token = [u32::MAX; 256];
         for b in 0usize..256 {
@@ -938,20 +1457,20 @@ mod tests {
             let s = byte_to_char[b].encode_utf8(&mut one);
             byte_token[b] = vocab.insert(s).expect("vocab < 4G");
         }
-        let mut merge_ranks: FxHashMap<MergeKey, MergeRank> = FxHashMap::default();
+        let mut entries = Vec::new();
         // Whitespace runs: 1 -> 2 -> 4 -> ... -> 2048.
         let mut cur = vocab.get(0x20).to_string();
         for _ in 0..11 {
-            add_merge(&mut vocab, &mut merge_ranks, &cur, &cur);
+            add_merge(&mut vocab, &mut entries, &cur, &cur);
             cur = format!("{cur}{cur}");
         }
         // Base64-ish "QUJD" runs (printable ASCII maps to itself).
-        add_merge(&mut vocab, &mut merge_ranks, "Q", "U");
-        add_merge(&mut vocab, &mut merge_ranks, "J", "D");
-        add_merge(&mut vocab, &mut merge_ranks, "QU", "JD");
+        add_merge(&mut vocab, &mut entries, "Q", "U");
+        add_merge(&mut vocab, &mut entries, "J", "D");
+        add_merge(&mut vocab, &mut entries, "QU", "JD");
         let mut quad = String::from("QUJD");
         for _ in 0..9 {
-            add_merge(&mut vocab, &mut merge_ranks, &quad, &quad);
+            add_merge(&mut vocab, &mut entries, &quad, &quad);
             quad = format!("{quad}{quad}");
         }
         // Prose words merged left to right into whole-word tokens.
@@ -968,20 +1487,17 @@ mod tests {
                     acc.push_str(cs);
                     first = false;
                 } else {
-                    add_merge(&mut vocab, &mut merge_ranks, &acc, cs);
+                    add_merge(&mut vocab, &mut entries, &acc, cs);
                     acc.push_str(cs);
                 }
             }
         }
-        Tokenizer {
-            vocab,
-            merge_ranks,
-            byte_token,
-            char_to_byte,
-            split_re: split_regex().expect("GPT4O pattern compiles"),
-            eos_id: 0,
-            special_tokens: Vec::new(),
-        }
+        (vocab, entries, byte_token)
+    }
+
+    fn synth_tokenizer() -> Tokenizer {
+        let (vocab, entries, byte_token) = synth_parts();
+        tokenizer_from(vocab, &entries, &byte_token)
     }
 
     #[expect(clippy::cast_precision_loss, reason = "benchmark reporting only")]
@@ -1066,8 +1582,8 @@ mod tests {
                 GgufFile::from_bytes(bytes.expect("synthetic fixture")).expect("parse fixture")
             };
             let t_open = t0.elapsed();
-            let n_tokens = g.meta_str_arr("tokenizer.ggml.tokens").map_or(0, <[GgufStr]>::len);
-            let n_merges = g.meta_str_arr("tokenizer.ggml.merges").map_or(0, <[GgufStr]>::len);
+            let n_tokens = g.meta_str_arr("tokenizer.ggml.tokens").unwrap_or_default().len();
+            let n_merges = g.meta_str_arr("tokenizer.ggml.merges").unwrap_or_default().len();
             let t1 = Instant::now();
             let tk = Tokenizer::from_gguf(&g).expect("tokenizer");
             let t_tok = t1.elapsed();
@@ -1116,7 +1632,7 @@ mod tests {
         while len > 1 {
             let mut best: Option<(usize, u32, u32)> = None;
             for i in 0..len - 1 {
-                if let Some(&(rank, merged)) = tk.merge_ranks.get(&(syms[i], syms[i + 1])) {
+                if let Some((rank, merged)) = tk.merges.find(syms[i], syms[i + 1]) {
                     if best.is_none_or(|(_, br, _)| rank < br) {
                         best = Some((i, rank, merged));
                     }
@@ -1144,7 +1660,7 @@ mod tests {
     /// Adds random merges (with duplicate ranks, so ties are common) on top of
     /// the synthetic vocabulary.
     fn stress_tokenizer(seed: u64) -> Tokenizer {
-        let mut tk = synth_tokenizer();
+        let (mut vocab, mut entries, byte_token) = synth_parts();
         let mut x = seed | 1;
         let rnd = |x: &mut u64| {
             *x ^= *x << 13;
@@ -1153,21 +1669,20 @@ mod tests {
             *x
         };
         for _ in 0..300 {
-            let n = u64::try_from(tk.vocab.len()).expect("vocab < 4G");
+            let n = u64::try_from(vocab.len()).expect("vocab < 4G");
             let a = usize::try_from(rnd(&mut x) % n).expect("in range");
             let b = usize::try_from(rnd(&mut x) % n).expect("in range");
             let rank = u32::try_from(rnd(&mut x) % 64).expect("in range");
-            let joined = format!("{}{}", tk.vocab.get(a), tk.vocab.get(b));
-            let id = tk.vocab.insert(&joined).expect("vocab < 4G");
-            tk.merge_ranks.insert(
-                (
-                    u32::try_from(a).expect("fits u32"),
-                    u32::try_from(b).expect("fits u32"),
-                ),
-                (rank, id),
-            );
+            let joined = format!("{}{}", vocab.get(a), vocab.get(b));
+            let id = vocab.insert(&joined).expect("vocab < 4G");
+            entries.push(MergeEntry {
+                left: u32::try_from(a).expect("fits u32"),
+                right: u32::try_from(b).expect("fits u32"),
+                merged: id,
+                rank,
+            });
         }
-        tk
+        tokenizer_from(vocab, &entries, &byte_token)
     }
 
     #[test]

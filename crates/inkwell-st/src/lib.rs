@@ -26,9 +26,13 @@ pub enum StError {
     /// tensor entry missing a required field
     #[error("malformed tensor entry: {0}")]
     Malformed(String),
-    /// the same tensor name appears in more than one shard
+    /// the same tensor name appears in more than one shard, or twice in one
+    /// header
     #[error("duplicate tensor name {0}")]
     DuplicateTensor(String),
+    /// the repo directory holds no `.safetensors` shards to open
+    #[error("no .safetensors shards in {0}")]
+    NoShards(String),
 }
 
 /// One tensor's location and shape in the file.
@@ -70,7 +74,12 @@ struct HeaderTensor {
 }
 
 #[derive(Debug)]
-struct TensorHeader(HashMap<String, HeaderTensor>);
+struct TensorHeader {
+    /// tensor entries by name, in header order of last occurrence
+    entries: HashMap<String, HeaderTensor>,
+    /// first tensor name that the header declared twice
+    duplicate: Option<String>,
+}
 
 impl<'de> Deserialize<'de> for TensorHeader {
     fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
@@ -90,14 +99,21 @@ impl<'de> Deserialize<'de> for TensorHeader {
                 A: MapAccess<'de>,
             {
                 let mut entries = HashMap::new();
+                let mut duplicate = None;
                 while let Some(key) = map.next_key::<String>()? {
                     if key == "__metadata__" {
                         map.next_value::<de::IgnoredAny>()?;
                     } else {
-                        entries.insert(key, map.next_value::<HeaderTensor>()?);
+                        let ent = map.next_value::<HeaderTensor>()?;
+                        // A repeated key would silently keep the last entry, so
+                        // remember the first one and fail once parsing is done.
+                        if duplicate.is_none() && entries.contains_key(&key) {
+                            duplicate = Some(key.clone());
+                        }
+                        entries.insert(key, ent);
                     }
                 }
-                Ok(TensorHeader(entries))
+                Ok(TensorHeader { entries, duplicate })
             }
         }
         deserializer.deserialize_map(HeaderVisitor)
@@ -129,7 +145,8 @@ impl StFile {
     /// Open and index a safetensors file.
     ///
     /// # Errors
-    /// `Io` on filesystem failures, `Truncated`/`Json`/`Malformed` on bad files.
+    /// `Io` on filesystem failures, `Truncated`/`Json`/`Malformed` on bad files,
+    /// and `DuplicateTensor` when one header declares the same tensor twice.
     pub fn open(path: impl AsRef<Path>) -> Result<Self, StError> {
         let mmap = unsafe { Mmap::map(&File::open(path)?)? };
         if mmap.len() < 8 {
@@ -148,9 +165,12 @@ impl StFile {
         // DOM. The first shard's 4.5 MB header has ~37k entries; avoiding the
         // DOM removes millions of temporary allocations at startup.
         let hdr: TensorHeader = serde_json::from_slice(&mmap[hstart..hend])?;
+        if let Some(name) = hdr.duplicate {
+            return Err(StError::DuplicateTensor(name));
+        }
         let data_len = (mmap.len() - hend) as u64;
-        let mut tensors = HashMap::with_capacity(hdr.0.len());
-        for (name, ent) in hdr.0 {
+        let mut tensors = HashMap::with_capacity(hdr.entries.len());
+        for (name, ent) in hdr.entries {
             let begin = ent.data_offsets[0];
             let end = ent.data_offsets[1];
             if end < begin {
@@ -242,7 +262,8 @@ impl StRepo {
     ///
     /// # Errors
     /// `Io`/`Json`/`Malformed`/`Truncated` per `StFile::open`, plus
-    /// `DuplicateTensor` when two shards declare the same tensor name.
+    /// `DuplicateTensor` when two shards (or one header twice) declare the same
+    /// tensor name, and `NoShards` when the directory yields no shard at all.
     pub fn open(path: impl AsRef<Path>) -> Result<Self, StError> {
         let path = path.as_ref();
         if path.is_file() {
@@ -270,6 +291,11 @@ impl StRepo {
             .collect();
         shards.sort();
         shards.dedup();
+        if shards.is_empty() {
+            // An index with no shards names no tensors: returning an empty repo
+            // here would surface much later as a missing-weight failure.
+            return Err(StError::NoShards(path.display().to_string()));
+        }
         let mut files = Vec::with_capacity(shards.len());
         let mut tensors = HashMap::with_capacity(wm.len());
         for (i, s) in shards.iter().enumerate() {
@@ -448,6 +474,56 @@ mod tests {
         )
         .expect("write index");
         dir
+    }
+
+    #[test]
+    fn rejects_duplicate_tensor_names_within_one_shard() {
+        // same name twice in one header: the last entry would win silently
+        let hdr = concat!(
+            r#"{"x":{"dtype":"U8","shape":[1],"data_offsets":[0,1]},"#,
+            r#""x":{"dtype":"U8","shape":[1],"data_offsets":[1,2]}}"#
+        );
+        let mut bytes = (hdr.len() as u64).to_le_bytes().to_vec();
+        bytes.extend_from_slice(hdr.as_bytes());
+        bytes.extend_from_slice(b"ab");
+        let path = write_tmp("dup-in-shard", &bytes);
+        let err = StFile::open(&path).expect_err("one header declaring x twice must be rejected");
+        assert!(
+            matches!(err, StError::DuplicateTensor(ref n) if n == "x"),
+            "{err:?}"
+        );
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn rejects_repo_directory_without_shards() {
+        let dir = std::env::temp_dir().join(format!(
+            "inkwell-st-empty-repo-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create empty repo dir");
+        // an index that names no shard at all
+        std::fs::write(dir.join("model.safetensors.index.json"), r#"{"weight_map":{}}"#)
+            .expect("write index");
+        let err = StRepo::open(&dir).expect_err("a repo with no shards must be rejected");
+        assert!(matches!(err, StError::NoShards(_)), "{err:?}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn rejects_repo_directory_without_an_index() {
+        let dir = std::env::temp_dir().join(format!(
+            "inkwell-st-no-index-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create repo dir");
+        // a directory that holds no `.safetensors` file and no index
+        std::fs::write(dir.join("README.md"), b"not a shard").expect("write stray file");
+        let err = StRepo::open(&dir).expect_err("a directory without shards must be rejected");
+        assert!(matches!(err, StError::Io(_)), "{err:?}");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

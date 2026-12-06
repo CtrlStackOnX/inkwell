@@ -2,8 +2,10 @@
 //!
 //! Metadata strings are kept as `GgufStr` spans `(start, len)` into the backing
 //! bytes. Homogeneous string arrays (`tokenizer.ggml.tokens` = 200k entries,
-//! `tokenizer.ggml.merges` = 424k entries) become one `Vec<GgufStr>`, so
-//! opening a tokenizer costs two allocations instead of ~624k `String`s.
+//! `tokenizer.ggml.merges` = 424k entries) become a [`StrArr`]: start offset
+//! plus count, resolved by [`GgufStrIter`] on demand. Opening a file allocates
+//! nothing per metadata string, and a low-cost scan still rejects a truncated
+//! or forged array before [`GgufFile::open`] returns.
 
 use memmap2::Mmap;
 use std::borrow::Cow;
@@ -70,6 +72,103 @@ pub struct GgufStr {
     pub len: u64,
 }
 
+/// A homogeneous string array stored in the file, unresolved.
+///
+/// Entries are counted strings laid out back to back starting at `start`, so
+/// the array costs 16 bytes in the metadata map instead of one `GgufStr` per
+/// element. Iterate it with [`GgufFile::str_arr_iter`] and resolve each span
+/// with [`GgufFile::str_val`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+pub struct StrArr {
+    /// byte offset from the start of the file of the first element's 8-byte
+    /// length prefix
+    pub start: u64,
+    /// number of strings
+    pub count: u64,
+}
+
+impl StrArr {
+    /// Number of strings in the array.
+    #[must_use]
+    pub fn len(&self) -> usize {
+        usize::try_from(self.count).unwrap_or(usize::MAX)
+    }
+
+    /// Whether the array holds no strings.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.count == 0
+    }
+}
+
+/// Zero-allocation iterator over the spans of a [`StrArr`].
+///
+/// Each step re-reads the next length prefix in place, so the array is walked
+/// without a `Vec<GgufStr>`. Resolve a yielded span with [`GgufFile::str_val`].
+#[derive(Debug, Clone)]
+pub struct GgufStrIter<'a> {
+    /// backing bytes the array lives in
+    bytes: &'a [u8],
+    /// byte offset of the next element's 8-byte length prefix
+    cursor: usize,
+    /// elements left to yield
+    remaining: u64,
+}
+
+impl<'a> GgufStrIter<'a> {
+    fn new(bytes: &'a [u8], arr: StrArr) -> Self {
+        Self {
+            bytes,
+            cursor: usize::try_from(arr.start).unwrap_or(usize::MAX),
+            remaining: arr.count,
+        }
+    }
+
+    /// Read the span at the cursor and advance past it.
+    fn advance(&mut self) -> Option<GgufStr> {
+        let at = self.cursor;
+        let payload = at.checked_add(8)?;
+        let len = u64::from_le_bytes(
+            self.bytes
+                .get(at..payload)?
+                .try_into()
+                .expect("fixed-width slice"),
+        );
+        let end = usize::try_from(len)
+            .ok()
+            .and_then(|l| payload.checked_add(l))?;
+        self.bytes.get(payload..end)?;
+        self.cursor = end;
+        Some(GgufStr {
+            start: u64::try_from(payload).ok()?,
+            len,
+        })
+    }
+}
+
+impl Iterator for GgufStrIter<'_> {
+    type Item = GgufStr;
+
+    fn next(&mut self) -> Option<GgufStr> {
+        if self.remaining == 0 {
+            return None;
+        }
+        self.remaining -= 1;
+        let span = self.advance();
+        if span.is_none() {
+            // A span outside the backing bytes ends the array. The parser
+            // rejects such files, so this only guards hand-built `StrArr`s.
+            self.remaining = 0;
+        }
+        span
+    }
+
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        let n = usize::try_from(self.remaining).unwrap_or(usize::MAX);
+        (n, Some(n))
+    }
+}
+
 /// A GGUF metadata value (single scalar or homogeneous array).
 #[derive(Debug, Clone)]
 #[non_exhaustive]
@@ -100,8 +199,8 @@ pub enum MetaValue {
     Str(GgufStr),
     /// homogeneous array of scalars
     Arr(Vec<MetaValue>),
-    /// homogeneous array of strings, stored as spans into the backing bytes
-    StrArr(Vec<GgufStr>),
+    /// homogeneous array of strings, stored as a start offset plus a count
+    StrArr(StrArr),
 }
 
 /// One tensor's location and shape in the file.
@@ -248,6 +347,22 @@ impl<'a> Reader<'a> {
     fn str(&mut self) -> Result<String, GgufError> {
         let span = self.str_span()?;
         Ok(String::from_utf8_lossy(span_bytes(self.b, span)).into_owned())
+    }
+    /// Validate a string array and record where it starts instead of storing
+    /// one span per element.
+    ///
+    /// Every length prefix and payload is bounds-checked here, so a truncated
+    /// or forged array is still rejected at parse time. Nothing is allocated.
+    fn str_arr(&mut self, count: u64) -> Result<StrArr, GgufError> {
+        let start = self.pos;
+        for _ in 0..count {
+            let len = usize::try_from(self.u64()?).map_err(|_| GgufError::Truncated(self.pos))?;
+            self.take(len)?;
+        }
+        Ok(StrArr {
+            start: start as u64,
+            count,
+        })
     }
 }
 
@@ -405,13 +520,26 @@ impl GgufFile {
 
     /// A homogeneous string array metadata value, unresolved.
     ///
-    /// Resolve entries with [`Self::str_val`].
+    /// The array is not materialised: walk it with [`Self::str_arr_iter`] (or
+    /// [`Self::meta_str_arr_iter`]) and resolve entries with [`Self::str_val`].
     #[must_use]
-    pub fn meta_str_arr(&self, key: &str) -> Option<&[GgufStr]> {
+    pub fn meta_str_arr(&self, key: &str) -> Option<StrArr> {
         match self.meta.get(key)? {
-            MetaValue::StrArr(a) => Some(a),
+            MetaValue::StrArr(a) => Some(*a),
             _ => None,
         }
+    }
+
+    /// Iterate the spans of a [`StrArr`] without materialising them.
+    #[must_use]
+    pub fn str_arr_iter(&self, arr: StrArr) -> GgufStrIter<'_> {
+        GgufStrIter::new(&self.mmap, arr)
+    }
+
+    /// Iterate a homogeneous string array metadata value in place.
+    #[must_use]
+    pub fn meta_str_arr_iter(&self, key: &str) -> Option<GgufStrIter<'_>> {
+        Some(self.str_arr_iter(self.meta_str_arr(key)?))
     }
 
     fn bytes_of(&self, s: GgufStr) -> &[u8] {
@@ -434,11 +562,9 @@ impl GgufFile {
         // check.
         let remaining = r.b.len().saturating_sub(r.pos);
         if elem_ty == 8 {
-            let mut items = Vec::with_capacity(sane_cap(n, remaining, 8));
-            for _ in 0..n {
-                items.push(r.str_span()?);
-            }
-            return Ok(MetaValue::StrArr(items));
+            // Validated in place: no per-element span is stored.
+            let count = u64::try_from(n).map_err(|_| GgufError::Truncated(r.pos))?;
+            return Ok(MetaValue::StrArr(r.str_arr(count)?));
         }
         let mut items = Vec::with_capacity(sane_cap(n, remaining, 1));
         for _ in 0..n {
@@ -758,6 +884,24 @@ mod tests {
     }
 
     #[test]
+    fn rejects_truncated_string_array_payload() {
+        // one good element, then a length prefix that runs past the end: the
+        // zero-alloc validation scan must catch it at parse time
+        let mut bytes = b"GGUF".to_vec();
+        bytes.extend_from_slice(&3u32.to_le_bytes());
+        bytes.extend_from_slice(&0u64.to_le_bytes());
+        bytes.extend_from_slice(&1u64.to_le_bytes());
+        push_str(&mut bytes, "k");
+        bytes.extend_from_slice(&9u32.to_le_bytes()); // array
+        bytes.extend_from_slice(&8u32.to_le_bytes()); // of strings
+        bytes.extend_from_slice(&2u64.to_le_bytes()); // count
+        push_str(&mut bytes, "ok");
+        bytes.extend_from_slice(&64u64.to_le_bytes()); // length past EOF
+        let err = from_bytes(&bytes).expect_err("truncated string array must be rejected");
+        assert!(matches!(err, GgufError::Truncated(_)), "{err:?}");
+    }
+
+    #[test]
     fn rejects_tensor_element_count_overflow() {
         let bytes = gguf_with_tensor(&[u64::MAX, u64::MAX], 0, 0, &[]);
         let err = from_bytes(&bytes)
@@ -805,8 +949,9 @@ mod tests {
         assert_eq!(g.meta_str("general.name").as_deref(), Some("inkling"));
         let arr = g.meta_str_arr("tokenizer.ggml.tokens").expect("str arr");
         assert_eq!(arr.len(), tokens.len());
-        for (span, want) in arr.iter().zip(tokens) {
-            match g.str_val(*span) {
+        assert!(!arr.is_empty());
+        for (span, want) in g.str_arr_iter(arr).zip(tokens) {
+            match g.str_val(span) {
                 Cow::Borrowed(s) => assert_eq!(s, *want),
                 Cow::Owned(s) => panic!("expected a borrowed slice, got {s:?}"),
             }
@@ -815,6 +960,13 @@ mod tests {
             let end = off + usize::try_from(span.len).expect("len fits usize");
             assert_eq!(&g.bytes()[off..end], want.as_bytes());
         }
+        // the lazy iterator yields the same spans as the array records
+        let n = g
+            .meta_str_arr_iter("tokenizer.ggml.tokens")
+            .expect("str arr iter")
+            .count();
+        assert_eq!(n, tokens.len());
+        assert_eq!(g.meta_str_arr("tokenizer.ggml.tokens").unwrap_or_default().len(), n);
         assert_eq!(g.meta_str("tokenizer.ggml.tokens"), None, "arrays are not scalars");
         assert_eq!(g.bytes().len(), bytes.len());
     }
@@ -893,8 +1045,8 @@ mod alloc_bench {
         let g = GgufFile::open(MODEL).expect("open model");
         let allocs = ALLOCS.load(Ordering::Relaxed);
         let bytes = BYTES.load(Ordering::Relaxed);
-        let n_tokens = g.meta_str_arr("tokenizer.ggml.tokens").map_or(0, <[GgufStr]>::len);
-        let n_merges = g.meta_str_arr("tokenizer.ggml.merges").map_or(0, <[GgufStr]>::len);
+        let n_tokens = g.meta_str_arr("tokenizer.ggml.tokens").unwrap_or_default().len();
+        let n_merges = g.meta_str_arr("tokenizer.ggml.merges").unwrap_or_default().len();
         println!(
             "BENCH alloc: open = {allocs} allocations / {} KiB requested \
              ({n_tokens} tokens + {n_merges} merges in metadata, {} tensors)",
