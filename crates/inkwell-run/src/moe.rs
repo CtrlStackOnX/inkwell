@@ -260,26 +260,32 @@ unsafe extern "C" fn moe_cb(dst: *mut c_void, _ith: i32, _nth: i32, ud: *mut c_v
         let mut gu = st.gu.lock().expect("gu");
         let mut hid = st.hid.lock().expect("hid");
         let mut dn = st.dn.lock().expect("dn");
+        // An unsupported quantization type is a load-time mistake, but this
+        // runs inside an `extern "C"` callback: panicking here aborts the
+        // process and poisons the staging mutexes. Zero the output row and
+        // report instead, so the token comes out as a no-op expert update.
+        let unsupported = |what: &str, t: i32| {
+            eprintln!("inkwell-moe: unsupported {what} quant type {t}; writing a zero expert update");
+            cu::memset_dev_async(inkwell_ggml::ink_tensor_data(dst), 0, N_EMBD * 4);
+        };
         match a.gu_type {
             T_IQ2_XXS if env_flag(&IQ2XXS_FP, "INKWELL_IQ2XXS_FP") =>
                 cu::mmvq_iq2_xxs_moe_async(gu_ptrs.dev_ptr().cast_const(), x_dev, &mut gu, 2 * N_FF, N_EMBD, 0, N_SLOTS),
             T_IQ2_XXS => cu::mmvq_iq2_xxs_moe_i8_async(gu_ptrs.dev_ptr().cast_const(), x_dev, &mut gu, 2 * N_FF, N_EMBD, 0, N_SLOTS),
             T_IQ1_S => cu::mmvq_iq1_s_moe_async(gu_ptrs.dev_ptr().cast_const(), x_dev, &mut gu, 2 * N_FF, N_EMBD, 0, N_SLOTS),
-            T_IQ2_XS if env_flag(&IQ2XS_FP, "INKWELL_IQ2XS_FP") => {
-                cu::mmvq_iq2_xs_moe_async(gu_ptrs.dev_ptr().cast_const(), x_dev, &mut gu, 2 * N_FF, N_EMBD, 0, N_SLOTS)
-            }
+            T_IQ2_XS if env_flag(&IQ2XS_FP, "INKWELL_IQ2XS_FP") =>
+                cu::mmvq_iq2_xs_moe_async(gu_ptrs.dev_ptr().cast_const(), x_dev, &mut gu, 2 * N_FF, N_EMBD, 0, N_SLOTS),
             T_IQ2_XS => cu::mmvq_iq2_xs_moe_i8_async(gu_ptrs.dev_ptr().cast_const(), x_dev, &mut gu, 2 * N_FF, N_EMBD, 0, N_SLOTS),
-            T_IQ2_S if env_flag(&IQ2S_FP, "INKWELL_IQ2S_FP") => {
-                cu::mmvq_iq2_s_moe_async(gu_ptrs.dev_ptr().cast_const(), x_dev, &mut gu, 2 * N_FF, N_EMBD, 0, N_SLOTS)
-            }
+            T_IQ2_S if env_flag(&IQ2S_FP, "INKWELL_IQ2S_FP") =>
+                cu::mmvq_iq2_s_moe_async(gu_ptrs.dev_ptr().cast_const(), x_dev, &mut gu, 2 * N_FF, N_EMBD, 0, N_SLOTS),
             T_IQ2_S => cu::mmvq_iq2_s_moe_i8_async(gu_ptrs.dev_ptr().cast_const(), x_dev, &mut gu, 2 * N_FF, N_EMBD, 0, N_SLOTS),
-            t => panic!("gate_up type {t}"),
+            t => { unsupported("gate_up", t); return; }
         }
         cu::situ_pair_async(&mut hid, &gu, sgu_dev, 4.0, 25.0, N_FF, N_SLOTS);
         match a.dn_type {
             T_Q2_0 => cu::mmvq_q2_0_moe_i8_async(dn_ptrs.dev_ptr().cast_const(), hid.dev_ptr().cast_const(), &mut dn, N_EMBD, N_FF, N_FF, N_SLOTS),
             T_NVFP4 => cu::mmvq_nvfp4_moe_i8_async(dn_ptrs.dev_ptr().cast_const(), hid.dev_ptr().cast_const(), &mut dn, N_EMBD, N_FF, N_FF, N_SLOTS),
-            t => panic!("down type {t}"),
+            t => { unsupported("down", t); return; }
         }
         cu::expert_wsum_async(inkwell_ggml::ink_tensor_data(dst), &dn, w_dev, sdn_dev, N_EMBD, N_SLOTS);
         if env_flag(&MOE_CHECK, "INKWELL_MOE_CHECK") { cu::sync_check("gemv"); }

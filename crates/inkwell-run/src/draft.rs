@@ -199,6 +199,17 @@ pub struct Mtp {
 
 pub fn dev_sync() { inkwell_cuda::DevBuf::sync() }
 
+/// Byte offset of `anchor`'s row in the mmap'd embedding table, or `None` when
+/// reading it would run past the table.
+///
+/// Rejects both an out-of-range token id and a row stride shorter than the
+/// `row_bytes` the caller reads (the last row would otherwise run into the next
+/// mapping).
+fn anchor_row_offset(embd_rows: usize, row_bytes: usize, stride: usize, anchor: u32) -> Option<usize> {
+    let a = anchor as usize;
+    (a < embd_rows && stride >= row_bytes).then(|| a * stride)
+}
+
 impl Mtp {
     /// `un_desc`: `(trel, suh, svh, k, n, ka, halfk, scratch)` of the target's
     /// `model.llm.unembed` (device ptrs, borrowed — runner must outlive Mtp).
@@ -387,9 +398,10 @@ impl Mtp {
             let mut e = vec![0f32; H];
             // A bogus anchor (corrupt token id, sampler bug) must not read past
             // the mmap'd embedding table.
-            assert!((anchor as usize) < self.embd_rows,
-                "draft anchor {anchor} outside the {}-row embedding table", self.embd_rows);
-            let row = std::slice::from_raw_parts(self.embd.add(anchor as usize * self.embd_stride), H * 2);
+            let aoff = anchor_row_offset(self.embd_rows, H * 2, self.embd_stride, anchor)
+                .unwrap_or_else(|| panic!("draft anchor {anchor} outside the {}-row embedding table",
+                    self.embd_rows));
+            let row = std::slice::from_raw_parts(self.embd.add(aoff), H * 2);
             bf16_to_f32(row, &mut e);
             let ss: f32 = e.iter().map(|v| v * v).sum::<f32>() / H as f32;
             let inv = (ss + EPS).sqrt().recip();
@@ -569,4 +581,33 @@ fn vec_to_bytes_mut(v: &mut [f32]) -> &mut [u8] {
 }
 fn bytemuck_cast_i32(v: &[i32]) -> &[u8] {
     unsafe { std::slice::from_raw_parts(v.as_ptr().cast::<u8>(), v.len() * 4) }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::anchor_row_offset;
+
+    const STRIDE: usize = 2304 * 2; // bf16 row of the 2304-wide embedding table
+
+    #[test]
+    fn anchor_row_offset_accepts_ids_inside_the_table() {
+        assert_eq!(anchor_row_offset(200_058, STRIDE, STRIDE, 0), Some(0));
+        assert_eq!(anchor_row_offset(200_058, STRIDE, STRIDE, 1), Some(STRIDE));
+        assert_eq!(anchor_row_offset(200_058, STRIDE, STRIDE, 200_057), Some(200_057 * STRIDE));
+    }
+
+    #[test]
+    fn anchor_row_offset_rejects_ids_past_the_table() {
+        assert_eq!(anchor_row_offset(200_058, STRIDE, STRIDE, 200_058), None);
+        assert_eq!(anchor_row_offset(200_058, STRIDE, STRIDE, u32::MAX), None);
+        assert_eq!(anchor_row_offset(0, STRIDE, STRIDE, 0), None, "empty table");
+    }
+
+    /// A stride shorter than the row the caller reads would let the last row
+    /// read past the mmap even with an in-range id.
+    #[test]
+    fn anchor_row_offset_rejects_short_rows() {
+        assert_eq!(anchor_row_offset(8, STRIDE, STRIDE - 2, 7), None);
+        assert_eq!(anchor_row_offset(8, STRIDE, STRIDE, 7), Some(7 * STRIDE));
+    }
 }

@@ -46,6 +46,16 @@ impl Rt {
         self.buft
     }
 
+    /// The CUDA backend instance owned (and freed on drop) by this `Rt`.
+    ///
+    /// Every consumer must reuse this pointer instead of calling
+    /// `ink_backend_cuda(0)` again: a second handle is never freed by
+    /// [`Rt::drop`], so it leaks the context/stream/cublas state it holds.
+    #[must_use]
+    pub fn backend(&self) -> Ptr {
+        self.backend
+    }
+
     /// Allocate a ggml buffer of `bytes` on `buft`.
     ///
     /// # Panics

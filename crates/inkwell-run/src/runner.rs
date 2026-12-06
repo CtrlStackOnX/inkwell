@@ -402,8 +402,6 @@ pub struct Runner {
     in_buf: Option<Buf>,
     #[expect(dead_code)]
     dev_buf: Buf,
-    #[expect(dead_code)]
-    cpu_buf: Buf,
     /// pinned+mapped expert weight copies (zero-copy GEMV over PCIe)
     #[expect(dead_code, reason = "owns the pinned expert/embedding copies that kernels read over PCIe")]
     pinned: Vec<inkwell_cuda::PinnedBuf>,
@@ -1558,8 +1556,27 @@ fn process_vram_bytes(baseline_free: usize) -> (usize, &'static str) {
     (base + baseline_free.saturating_sub(free_now), "meminfo-baseline")
 }
 
+/// Output-row index of a member's first row inside the concatenated
+/// `proj0_cat` weight.
+///
+/// `boff` is the member's byte offset in the cat matrix, `n` its byte size and
+/// `rows` its number of output rows. `n / rows` is the member's row stride in
+/// bytes, so the quotient is exactly the number of output rows that precede it
+/// — provided the stride divides `n`, which holds because every member has 2304
+/// input columns and `n = rows * blocks_per_row * block_bytes`, so `n / rows` is
+/// integral (no truncation) for every ggml quantized type.
+///
+/// `attn`/`verify` turn the returned row index into a byte offset into the F32
+/// `mul_mat` output with `* 4` (see `t::view1`'s byte-offset semantics).
+fn proj0_row_off(boff: usize, n: usize, rows: i64) -> i64 {
+    let rows = usize::try_from(rows).expect("proj member rows");
+    assert!(rows > 0, "proj member has no rows");
+    assert_eq!(n % rows, 0, "member bytes {n} are not a whole number of {rows}-row strides");
+    i64::try_from(boff / (n / rows)).expect("proj row offset fits i64")
+}
+
 impl Runner {
-    /// Load the model: tensors → device buffer (dense) / cpu buffer (experts).
+    /// Load the model: tensors → device buffer (dense) / pinned host (experts).
     ///
     /// # Panics
     /// On missing tensors or alloc failure.
@@ -1567,46 +1584,40 @@ impl Runner {
     pub fn load(gg: &GgufFile, cfg: &InklingConfig, max_ctx: i64) -> Self {
         let rt = Rt::cuda();
         let cpu = Ptr(unsafe { inkwell_ggml::ink_backend_cpu(4) });
-        let cuda = unsafe { inkwell_ggml::ink_backend_cuda(0) };
+        // Reuse the backend `Rt` owns and frees: a second `ink_backend_cuda(0)`
+        // handle is never released by `Rt::drop`, so it leaks a whole backend.
+        let cuda = rt.backend();
         let buft_dev = rt.device_buft();
         let buft_cpu = Ptr(unsafe { inkwell_ggml::ink_cpu_buft() });
         let sched = Ptr(unsafe {
-            let mut bs = [cuda, cpu.0];
+            let mut bs = [cuda.0, cpu.0];
             let mut bufts = [buft_dev.0, buft_cpu.0];
             inkwell_ggml::ink_sched_new(bs.as_mut_ptr(), bufts.as_mut_ptr(), 2, 32768)
         });
 
         // classify + create tensors
         let mut dev_bytes = 0usize;
-        let cpu_bytes = 2304 * 4 + 256; // embd_row tensor
-        let mut plan: Vec<(&String, &inkwell_gguf::TensorInfo, bool, bool, bool)> = Vec::new();
+        let mut plan: Vec<(&String, &inkwell_gguf::TensorInfo, bool, bool)> = Vec::new();
         for (name, ti) in &gg.tensors {
             let expert = name.contains("exps") && !name.contains("probs") && !name.contains("scale");
             // keep quantized (IQ2_XXS): embd handled host-side, output via mmvq
-            let to_f32 = false;
             let host_only = name == "token_embd.weight";
-            let n_el: u64 = ti.dims.iter().product();
-            let nbytes = if to_f32 { n_el * 4 } else { ti.nbytes };
-            if !expert && !host_only { dev_bytes += nbytes as usize + 256; }
-            plan.push((name, ti, expert, to_f32, host_only));
+            if !expert && !host_only { dev_bytes += ti.nbytes as usize + 256; }
+            plan.push((name, ti, expert, host_only));
         }
         dev_bytes += 240 << 20; // headroom for materialized views (padded rel_bias)
         let dev_buf = rt.buf(buft_dev, dev_bytes);
-        let cpu_buf = rt.buf(buft_cpu, cpu_bytes);
-        // mark as weight buffers: the scheduler runs matmuls on the backend
-        // where the weights live (experts -> CPU, like upstream -ncmoe)
-        for b in [dev_buf.0, cpu_buf.0] {
-            unsafe { inkwell_ggml::ink_buf_set_usage(b.0, 1) }; // USAGE_WEIGHTS
-        }
+        // mark as a weight buffer: the scheduler runs matmuls on the backend
+        // where the weights live (experts -> PCIe/pinned, like upstream -ncmoe)
+        unsafe { inkwell_ggml::ink_buf_set_usage(dev_buf.0.0, 1) }; // USAGE_WEIGHTS
         let mut off_dev = 0usize;
-        let mut off_cpu = 0usize;
         let mut w = HashMap::new();
         let mut pinned: Vec<inkwell_cuda::PinnedBuf> = Vec::new();
         // layer → (gu pinned idx, dn pinned idx, gu stride, dn stride)
         let mut moe_w: HashMap<usize, (usize, usize, usize, usize)> = HashMap::new();
         let mut embd_src: (*const u8, i32, usize) = (std::ptr::null(), 0, 0);
         let embd_dev = std::ptr::null_mut();
-        for (name, ti, expert, to_f32, host_only) in plan {
+        for (name, ti, expert, host_only) in plan {
             if host_only {
                 let src = unsafe { gg.mmap.as_ptr().add(gg.data_start as usize + ti.offset as usize) };
                 embd_src = (src, ti.ggml_type as i32, ti.nbytes as usize / GGUF_EMBD_ROWS);
@@ -1629,22 +1640,12 @@ impl Runner {
                 if name.contains("gate_up") { e.0 = idx; e.2 = stride; } else { e.1 = idx; e.3 = stride; }
                 continue;
             }
-            let ty = if to_f32 { F32 } else { ti.ggml_type as i32 };
-            let tensor = t::new(rt.ctx(), ty, &gguf_dims(ti));
-            let (buf, off) = if expert { (&cpu_buf, &mut off_cpu) } else { (&dev_buf, &mut off_dev) };
-            let o = (*off + 127) & !127;
-            buf.assign(tensor, o);
+            let tensor = t::new(rt.ctx(), ti.ggml_type as i32, &gguf_dims(ti));
+            let o = (off_dev + 127) & !127;
+            dev_buf.assign(tensor, o);
             let src = unsafe { gg.mmap.as_ptr().add(gg.data_start as usize + ti.offset as usize) };
-            if to_f32 {
-                let n_el: u64 = ti.dims.iter().product();
-                let mut v = vec![0f32; n_el as usize];
-                let rc = unsafe { inkwell_ggml::ink_dequant(ti.ggml_type as i32, src.cast(), v.as_mut_ptr(), n_el as i64) };
-                assert_eq!(rc, 0, "dequant {name}");
-                unsafe { t::set(tensor, v.as_ptr().cast(), 0, (n_el * 4) as usize) };
-            } else {
-                unsafe { t::set(tensor, src, 0, ti.nbytes as usize) };
-            }
-            *off = o + t::nbytes(tensor);
+            unsafe { t::set(tensor, src, 0, ti.nbytes as usize) };
+            off_dev = o + t::nbytes(tensor);
             w.insert(name.clone(), tensor);
         }
 
@@ -1653,8 +1654,11 @@ impl Runner {
         // the dequantized embedding row lives on the device: a CPU tensor here
         // forced a backend split per step, which blocks CUDA-graph capture.
         let embd_row = t::new(rt.ctx(), F32, &[2304, 1, 1, 1]);
-        { let o = (off_dev + 127) & !127; dev_buf.assign(embd_row, o); }
-        unsafe { inkwell_ggml::ink_sched_set_tensor_backend(sched.0, embd_row.0, cuda) };
+        // Advance `off_dev` past the row: the later `attn_rel_bias_pad` and
+        // `proj0_cat` assignments align from `off_dev`, so a missing advance
+        // (a) aliases the row they overwrite and (b) writes past dev_bytes.
+        { let o = (off_dev + 127) & !127; dev_buf.assign(embd_row, o); off_dev = o + t::nbytes(embd_row); }
+        unsafe { inkwell_ggml::ink_sched_set_tensor_backend(sched.0, embd_row.0, cuda.0) };
 
         let get = |n: &str| -> Ptr {
             *w.get(n).unwrap_or_else(|| panic!("missing {n}"))
@@ -1779,7 +1783,7 @@ impl Runner {
                         let mut host = vec![0u8; n];
                         unsafe { t::get(src, host.as_mut_ptr(), 0, n) };
                         unsafe { t::set(cat, host.as_ptr(), boff, n) };
-                        l.proj0_off[mi] = (boff / (n / MEMBERS[mi].1 as usize)) as i64;
+                        l.proj0_off[mi] = proj0_row_off(boff, n, MEMBERS[mi].1);
                         boff += n;
                     }
                     l.proj0_cat = Some(cat);
@@ -1831,7 +1835,7 @@ impl Runner {
             mix_prefix: std::cell::UnsafeCell::new(None),
             dump_list: std::cell::UnsafeCell::new(Vec::new()),
             in_buf: None,
-            rt, sched, dev_buf, cpu_buf, pinned, expert_dev: Vec::new(), moe_args,
+            rt, sched, dev_buf, pinned, expert_dev: Vec::new(), moe_args,
             exl3_w: Vec::new(), exl3_blk: Vec::new(), moe_args_exl3: Vec::new(), output_exl3: None,
             cfg: cfg.clone(), layers,
             embd_src, embd_rows: GGUF_EMBD_ROWS, embd_dev, embd_row, tok_norm, output, output_norm, output_res_query,
@@ -1858,11 +1862,12 @@ impl Runner {
             vram_total >> 20, vram_baseline_free >> 20,
             if is_6gb_profile { "6gb-tuned" } else { "dynamic" });
         let cpu = Ptr(unsafe { inkwell_ggml::ink_backend_cpu(4) });
-        let cuda = unsafe { inkwell_ggml::ink_backend_cuda(0) };
+        // Reuse the backend `Rt` owns and frees (see `Runner::load`).
+        let cuda = rt.backend();
         let buft_dev = rt.device_buft();
         let buft_cpu = Ptr(unsafe { inkwell_ggml::ink_cpu_buft() });
         let sched = Ptr(unsafe {
-            let mut bs = [cuda, cpu.0];
+            let mut bs = [cuda.0, cpu.0];
             let mut bufts = [buft_dev.0, buft_cpu.0];
             inkwell_ggml::ink_sched_new(bs.as_mut_ptr(), bufts.as_mut_ptr(), 2, 32768)
         });
@@ -1907,10 +1912,10 @@ impl Runner {
             }
         }
         let dev_buf = rt.buf(buft_dev, dev_bytes);
-        let cpu_buf = rt.buf(buft_cpu, 2304 * 4 + 256);
-        for b in [dev_buf.0, cpu_buf.0] {
-            unsafe { inkwell_ggml::ink_buf_set_usage(b.0, 1) };
-        }
+        // Mark as a weight buffer: the scheduler runs matmuls on the backend
+        // where the weights live. (The loader used to pair this with a dead
+        // 9 KiB CPU-buft buffer that no tensor was ever assigned to.)
+        unsafe { inkwell_ggml::ink_buf_set_usage(dev_buf.0.0, 1) }; // USAGE_WEIGHTS
         let mut off_dev = 0usize;
 
         /// upload a dense tensor as F32 ggml tensor, dims = reversed HF shape (drop ==1 middles)
@@ -2017,7 +2022,7 @@ impl Runner {
         let out_head = None;
         let embd_row = t::new(rt.ctx(), F32, &[2304, 1, 1, 1]);
         { let o = (off_dev + 127) & !127; dev_buf.assign(embd_row, o); off_dev = o + t::nbytes(embd_row); }
-        unsafe { inkwell_ggml::ink_sched_set_tensor_backend(sched.0, embd_row.0, cuda) };
+        unsafe { inkwell_ggml::ink_sched_set_tensor_backend(sched.0, embd_row.0, cuda.0) };
 
         // ---- middle_cycle queries: loop_msg_query(il) cols = [q[2i], kv[2i], kv[2i+1], q[2i+1]] ----
         let mcq = dtp("model.llm.middle_cycle_cross_pass_queries");
@@ -2848,7 +2853,7 @@ impl Runner {
             mix_prefix: std::cell::UnsafeCell::new(None),
             dump_list: std::cell::UnsafeCell::new(Vec::new()),
             in_buf: None,
-            rt, sched, dev_buf, cpu_buf, pinned, expert_dev,
+            rt, sched, dev_buf, pinned, expert_dev,
             moe_args: Vec::new(), exl3_w, exl3_blk, moe_args_exl3, output_exl3,
             cfg: cfg.clone(), layers,
             embd_src, embd_rows: embd_rows_st, embd_dev, embd_row, tok_norm, output, output_norm, output_res_query,
@@ -6545,15 +6550,19 @@ impl Runner {
         let scale_static = 1.0 / 5f32.sqrt();
         let scale_dyn = 1.0 / 3.0f32;
         let conv_state = unsafe { inkwell_ggml::ink_tensor_data(self.conv_state[slot].0).cast::<f32>() };
+        // Optional per-head clip weights: a null scale means "no learned scale"
+        // (the kernel then clips with a unit scale), same as decode's `wptr`.
+        let qclip = l.attn_q_clip.map_or(std::ptr::null(), |x| tdata(x).cast_const());
+        let rclip = l.attn_rel_clip.map_or(std::ptr::null(), |x| tdata(x).cast_const());
         unsafe {
             inkwell_cuda::conv_prefill_async(kbuf.cast_const(), conv_state, 0, tdata(l.attn_k_conv.expect("kconv")).cast_const(),
                 if is_swa {std::ptr::null()} else {a.ptr("kdyn").cast_const()}, c as i32, 1024, if is_swa {0} else {8}, if is_swa {scale_static} else {scale_dyn}, a.ptr("kout"));
             inkwell_cuda::conv_prefill_async(vbuf.cast_const(), conv_state, 1024, tdata(l.attn_v_conv.expect("vconv")).cast_const(),
                 if is_swa {std::ptr::null()} else {a.ptr("vdyn").cast_const()}, c as i32, 1024, if is_swa {0} else {8}, if is_swa {scale_static} else {scale_dyn}, a.ptr("vout"));
-            inkwell_cuda::pf_clip_async(q, tdata(l.attn_q_clip.expect("qclip")).cast_const(), c as i32, 24, 128, self.cfg.qk_clip);
+            inkwell_cuda::pf_clip_async(q, qclip, c as i32, 24, 128, self.cfg.qk_clip);
             inkwell_cuda::pf_clip_async(a.ptr("kout"), std::ptr::null(), c as i32, 8, 128, self.cfg.qk_clip);
             inkwell_cuda::pf_rmsnorm_async(a.ptr("vout"), std::ptr::null(), c as i32 * 8, 128, 1e-6);
-            inkwell_cuda::pf_clip_async(r, tdata(l.attn_rel_clip.expect("rclip")).cast_const(), c as i32, 24, 16, self.cfg.rel_clip);
+            inkwell_cuda::pf_clip_async(r, rclip, c as i32, 24, 16, self.cfg.rel_clip);
         }
         if il == 0 { pf_dbg("Qcur-0", q, 8); pf_dbg("Kcur-0", a.ptr("kout"), 8); pf_dbg("Vcur-0", a.ptr("vout"), 8); pf_dbg("Rcur-0", r, 8); }
         if !is_swa {
@@ -6735,7 +6744,15 @@ impl Runner {
                         let mut tile_end = tile_base;
                         while tile_end < nt && te_h[tile_end] < e1 as i32 { tile_end += 1; }
                         let tile_batches = tile_end - tile_base;
-                        let bi = pf_prepare_micro(self, st, il, batch, Some(&rows128)).expect("micro expert batch stage");
+                        let Some(bi) = pf_prepare_micro(self, st, il, batch, Some(&rows128)) else {
+                            // Staging slot cannot hold this batch (dst_off >
+                            // slot capacity): give up on the micro path and let
+                            // the direct-descriptor driver below run the whole
+                            // layer. Nothing reads the slots already queued.
+                            vlog!("pf: micro stage full at layer {il} batch {batch}; using direct expert descriptors");
+                            micro_used = false;
+                            break;
+                        };
                         let (bdg, bdu, bdd, done, reuse) = {
                             let sl = &st.bufs[bi];
                             let base = sl.dtab.dev_ptr().cast::<u8>();
@@ -7148,7 +7165,7 @@ mod vram_plan_tests {
 
 #[cfg(test)]
 mod kv_estimate_tests {
-    use super::{dequant_embd_row, estimate_kv_bytes, plan_visits, KvElem};
+    use super::{dequant_embd_row, estimate_kv_bytes, plan_visits, proj0_row_off, KvElem};
     use inkwell_core::InklingConfig;
 
     const CTX_64K: usize = 65_536;
@@ -7225,6 +7242,53 @@ mod kv_estimate_tests {
         let table: (*const u8, i32, usize) = (std::ptr::null(), -2, 2304 * 2);
         // Panics before dereferencing the (null) table pointer.
         unsafe { dequant_embd_row(table, 100, 100, row.as_mut_ptr()) };
+    }
+
+    /// Member row strides in the cat weight are whole for every quantized
+    /// type (2304 input columns = a whole number of blocks), so the member's
+    /// output row start is the exact byte offset divided by the row stride.
+    #[test]
+    fn proj0_row_offset_is_exact_for_every_quantized_row() {
+        // (block elems, block bytes): Q8_0, Q6_K, IQ2_XXS, IQ4_XS, F32
+        const TYPES: [(usize, usize); 5] = [(32, 34), (256, 210), (256, 66), (32, 18), (1, 4)];
+        for (be, bb) in TYPES {
+            assert_eq!(2304 % be, 0, "block size {be} must divide the 2304 input columns");
+            let stride = (2304 / be) * bb; // bytes per output row
+            for rows in [384i64, 3072] {
+                let n = stride * rows as usize;
+                assert_eq!(proj0_row_off(0, n, rows), 0, "first member starts at row 0");
+                assert_eq!(proj0_row_off(n, n, rows), rows, "second member starts after the first");
+                assert_eq!(proj0_row_off(2 * n, n, rows), 2 * rows);
+            }
+        }
+    }
+
+    /// The offset must be integral: a hypothetical row stride that does not
+    /// divide the member bytes is a loader bug, not silent truncation.
+    #[test]
+    #[should_panic(expected = "not a whole number")]
+    fn proj0_row_offset_rejects_ragged_member_bytes() {
+        // 100 bytes cannot be split into 3 equal row strides.
+        let _ = proj0_row_off(0, 100, 3);
+    }
+
+    /// Byte offsets handed to `t::view1` are `row_offset * 4` into the F32
+    /// `mul_mat` output; the last row of the last member must stay inside it.
+    #[test]
+    fn proj0_row_offset_byte_span_fits_the_f32_output() {
+        let rows = [3072i64, 3072, 384];
+        let stride = (2304 / 32) * 34; // Q8_0
+        let total: i64 = rows.iter().sum();
+        let mut boff = 0usize;
+        for r in rows {
+            let n = stride * r as usize;
+            let off = proj0_row_off(boff, n, r);
+            assert!(off >= 0 && off + r <= total);
+            let byte_off = off * 4;
+            assert!(byte_off + r * 4 <= total * 4, "member output slice stays inside the cat output");
+            boff += n;
+        }
+        assert_eq!(proj0_row_off(boff - stride * 384, stride * 384, 384), 6144);
     }
 }
 
