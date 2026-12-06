@@ -6,6 +6,12 @@ use std::io::{self, IsTerminal, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+/// Picker result when the user quits.
+///
+/// Callers treat it as a clean exit rather than an error, so both the producer
+/// and the consumers compare against this constant instead of a bare string.
+pub const CANCELLED: &str = "cancelled";
+
 /// A curated Hugging Face EXL3 model preset.
 #[derive(Debug, Clone, Copy)]
 pub struct HfPreset {
@@ -75,6 +81,13 @@ pub fn models_dir() -> PathBuf {
 
 fn is_exl3_dir(dir: &Path) -> bool {
     dir.is_dir() && dir.join("model.safetensors.index.json").is_file()
+}
+
+/// Directory names that belong to an in-flight download (`<slug>.partial.<pid>`)
+/// or a replacement (`<slug>.old.<pid>`). They hold a complete-looking index, so
+/// discovery has to skip them by name or they show up as installed models.
+fn is_transient_name(name: &str) -> bool {
+    name.contains(".partial.") || name.contains(".old.")
 }
 
 fn safetensors_size(dir: &Path) -> u64 {
@@ -271,6 +284,9 @@ pub fn discover_local_exl3() -> Vec<LocalModel> {
                 .and_then(|s| s.to_str())
                 .unwrap_or("model")
                 .to_owned();
+            if is_transient_name(&name) {
+                continue;
+            }
             let sha = index_sha256(&p);
             let matched_preset = EXL3_PRESETS.iter().find(|pr| pr.index_sha256 == sha);
             found.push(LocalModel {
@@ -299,7 +315,7 @@ fn format_gib(bytes: u64) -> String {
         reason = "GiB display only needs f64's mantissa"
     )]
     let gib = bytes as f64 / 1_073_741_824.0;
-    format!("{gib:.1} GB")
+    format!("{gib:.1} GiB")
 }
 
 /// Soft vision-tower flag shown in the catalog.
@@ -324,6 +340,14 @@ impl VisionTower {
         match self {
             Self::On => format!("{}[vision: ON]{}", color(tty, GREEN), color(tty, RESET)),
             Self::Off => format!("{}[vision: OFF]{}", color(tty, DIM), color(tty, RESET)),
+        }
+    }
+
+    /// Flip the soft flag (`v` in the picker).
+    const fn toggled(self) -> Self {
+        match self {
+            Self::On => Self::Off,
+            Self::Off => Self::On,
         }
     }
 }
@@ -404,15 +428,60 @@ pub fn print_model_catalog() {
 /// Hugging Face download CLIs, newest spelling first.
 const HF_CLIS: [&str; 2] = ["hf", "huggingface-cli"];
 
+/// Scratch directory a download fills before it is verified and renamed.
+///
+/// The pid keeps two concurrent `inkwell models` pickers apart, and the
+/// `.partial` suffix keeps a half-filled snapshot out of `discover_local_exl3`.
+fn staging_dir(slug: &str) -> PathBuf {
+    models_dir().join(format!("{slug}.partial.{}", std::process::id()))
+}
+
+/// Move a verified staging directory to `dest`.
+///
+/// Any previous install is renamed aside first and only deleted once the new
+/// one is in place, so a failed re-download never destroys a working model.
+fn install_staged(staging: &Path, dest: &Path) -> Result<PathBuf, String> {
+    if let Some(parent) = dest.parent() {
+        fs::create_dir_all(parent)
+            .map_err(|e| format!("failed to create {}: {e}", parent.display()))?;
+    }
+    let name = dest
+        .file_name()
+        .map_or_else(|| "model".to_owned(), |n| n.to_string_lossy().into_owned());
+    let backup = dest.with_file_name(format!("{name}.old.{}", std::process::id()));
+    let _ = fs::remove_dir_all(&backup);
+    if dest.exists() {
+        fs::rename(dest, &backup)
+            .map_err(|e| format!("failed to move aside {}: {e}", dest.display()))?;
+    }
+    match fs::rename(staging, dest) {
+        Ok(()) => {
+            let _ = fs::remove_dir_all(&backup);
+            Ok(dest.to_path_buf())
+        }
+        Err(e) => {
+            // Put the previous install back before reporting the failure.
+            if backup.exists() {
+                let _ = fs::rename(&backup, dest);
+            }
+            let _ = fs::remove_dir_all(staging);
+            Err(format!("failed to install {}: {e}", dest.display()))
+        }
+    }
+}
+
 /// Download a curated Hugging Face EXL3 preset into `~/models/<slug>`.
 ///
-/// Tries `hf`, then the older `huggingface-cli`. A failed download removes the
-/// partial directory, and a successful one is only accepted once the snapshot
-/// really is the preset the catalog advertises.
+/// Tries `hf`, then the older `huggingface-cli`. The download lands in a
+/// temporary staging directory and is renamed into place only after the
+/// snapshot really is the preset the catalog advertises; on failure only the
+/// staging directory is removed, so an earlier working install survives.
 pub fn download_preset(preset: &HfPreset) -> Result<PathBuf, String> {
     let dest = models_dir().join(preset.slug);
-    fs::create_dir_all(&dest)
-        .map_err(|e| format!("failed to create {}: {e}", dest.display()))?;
+    let staging = staging_dir(preset.slug);
+    // Leftovers from a killed run are never a working install: clear them.
+    let _ = fs::remove_dir_all(&staging);
+    fs::create_dir_all(&staging).map_err(|e| format!("failed to create {}: {e}", staging.display()))?;
 
     eprintln!(
         "inkwell: downloading {} ({}) -> {} ...",
@@ -428,7 +497,7 @@ pub fn download_preset(preset: &HfPreset) -> Result<PathBuf, String> {
                 "download",
                 preset.repo_id,
                 "--local-dir",
-                &dest.to_string_lossy(),
+                &staging.to_string_lossy(),
             ])
             .status()
         {
@@ -440,18 +509,24 @@ pub fn download_preset(preset: &HfPreset) -> Result<PathBuf, String> {
                 break;
             }
         };
-        if status.success() {
-            return verify_download(preset, dest);
+        if !status.success() {
+            last_error = Some(format!(
+                "{cli} download failed for {} ({status}); check network or `{cli} auth login`",
+                preset.repo_id
+            ));
+            break;
         }
-        last_error = Some(format!(
-            "{cli} download failed for {} ({status}); check network or `{cli} auth login`",
-            preset.repo_id
-        ));
-        break;
+        return match verify_download(preset, &staging) {
+            Ok(()) => install_staged(&staging, &dest),
+            Err(e) => {
+                let _ = fs::remove_dir_all(&staging);
+                Err(e)
+            }
+        };
     }
 
     // Never leave a half-populated directory that later scans as a valid model.
-    let _ = fs::remove_dir_all(&dest);
+    let _ = fs::remove_dir_all(&staging);
     Err(last_error.unwrap_or_else(|| {
         format!(
             "neither `hf` nor `huggingface-cli` was found in PATH.\nInstall with: pip install -U huggingface_hub\nThen run: hf download {} --local-dir {}",
@@ -461,22 +536,67 @@ pub fn download_preset(preset: &HfPreset) -> Result<PathBuf, String> {
     }))
 }
 
-/// Check a finished download against the preset's catalog hash.
-fn verify_download(preset: &HfPreset, dest: PathBuf) -> Result<PathBuf, String> {
-    let got = index_sha256(&dest);
-    if got == preset.index_sha256 {
-        return Ok(dest);
+/// Shard files named by the index `weight_map` that are missing or empty.
+///
+/// Verifying only `model.safetensors.index.json` accepts a snapshot whose JSON
+/// downloaded but whose 8-10 GB of weights did not, which later fails deep
+/// inside the loader with a confusing error.
+fn bad_shards(dir: &Path) -> Result<Vec<String>, String> {
+    let index_path = dir.join("model.safetensors.index.json");
+    let raw = fs::read_to_string(&index_path)
+        .map_err(|e| format!("failed to read {}: {e}", index_path.display()))?;
+    let index: serde_json::Value = serde_json::from_str(&raw)
+        .map_err(|e| format!("invalid {}: {e}", index_path.display()))?;
+    let weight_map = index
+        .get("weight_map")
+        .and_then(serde_json::Value::as_object)
+        .ok_or_else(|| format!("{} has no weight_map object", index_path.display()))?;
+
+    let mut shards: Vec<&str> = weight_map
+        .values()
+        .filter_map(serde_json::Value::as_str)
+        .collect();
+    shards.sort_unstable();
+    shards.dedup();
+
+    let mut bad = Vec::new();
+    for shard in shards {
+        let present = fs::metadata(dir.join(shard)).is_ok_and(|m| m.len() > 0);
+        if !present {
+            bad.push(shard.to_owned());
+        }
     }
-    let _ = fs::remove_dir_all(&dest);
-    let actual = if got.is_empty() {
-        "missing model.safetensors.index.json".to_owned()
-    } else {
-        got
-    };
-    Err(format!(
-        "downloaded {} does not match preset {}: expected index SHA-256 {}, got {actual}",
-        preset.repo_id, preset.slug, preset.index_sha256
-    ))
+    Ok(bad)
+}
+
+/// Check a downloaded snapshot against the preset's catalog hash, then check
+/// that every weight shard the index references really arrived.
+///
+/// Never deletes anything: the caller owns the staging directory's lifetime.
+fn verify_download(preset: &HfPreset, dir: &Path) -> Result<(), String> {
+    let got = index_sha256(dir);
+    if got != preset.index_sha256 {
+        let actual = if got.is_empty() {
+            "missing model.safetensors.index.json".to_owned()
+        } else {
+            got
+        };
+        return Err(format!(
+            "downloaded {} does not match preset {}: expected index SHA-256 {}, got {actual}",
+            preset.repo_id, preset.slug, preset.index_sha256
+        ));
+    }
+
+    let bad = bad_shards(dir)?;
+    if !bad.is_empty() {
+        return Err(format!(
+            "downloaded {} is incomplete: {} weight shard(s) named by model.safetensors.index.json are missing or empty (first: {})",
+            preset.slug,
+            bad.len(),
+            bad[0]
+        ));
+    }
+    Ok(())
 }
 
 /// Selection returned by the interactive model picker.
@@ -495,7 +615,7 @@ pub struct ModelChoice {
 fn ensure_catalog_non_empty(total: usize) -> Result<(), String> {
     if total == 0 {
         return Err(format!(
-            "no EXL3 models found in {} and no preset matches this platform; pass <model> or set INKWELL_MODELS_DIR",
+            "no EXL3 models found in {} and no curated preset is pending download; pass <model> or set INKWELL_MODELS_DIR",
             models_dir().display()
         ));
     }
@@ -507,31 +627,37 @@ pub fn select_or_download_model() -> Result<ModelChoice, String> {
     let tty = io::stdout().is_terminal();
     let local = discover_local_exl3();
     let available = missing_presets(&local);
-    let mut vision_enabled = VisionTower::from_env() == VisionTower::On;
+    let mut vision = VisionTower::from_env();
 
-    let total = local.len() + available.len();
+    // Non-interactive callers (scripts, pipes, CI) must not get the catalog
+    // menu on stdout: take the first local model silently, or fail with a hint.
     if !io::stdin().is_terminal() {
-        render_catalog(&local, &available, VisionTower::from_env());
         if let Some(first) = local.first() {
             return Ok(ModelChoice {
                 path: first.path.to_string_lossy().into_owned(),
-                vision_enabled,
+                vision_enabled: vision == VisionTower::On,
             });
         }
-        return Err("no local EXL3 models found and stdin is not interactive; pass <model> or run in a terminal".to_owned());
+        return Err(format!(
+            "no local EXL3 models in {} and stdin is not a terminal, so the download picker cannot run; pass <model>, set INKWELL_MODELS_DIR, or run 'inkwell models' in a terminal to download a preset",
+            models_dir().display()
+        ));
     }
+
+    let total = local.len() + available.len();
     ensure_catalog_non_empty(total)?;
 
-    let default_idx = 1usize;
+    // With nothing installed there is no default: defaulting to entry 1 would
+    // silently start an 8-10 GB download on a bare Enter.
+    let default_idx = if local.is_empty() { None } else { Some(1usize) };
     loop {
-        let vision = if vision_enabled {
-            VisionTower::On
-        } else {
-            VisionTower::Off
-        };
         render_catalog(&local, &available, vision);
+        let hint = match default_idx {
+            Some(idx) => format!("default {idx}, v=toggle vision, q=quit"),
+            None => "v=toggle vision, q=quit".to_owned(),
+        };
         print!(
-            "{}Select model [1-{total}] (default {default_idx}, v=toggle vision, q=quit):{} ",
+            "{}Select model [1-{total}] ({hint}):{} ",
             color(tty, BOLD),
             color(tty, RESET)
         );
@@ -541,18 +667,28 @@ pub fn select_or_download_model() -> Result<ModelChoice, String> {
             .read_line(&mut line)
             .map_err(|e| format!("failed to read selection: {e}"))?;
         if n == 0 {
-            return Err("cancelled".to_owned());
+            return Err(CANCELLED.to_owned());
         }
         let s = line.trim();
         if s.eq_ignore_ascii_case("q") || s.eq_ignore_ascii_case("quit") {
-            return Err("cancelled".to_owned());
+            return Err(CANCELLED.to_owned());
         }
         if s.eq_ignore_ascii_case("v") || s.eq_ignore_ascii_case("vision") {
-            vision_enabled = !vision_enabled;
+            vision = vision.toggled();
             continue;
         }
         let choice: usize = if s.is_empty() {
-            default_idx
+            match default_idx {
+                Some(idx) => idx,
+                None => {
+                    println!(
+                        "{}Nothing is downloaded by default: type 1-{total} to pick a preset, 'v', or 'q'.{}",
+                        color(tty, YELLOW),
+                        color(tty, RESET)
+                    );
+                    continue;
+                }
+            }
         } else {
             match s.parse() {
                 Ok(v) if (1..=total).contains(&v) => v,
@@ -576,7 +712,7 @@ pub fn select_or_download_model() -> Result<ModelChoice, String> {
 
         return Ok(ModelChoice {
             path,
-            vision_enabled,
+            vision_enabled: vision == VisionTower::On,
         });
     }
 }
@@ -649,5 +785,115 @@ mod tests {
         let err = ensure_catalog_non_empty(0).expect_err("empty catalog must be rejected");
         assert!(err.contains("no EXL3 models found"), "unexpected: {err}");
         assert!(ensure_catalog_non_empty(1).is_ok());
+    }
+
+    #[test]
+    fn transient_download_directories_are_not_models() {
+        assert!(super::is_transient_name(
+            "inkling-2-mini-exl3-2.26bpw.partial.4242"
+        ));
+        assert!(super::is_transient_name(
+            "inkling-2-mini-exl3-2.26bpw.old.4242"
+        ));
+        assert!(!super::is_transient_name("inkling-2-mini-exl3-2.26bpw"));
+    }
+
+    #[test]
+    fn sizes_are_labelled_in_binary_units() {
+        // 1 GiB divides by 2^30; the label must not claim decimal GB.
+        assert_eq!(super::format_gib(1_073_741_824), "1.0 GiB");
+        assert_eq!(super::format_gib(0), "0.0 GiB");
+        assert_eq!(super::format_gib(8_912_896_000), "8.3 GiB");
+    }
+
+    /// Minimal preset whose index hash is the hash of `index` itself.
+    fn preset_for_index(index: &[u8]) -> super::HfPreset {
+        super::HfPreset {
+            slug: "test-preset",
+            repo_id: "test/preset",
+            detail: "test",
+            size_label: "~0 GiB",
+            // The struct stores `&'static str`; a test process is short-lived,
+            // so leaking these few bytes is the cheapest way to satisfy it.
+            index_sha256: Box::leak(sha256_hex(index).into_boxed_str()),
+        }
+    }
+
+    /// Build a directory holding `index` plus the files in `shards`.
+    fn snapshot_dir(tag: &str, index: &[u8], shards: &[(&str, &[u8])]) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "inkwell-verify-{tag}-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("snapshot dir");
+        std::fs::write(dir.join("model.safetensors.index.json"), index).expect("write index");
+        for (name, body) in shards {
+            std::fs::write(dir.join(name), body).expect("write shard");
+        }
+        dir
+    }
+
+    #[test]
+    fn verify_download_detects_missing_weight_shards() {
+        let index = br#"{"metadata":{},"weight_map":{"a":"model-00001-of-00002.safetensors","b":"model-00002-of-00002.safetensors","c":"model-00001-of-00002.safetensors"}}"#;
+        let preset = preset_for_index(index);
+
+        // Index hash matches, but neither shard arrived: the snapshot is incomplete.
+        let dir = snapshot_dir("missing", index, &[]);
+        let err = super::verify_download(&preset, &dir).expect_err("missing shards must fail");
+        assert!(err.contains("incomplete"), "unexpected: {err}");
+        assert!(err.contains("model-00001-of-00002.safetensors"), "unexpected: {err}");
+
+        // One shard present, one empty (a truncated download).
+        let dir = snapshot_dir(
+            "empty",
+            index,
+            &[
+                ("model-00001-of-00002.safetensors", b"weights"),
+                ("model-00002-of-00002.safetensors", b""),
+            ],
+        );
+        let err = super::verify_download(&preset, &dir).expect_err("empty shard must fail");
+        assert!(
+            err.contains("model-00002-of-00002.safetensors"),
+            "unexpected: {err}"
+        );
+
+        // Both shards present and non-empty: the snapshot is accepted.
+        let dir = snapshot_dir(
+            "complete",
+            index,
+            &[
+                ("model-00001-of-00002.safetensors", b"weights"),
+                ("model-00002-of-00002.safetensors", b"more weights"),
+            ],
+        );
+        super::verify_download(&preset, &dir).expect("complete snapshot must verify");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn verify_download_rejects_an_index_hash_mismatch() {
+        let index = br#"{"weight_map":{"a":"model.safetensors"}}"#;
+        let preset = preset_for_index(b"a different index");
+        let dir = snapshot_dir("mismatch", index, &[("model.safetensors", b"w")]);
+        let err = super::verify_download(&preset, &dir).expect_err("hash mismatch must fail");
+        assert!(err.contains("does not match preset"), "unexpected: {err}");
+        assert!(
+            dir.join("model.safetensors.index.json").is_file(),
+            "verification must not delete the snapshot it rejected"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn bad_shards_reports_a_missing_weight_map() {
+        let index = br#"{"metadata":{}}"#;
+        let dir = snapshot_dir("noweightmap", index, &[]);
+        let err = super::bad_shards(&dir).expect_err("no weight_map must be an error");
+        assert!(err.contains("no weight_map"), "unexpected: {err}");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

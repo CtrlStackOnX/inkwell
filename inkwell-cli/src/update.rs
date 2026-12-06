@@ -27,6 +27,103 @@ fn validate_tag(tag: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// Parse a release tag like `v0.1.2` into `(major, minor, patch)`.
+///
+/// A leading `v` and any `-rc1` / `+build` suffix are ignored. `None` when the
+/// tag is not a plain numeric version, so a hand-made tag never produces a
+/// bogus "update available".
+fn parse_semver(tag: &str) -> Option<(u64, u64, u64)> {
+    let core = tag.trim().trim_start_matches('v');
+    let core = core.split(['-', '+']).next()?;
+    let mut parts = core.split('.');
+    let major = parts.next()?.parse().ok()?;
+    let minor = parts.next()?.parse().ok()?;
+    let patch = parts.next()?.parse().ok()?;
+    if parts.next().is_some() {
+        return None;
+    }
+    Some((major, minor, patch))
+}
+
+/// `--check` verdict comparing the running build with the newest release.
+///
+/// A locally built binary can be *newer* than the latest release; that must not
+/// be reported as an available update, because `inkwell update` would then
+/// offer to downgrade it.
+fn check_message(current: &str, latest: &str) -> String {
+    match (parse_semver(current), parse_semver(latest)) {
+        (Some(cur), Some(lat)) if cur == lat => {
+            format!("inkwell {current} is up to date (latest release: {latest}).")
+        }
+        (Some(cur), Some(lat)) if cur > lat => format!(
+            "inkwell {current} is newer than the latest release ({latest}); nothing to do."
+        ),
+        _ => format!("Update available: {current} -> {latest} (run 'inkwell update')"),
+    }
+}
+
+/// `update` performs exactly one action: asking for two at once is a usage error.
+fn exclusive_action(
+    check: bool,
+    rollback: bool,
+    refresh: bool,
+    version: bool,
+) -> Result<(), String> {
+    let chosen: Vec<&str> = [
+        check.then_some("--check"),
+        rollback.then_some("--rollback"),
+        refresh.then_some("--refresh-wrapper"),
+        version.then_some("--version"),
+    ]
+    .into_iter()
+    .flatten()
+    .collect();
+    if chosen.len() > 1 {
+        return Err(format!(
+            "{} are mutually exclusive; pass at most one update action",
+            chosen.join(" and ")
+        ));
+    }
+    Ok(())
+}
+
+/// Number of a finished `curl` run, or a readable stand-in for a signal.
+fn exit_code_label(status: std::process::ExitStatus) -> String {
+    status
+        .code()
+        .map_or_else(|| "killed by signal".to_owned(), |c| c.to_string())
+}
+
+/// Spawn failure for `curl`: a missing binary gets its own install hint instead
+/// of a bare "No such file or directory".
+fn curl_spawn_error(e: &std::io::Error) -> String {
+    if e.kind() == std::io::ErrorKind::NotFound {
+        "curl is not installed; install curl (e.g. `sudo apt install curl`) and retry".to_owned()
+    } else {
+        format!("failed to run curl: {e}")
+    }
+}
+
+/// Failure message for a finished `curl` run: what failed, the exit status, and
+/// curl's own stderr when it was captured.
+fn curl_failure(
+    what: &str,
+    url: &str,
+    status: std::process::ExitStatus,
+    stderr: &str,
+) -> String {
+    let detail = stderr.trim();
+    let suffix = if detail.is_empty() {
+        String::new()
+    } else {
+        format!(": {detail}")
+    };
+    format!(
+        "{what} failed for {url} (curl exit status {}){suffix}",
+        exit_code_label(status)
+    )
+}
+
 /// Staging directory that deletes itself on drop, so a failed download or a
 /// SHA-256 mismatch leaves no half-verified artifacts behind.
 struct StagingDir(PathBuf);
@@ -88,11 +185,13 @@ fn fetch_latest_tag() -> Result<String, String> {
             &url,
         ])
         .output()
-        .map_err(|e| format!("failed to run curl: {e}"))?;
+        .map_err(|e| curl_spawn_error(&e))?;
     if !out.status.success() {
-        return Err(format!(
-            "failed to query latest release: {}",
-            String::from_utf8_lossy(&out.stderr).trim()
+        return Err(curl_failure(
+            "latest release query",
+            &url,
+            out.status,
+            &String::from_utf8_lossy(&out.stderr),
         ));
     }
     let val: serde_json::Value = serde_json::from_slice(&out.stdout)
@@ -110,16 +209,31 @@ fn download_file(url: &str, dst: &Path, show_progress: bool) -> Result<(), Strin
     } else {
         cmd.arg("-fsSL");
     }
-    let status = cmd
-        .args(["--connect-timeout", "15", "--speed-limit", "1024", "--speed-time", "60", "-o"])
+    cmd.args(["--connect-timeout", "15", "--speed-limit", "1024", "--speed-time", "60", "-o"])
         .arg(dst)
-        .arg(url)
-        .status()
-        .map_err(|e| format!("failed to run curl: {e}"))?;
-    if !status.success() {
-        return Err(format!("download failed: {url}"));
+        .arg(url);
+    if show_progress {
+        // A multi-GB bundle needs its progress meter on the terminal, so stderr
+        // stays inherited here; curl's own error is then already visible above.
+        let status = cmd.status().map_err(|e| curl_spawn_error(&e))?;
+        if status.success() {
+            return Ok(());
+        }
+        return Err(format!(
+            "{} (curl's own message is on stderr above)",
+            curl_failure("download", url, status, "")
+        ));
     }
-    Ok(())
+    let out = cmd.output().map_err(|e| curl_spawn_error(&e))?;
+    if out.status.success() {
+        return Ok(());
+    }
+    Err(curl_failure(
+        "download",
+        url,
+        out.status,
+        &String::from_utf8_lossy(&out.stderr),
+    ))
 }
 
 fn verify_sha256(tarball: &Path, sums_path: &Path, asset_name: &str) -> Result<(), String> {
@@ -204,7 +318,8 @@ fn write_wrapper_to(root: &Path, wrapper: &Path) -> Result<(), String> {
             .map_err(|e| format!("failed to create {}: {e}", parent.display()))?;
     }
     let script = wrapper_script(root);
-    let tmp = wrapper.with_extension("tmp");
+    // The pid keeps two concurrent `inkwell update` runs from sharing a temp file.
+    let tmp = PathBuf::from(format!("{}.tmp.{}", wrapper.display(), std::process::id()));
     fs::write(&tmp, script).map_err(|e| format!("failed to write wrapper: {e}"))?;
     #[cfg(unix)]
     {
@@ -259,13 +374,21 @@ fn refresh_wrapper(root: &Path) -> Result<(), String> {
 fn rollback(root: &Path) -> Result<(), String> {
     let versions_dir = root.join("versions");
     let current = root.join("current");
+    // A missing `versions/` means this install never came from the updater:
+    // say so instead of implying a version exists but is unusable.
+    if !versions_dir.is_dir() {
+        return Err(format!(
+            "no versions directory at {}; nothing has been installed by 'inkwell update' yet, so there is no version to roll back to",
+            versions_dir.display()
+        ));
+    }
     let cur_name = fs::read_link(&current)
         .ok()
         .and_then(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()));
 
     let mut installed: Vec<(std::time::SystemTime, String)> = Vec::new();
     let entries = fs::read_dir(&versions_dir)
-        .map_err(|_| "no installed versions found to roll back to".to_owned())?;
+        .map_err(|e| format!("failed to read {}: {e}", versions_dir.display()))?;
     for entry in entries.flatten() {
         let p = entry.path();
         if !p.is_dir() || !p.join("inkwell").is_file() {
@@ -296,7 +419,7 @@ fn prune_old_versions(root: &Path, keep_tag: &str) {
     let Ok(entries) = fs::read_dir(&versions_dir) else {
         return;
     };
-    let mut list: Vec<(std::time::SystemTime, PathBuf, String)> = Vec::new();
+    let mut list: Vec<(std::time::SystemTime, String)> = Vec::new();
     for entry in entries.flatten() {
         let p = entry.path();
         if !p.is_dir() {
@@ -307,22 +430,38 @@ fn prune_old_versions(root: &Path, keep_tag: &str) {
             .metadata()
             .and_then(|m| m.modified())
             .unwrap_or(std::time::UNIX_EPOCH);
-        list.push((mtime, p, name));
+        list.push((mtime, name));
     }
-    list.sort_by(|a, b| b.0.cmp(&a.0));
-    // Keep current + 1 previous version for instant rollback.
-    let mut kept = 0usize;
-    for (_, path, name) in list {
-        if name == keep_tag || kept < 2 {
-            kept += 1;
-            continue;
-        }
-        let _ = fs::remove_dir_all(path);
+    for name in versions_to_prune(&list, keep_tag) {
+        let _ = fs::remove_dir_all(versions_dir.join(name));
     }
 }
 
+/// Versions to delete: everything except `keep_tag` and exactly one other
+/// version, so a rollback target always survives.
+///
+/// Counting "two kept entries" instead leaves the just-installed tag plus up to
+/// two others whenever `keep_tag` is not the newest on disk.
+fn versions_to_prune(list: &[(std::time::SystemTime, String)], keep_tag: &str) -> Vec<String> {
+    let mut sorted: Vec<&(std::time::SystemTime, String)> = list.iter().collect();
+    sorted.sort_by(|a, b| b.0.cmp(&a.0));
+    let mut delete = Vec::new();
+    let mut kept_previous = 0usize;
+    for (_, name) in sorted {
+        if name == keep_tag {
+            continue;
+        }
+        if kept_previous < 1 {
+            kept_previous += 1;
+            continue;
+        }
+        delete.push(name.clone());
+    }
+    delete
+}
+
 /// Entry point for `inkwell update [--check | --rollback | --refresh-wrapper | --version <tag>]`.
-pub fn run_update(mut args: std::vec::IntoIter<String>) -> Result<(), String> {
+pub fn run_update(mut args: std::vec::IntoIter<String>) -> Result<(), crate::CliError> {
     let mut check_only = false;
     let mut do_rollback = false;
     let mut refresh_only = false;
@@ -336,7 +475,7 @@ pub fn run_update(mut args: std::vec::IntoIter<String>) -> Result<(), String> {
             "--version" => {
                 let v = args
                     .next()
-                    .ok_or_else(|| "missing value for --version".to_owned())?;
+                    .ok_or_else(|| crate::CliError::usage("missing value for --version"))?;
                 target_tag = Some(if v.starts_with('v') {
                     v
                 } else {
@@ -355,9 +494,16 @@ pub fn run_update(mut args: std::vec::IntoIter<String>) -> Result<(), String> {
                 );
                 return Ok(());
             }
-            other => return Err(format!("unknown option for update: {other}")),
+            other => {
+                return Err(crate::CliError::usage(format!(
+                    "unknown option for update: {other}"
+                )));
+            }
         }
     }
+
+    exclusive_action(check_only, do_rollback, refresh_only, target_tag.is_some())
+        .map_err(crate::CliError::usage)?;
 
     let root = data_root()?;
     if refresh_only {
@@ -366,7 +512,7 @@ pub fn run_update(mut args: std::vec::IntoIter<String>) -> Result<(), String> {
         return Ok(());
     }
     if do_rollback {
-        return rollback(&root);
+        return rollback(&root).map_err(crate::CliError::runtime);
     }
 
     let tag = match target_tag {
@@ -376,11 +522,7 @@ pub fn run_update(mut args: std::vec::IntoIter<String>) -> Result<(), String> {
     validate_tag(&tag)?;
 
     if check_only {
-        if tag == CURRENT_VERSION {
-            println!("inkwell {CURRENT_VERSION} is up to date.");
-        } else {
-            println!("Update available: {CURRENT_VERSION} -> {tag} (run 'inkwell update')");
-        }
+        println!("{}", check_message(CURRENT_VERSION, &tag));
         return Ok(());
     }
 
@@ -423,11 +565,13 @@ pub fn run_update(mut args: std::vec::IntoIter<String>) -> Result<(), String> {
         .map_err(|e| format!("failed to run tar: {e}"))?;
     if !status.success() {
         let _ = fs::remove_dir_all(&tmp_dest);
-        return Err("failed to extract release archive".to_owned());
+        return Err(crate::CliError::Runtime("failed to extract release archive".to_owned()));
     }
     if !tmp_dest.join("inkwell").is_file() {
         let _ = fs::remove_dir_all(&tmp_dest);
-        return Err("invalid release archive: missing inkwell binary".to_owned());
+        return Err(crate::CliError::Runtime(
+            "invalid release archive: missing inkwell binary".to_owned(),
+        ));
     }
 
     // The verified bundle is complete before it appears at versions/<tag>.
@@ -440,7 +584,9 @@ pub fn run_update(mut args: std::vec::IntoIter<String>) -> Result<(), String> {
         if backup_dest.exists() {
             let _ = fs::rename(&backup_dest, &dest);
         }
-        return Err(format!("failed to install verified release: {e}"));
+        return Err(crate::CliError::Runtime(format!(
+            "failed to install verified release: {e}"
+        )));
     }
     let _ = fs::remove_dir_all(&backup_dest);
 
@@ -455,10 +601,74 @@ pub fn run_update(mut args: std::vec::IntoIter<String>) -> Result<(), String> {
 
 #[cfg(test)]
 mod tests {
-    use super::{refresh_wrapper_to, sh_quote, validate_tag, verify_sha256, wrapper_script, StagingDir};
+    use super::{
+        check_message, exclusive_action, parse_semver, refresh_wrapper_to, sh_quote, validate_tag,
+        verify_sha256, versions_to_prune, wrapper_script, StagingDir,
+    };
     use std::fs;
     use std::path::PathBuf;
     use std::process::Command;
+
+    #[test]
+    fn semver_tags_compare_numerically() {
+        assert_eq!(parse_semver("v0.1.2"), Some((0, 1, 2)));
+        assert_eq!(parse_semver("0.1.2"), Some((0, 1, 2)));
+        assert_eq!(parse_semver("v1.12.3-rc1"), Some((1, 12, 3)));
+        assert_eq!(parse_semver("v1.12.3+build"), Some((1, 12, 3)));
+        for junk in ["", "v", "v0.1", "v0.1.2.3", "vnightly", "v0.x.2"] {
+            assert_eq!(parse_semver(junk), None, "{junk:?}");
+        }
+
+        // A locally built newer binary must not be offered a downgrade.
+        let msg = check_message("v0.1.3", "v0.1.2");
+        assert!(msg.contains("newer than the latest release"), "got: {msg}");
+        assert!(!msg.contains("Update available"), "got: {msg}");
+
+        let msg = check_message("v0.1.2", "v0.1.2");
+        assert!(msg.contains("is up to date"), "got: {msg}");
+
+        let msg = check_message("v0.1.2", "v0.1.10");
+        assert!(msg.contains("Update available"), "got: {msg}");
+        assert!(msg.contains("v0.1.10"), "got: {msg}");
+    }
+
+    #[test]
+    fn update_actions_are_mutually_exclusive() {
+        assert!(exclusive_action(false, false, false, false).is_ok());
+        assert!(exclusive_action(true, false, false, false).is_ok());
+        assert!(exclusive_action(false, false, false, true).is_ok());
+
+        let err = exclusive_action(true, true, false, false).expect_err("--check with --rollback");
+        assert!(err.contains("mutually exclusive"), "got: {err}");
+        let err = exclusive_action(false, true, true, false)
+            .expect_err("--rollback with --refresh-wrapper");
+        assert!(err.contains("--rollback and --refresh-wrapper"), "got: {err}");
+        let err = exclusive_action(true, false, false, true).expect_err("--check with --version");
+        assert!(err.contains("--check and --version"), "got: {err}");
+    }
+
+    #[test]
+    fn prune_keeps_current_plus_one_previous_version() {
+        use std::time::{Duration, UNIX_EPOCH};
+        let at = |secs: u64| UNIX_EPOCH + Duration::from_secs(secs);
+        let list = vec![
+            (at(4), "v4".to_owned()),
+            (at(3), "v3".to_owned()),
+            (at(2), "v2".to_owned()),
+            (at(1), "v1".to_owned()),
+        ];
+        // Keeping the newest: the previous version survives, older ones go.
+        assert_eq!(versions_to_prune(&list, "v4"), ["v2", "v1"]);
+
+        // Keeping an older tag: it survives as well, but at most one other.
+        let mut deleted = versions_to_prune(&list, "v1");
+        deleted.sort();
+        assert_eq!(deleted, ["v2", "v3"]);
+
+        // Nothing else installed: nothing to delete.
+        let single = vec![(at(1), "v1".to_owned())];
+        assert!(versions_to_prune(&single, "v1").is_empty());
+    }
 
     #[test]
     fn verify_sha256_checks_the_named_asset_without_shelling_out() {

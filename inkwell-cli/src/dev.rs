@@ -115,8 +115,7 @@ pub fn run_legacy(path: String, mut args: std::vec::IntoIter<String>) -> Result<
             Ok(())
         }
         Some("--model") => {
-            let g: &'static GgufFile = Box::leak(Box::new(g));
-            dump_model(g);
+            dump_model(&g);
             Ok(())
         }
         Some("--tokbench") => {
@@ -153,7 +152,7 @@ fn decode_file(g: &GgufFile, args: &mut std::vec::IntoIter<String>) -> Result<()
     let usage = || "--decode-file <ids-file> <text-file>".to_owned();
     let input = args.next().ok_or_else(usage)?;
     let output = args.next().ok_or_else(usage)?;
-    let ids = read_ids_file(std::ffi::OsStr::new(&input));
+    let ids = read_ids_file(std::ffi::OsStr::new(&input))?;
     let text = load_tokenizer(g)?
         .decode(&ids)
         .map_err(|e| format!("decode error: {e}"))?;
@@ -231,14 +230,14 @@ fn dump_kv(cfg: &InklingConfig) {
     }
 }
 
-fn dump_model(g: &'static GgufFile) {
+fn dump_model(g: &GgufFile) {
     let m = inkwell_model::ModelWeights::from_gguf(g).expect("model");
     println!("layers: {} | global ok", m.layers.len());
     println!(
         "total: {} MiB | experts: {} MiB ({:.1}%)",
         m.total_bytes() / 1_048_576,
         m.expert_bytes() / 1_048_576,
-        100.0 * m.expert_bytes() as f64 / m.total_bytes() as f64
+        100.0 * m.expert_bytes() as f64 / (m.total_bytes().max(1) as f64)
     );
 }
 
@@ -254,6 +253,9 @@ fn bench_pager(g: &GgufFile, cfg: &InklingConfig) {
     use inkwell_pager::{ExpertLayout, Pager};
 
     let m = ModelWeights::from_gguf(g).expect("model");
+    // A config claiming zero experts would divide by zero here, and one claiming
+    // more layers than the file has would index past `bytes_per_expert`.
+    let n_expert = cfg.n_expert.max(1) as usize;
     let bytes_per_expert: Vec<usize> = m
         .layers
         .iter()
@@ -265,18 +267,21 @@ fn bench_pager(g: &GgufFile, cfg: &InklingConfig) {
                 .filter(|(_, n)| n.contains("exps"))
                 .map(|(t, _)| t.nbytes as usize)
                 .sum();
-            expert_bytes / cfg.n_expert as usize
+            expert_bytes / n_expert
         })
         .collect();
+    let n_layer = cfg.n_layer.min(bytes_per_expert.len() as u32);
+    let loop_start = cfg.loop_start.min(n_layer);
+    let loop_end = cfg.loop_end.min(n_layer);
     let layout = ExpertLayout {
         bytes_per_expert: bytes_per_expert.clone(),
-        n_expert: cfg.n_expert as usize,
+        n_expert,
         n_expert_used: cfg.n_expert_used as usize,
     };
     let slot_kb = layout.slot_bytes() / 1024;
-    let per_token: usize = (0..cfg.loop_start)
-        .chain((0..cfg.n_loop).flat_map(|_| cfg.loop_start..cfg.loop_end))
-        .chain(cfg.loop_end..cfg.n_layer)
+    let per_token: usize = (0..loop_start)
+        .chain((0..cfg.n_loop).flat_map(|_| loop_start..loop_end))
+        .chain(loop_end..n_layer)
         .map(|l| bytes_per_expert[l as usize] * cfg.n_expert_used as usize)
         .sum();
     println!(
@@ -288,26 +293,21 @@ fn bench_pager(g: &GgufFile, cfg: &InklingConfig) {
 
     // cheap deterministic "rng"
     let mut seed = 0x243f_6a88_85a3_08d3_u64;
-    let mut rng = move || {
-        seed ^= seed << 13;
-        seed ^= seed >> 7;
-        seed ^= seed << 17;
-        seed
-    };
+    let mut rng = move || xorshift64(&mut seed);
 
     println!(
         "{:>10} {:>8} {:>10} {:>12} {:>12}",
         "cache MiB", "slots", "hit %", "stream MB/tok", "t/s ceiling"
     );
     for cache_mib in [256usize, 512, 1024, 2048, 3850] {
-        let mut p = Pager::new(layout.clone(), cfg.n_layer as usize, cache_mib * 1_048_576);
-        let mut prev: Vec<Vec<u32>> = vec![Vec::new(); cfg.n_layer as usize];
+        let mut p = Pager::new(layout.clone(), n_layer as usize, cache_mib * 1_048_576);
+        let mut prev: Vec<Vec<u32>> = vec![Vec::new(); n_layer as usize];
         let mut streamed = 0u64;
-        let mut order: Vec<u32> = (0..cfg.loop_start).collect();
+        let mut order: Vec<u32> = (0..loop_start).collect();
         for _ in 0..cfg.n_loop {
-            order.extend(cfg.loop_start..cfg.loop_end);
+            order.extend(loop_start..loop_end);
         }
-        order.extend(cfg.loop_end..cfg.n_layer);
+        order.extend(loop_end..n_layer);
         for _ in 0..N_TOK {
             for &l in &order {
                 let l = l as usize;
@@ -332,15 +332,25 @@ fn bench_pager(g: &GgufFile, cfg: &InklingConfig) {
                 prev[l] = sel;
             }
         }
-        let hits = p.hits as f64 / (p.hits + p.misses) as f64 * 100.0;
+        let (hits, misses) = (p.hits as f64, p.misses as f64);
+        let hit_rate = if hits + misses > 0.0 {
+            hits / (hits + misses) * 100.0
+        } else {
+            0.0
+        };
         let mb_tok = streamed as f64 / N_TOK as f64 / 1_048_576.0;
+        let ceiling = if mb_tok > 0.0 {
+            10_000.0 / mb_tok
+        } else {
+            f64::INFINITY
+        };
         println!(
             "{:>10} {:>8} {:>10.1} {:>12.2} {:>12.1}",
             cache_mib,
             p.n_slots(),
-            hits,
+            hit_rate,
             mb_tok,
-            10_000.0 / mb_tok
+            ceiling
         );
     }
 }
@@ -461,12 +471,19 @@ fn bench_spec() {
 }
 
 /// Read a file of little-endian `u32` token ids.
-fn read_ids_file(path: &std::ffi::OsStr) -> Vec<u32> {
-    std::fs::read(path)
-        .expect("read token id file")
+fn read_ids_file(path: &std::ffi::OsStr) -> Result<Vec<u32>, String> {
+    let shown = std::path::Path::new(path).display();
+    let bytes = std::fs::read(path).map_err(|e| format!("failed to read {shown}: {e}"))?;
+    if !bytes.len().is_multiple_of(4) {
+        return Err(format!(
+            "{shown} is {} bytes, not a multiple of 4; expected little-endian u32 token ids",
+            bytes.len()
+        ));
+    }
+    Ok(bytes
         .chunks_exact(4)
-        .map(|x| u32::from_le_bytes(x.try_into().expect("u32")))
-        .collect()
+        .map(|x| u32::from_le_bytes([x[0], x[1], x[2], x[3]]))
+        .collect())
 }
 
 /// End-to-end decode: encode prompt tokens one at a time, then generate.
@@ -493,7 +510,13 @@ fn run_e2e(gg: &GgufFile, cfg: &InklingConfig, path: &str) {
     eprintln!("runner loaded");
     // real prompt via our tokenizer (bit-identical to llama.cpp)
     let ids = if let Ok(path) = std::env::var("INKWELL_PROMPT_IDS") {
-        read_ids_file(std::ffi::OsStr::new(&path))
+        match read_ids_file(std::ffi::OsStr::new(&path)) {
+            Ok(ids) => ids,
+            Err(e) => {
+                eprintln!("{e}");
+                return;
+            }
+        }
     } else {
         {
             let _g = inkwell_run::prof::guard("tokenizer");
@@ -503,6 +526,10 @@ fn run_e2e(gg: &GgufFile, cfg: &InklingConfig, path: &str) {
             )
         }
     };
+    if ids.is_empty() {
+        eprintln!("prompt is empty: set INKWELL_PROMPT, INKWELL_PROMPT_IDS, or pass a tokenizer model");
+        return;
+    }
     // upstream adds no BOS for this model (add_bos=false)
     let t0 = Instant::now();
     let mut pos = 0i64;
@@ -555,7 +582,16 @@ fn run_e2e(gg: &GgufFile, cfg: &InklingConfig, path: &str) {
         .unwrap_or(64);
     // INKWELL_FORCE_IDS=<u32le file>: teacher-force this generated-token sequence.
     // Row 0 is produced from the final prompt token; force[0] is then fed at row 1.
-    let force_ids = std::env::var_os("INKWELL_FORCE_IDS").map(|p| read_ids_file(&p));
+    let force_ids = match std::env::var_os("INKWELL_FORCE_IDS") {
+        Some(path) => match read_ids_file(&path) {
+            Ok(ids) => Some(ids),
+            Err(e) => {
+                eprintln!("{e}");
+                return;
+            }
+        },
+        None => None,
+    };
     if let Some(f) = &force_ids {
         assert!(
             f.len() >= n_gen,
@@ -628,12 +664,7 @@ fn run_e2e(gg: &GgufFile, cfg: &InklingConfig, path: &str) {
                 eprintln!("stepwall={:.1}ms", ts.elapsed().as_secs_f64() * 1e3);
             }
             let ta = Instant::now();
-            best = logits
-                .iter()
-                .enumerate()
-                .max_by(|a, b| a.1.total_cmp(b.1))
-                .unwrap()
-                .0;
+            best = argmax(&logits);
             fed_id = id;
             if let Some(f) = &mut logit_dump {
                 use std::io::Write as _;
@@ -648,7 +679,7 @@ fn run_e2e(gg: &GgufFile, cfg: &InklingConfig, path: &str) {
                     eprintln!(
                         "gen0-logits sum={:.5} first3={:?}",
                         logits.iter().sum::<f32>(),
-                        &logits[..3]
+                        &logits[..logits.len().min(3)]
                     );
                 }
                 eprintln!("gen {g}: id={id} next={best} top5={:?}", top(&logits, 5));
@@ -695,19 +726,15 @@ fn run_e2e(gg: &GgufFile, cfg: &InklingConfig, path: &str) {
                         .zip(ser.iter())
                         .map(|(a, b)| (a - b).abs())
                         .fold(0.0, f32::max);
-                    let (ba, _) = row
-                        .iter()
-                        .enumerate()
-                        .max_by(|a, b| a.1.total_cmp(b.1))
-                        .unwrap();
-                    let (sa, _) = ser
-                        .iter()
-                        .enumerate()
-                        .max_by(|a, b| a.1.total_cmp(b.1))
-                        .unwrap();
+                    let ba = argmax(row);
+                    let sa = argmax(ser);
                     // serial top1-top2 margin: a flip inside it is fp noise
                     let t2 = top(ser, 2);
-                    let margin = t2[0].1 - t2[1].1;
+                    let margin = if t2.len() >= 2 {
+                        t2[0].1 - t2[1].1
+                    } else {
+                        f32::INFINITY
+                    };
                     vt8_rows += 1;
                     if ba != sa {
                         vt8_bad += 1;
@@ -772,16 +799,8 @@ fn run_e2e(gg: &GgufFile, cfg: &InklingConfig, path: &str) {
             .zip(logits0.iter())
             .map(|(a, b)| (a - b).abs())
             .fold(0.0, f32::max);
-        let (b0, _) = vl[..nv]
-            .iter()
-            .enumerate()
-            .max_by(|a, b| a.1.total_cmp(b.1))
-            .unwrap();
-        let (br, _) = logits0
-            .iter()
-            .enumerate()
-            .max_by(|a, b| a.1.total_cmp(b.1))
-            .unwrap();
+        let b0 = argmax(&vl[..nv]);
+        let br = argmax(&logits0);
         eprintln!("verify row0: max|d|={d:.6} argmax={b0} vs step argmax={br}");
         // also dump row7-vs-row0 sanity: rows should diverge (different KV)
     }
@@ -883,12 +902,7 @@ fn run_spec_mtp(
         let nv = vl.len() / 8;
         let mut verify = [0u32; 8];
         for j in 0..8 {
-            verify[j] = vl[j * nv..(j + 1) * nv]
-                .iter()
-                .enumerate()
-                .max_by(|a, b| a.1.total_cmp(b.1))
-                .unwrap()
-                .0 as u32;
+            verify[j] = argmax(&vl[j * nv..(j + 1) * nv]) as u32;
         }
         // probabilistic acceptance (vLLM draft_sample_method=probabilistic):
         // accept draft d at row j w.p. min(1, p_target(d)/p_draft(d)); on
@@ -901,10 +915,7 @@ fn run_spec_mtp(
                 let vrow = &vl[j * nv..(j + 1) * nv];
                 let pt = softmax_prob(vrow, d);
                 let pd = softmax_prob(&mtp.dz[j + 1], d);
-                spec_rng ^= spec_rng << 13;
-                spec_rng ^= spec_rng >> 7;
-                spec_rng ^= spec_rng << 17;
-                let u = (spec_rng >> 11) as f64 / ((1u64 << 53) as f64);
+                let u = rng_unit(xorshift64(&mut spec_rng));
                 if rounds <= 3 && j < 3 {
                     let t5v = top(vrow, 5);
                     let t5d = top(&mtp.dz[j + 1], 5);
@@ -954,18 +965,32 @@ fn run_spec_mtp(
         }
         eprintln!("          draft={:.1}ms", td.elapsed().as_secs_f64() * 1e3);
     }
-    let dt = t2.elapsed().as_secs_f64();
+    report_spec(gg, &spec_ids, t2.elapsed(), rounds, accepted, rounds.max(1) * 7);
+}
+
+/// Print the spec-decode outcome shared by both draft strategies.
+///
+/// `drafted` is how many draft tokens the rounds proposed (MTP: seven per
+/// round), so the acceptance rate means the same thing for both.
+fn report_spec(
+    gg: &GgufFile,
+    spec_ids: &[u32],
+    elapsed: std::time::Duration,
+    rounds: u64,
+    accepted: u64,
+    drafted: u64,
+) {
+    let secs = elapsed.as_secs_f64().max(1e-9);
     let text = Tokenizer::from_gguf(gg)
         .expect("tokenizer")
-        .decode(&spec_ids)
+        .decode(spec_ids)
         .unwrap_or_else(|_| "<decode error>".into());
     eprintln!("spec text: {text:?}");
     eprintln!(
-        "spec: {} tok in {dt:.1}s = {:.1} tok/s ({} rounds, accept {:.0}%, {:.2} tok/round)",
+        "spec: {} tok in {secs:.1}s = {:.1} tok/s ({rounds} rounds, accept {:.0}%, {:.2} tok/round)",
         spec_ids.len(),
-        spec_ids.len() as f64 / dt,
-        rounds,
-        100.0 * accepted as f64 / (rounds.max(1) * 7) as f64,
+        spec_ids.len() as f64 / secs,
+        100.0 * accepted as f64 / drafted.max(1) as f64,
         spec_ids.len() as f64 / rounds.max(1) as f64
     );
 }
@@ -1007,14 +1032,7 @@ fn run_spec_ngram(
         let ms = tv.elapsed().as_secs_f64() * 1e3;
         let nv = vl.len() / 8;
         let verify: Vec<u32> = (0..8)
-            .map(|j| {
-                vl[j * nv..(j + 1) * nv]
-                    .iter()
-                    .enumerate()
-                    .max_by(|a, b| a.1.total_cmp(b.1))
-                    .unwrap()
-                    .0 as u32
-            })
+            .map(|j| argmax(&vl[j * nv..(j + 1) * nv]) as u32)
             .collect();
         let mut n = 0;
         while n < nd && draft[n] == verify[n] {
@@ -1033,23 +1051,37 @@ fn run_spec_ngram(
         eprintln!("spec r{rounds}: verify={ms:.1}ms draft={nd} accept={n} emit={ne} pos={pos}");
         r.rollback_conv(ne);
     }
-    let dt = t2.elapsed().as_secs_f64();
-    let text = Tokenizer::from_gguf(gg)
-        .expect("tokenizer")
-        .decode(&spec_ids)
-        .unwrap_or_else(|_| "<decode error>".into());
-    eprintln!("spec text: {text:?}");
-    eprintln!(
-        "spec: {} tok in {dt:.1}s = {:.1} tok/s ({} rounds, accept {:.0}%, {:.2} tok/round)",
-        spec_ids.len(),
-        spec_ids.len() as f64 / dt,
-        rounds,
-        100.0 * accepted as f64 / drafted.max(1) as f64,
-        spec_ids.len() as f64 / rounds.max(1) as f64
-    );
+    report_spec(gg, &spec_ids, t2.elapsed(), rounds, accepted, drafted);
+}
+
+/// Index of the largest logit. `total_cmp` keeps NaN ordering deterministic,
+/// and an empty slice yields 0 so a malformed row cannot panic the harness.
+fn argmax(logits: &[f32]) -> usize {
+    logits
+        .iter()
+        .enumerate()
+        .max_by(|a, b| a.1.total_cmp(b.1))
+        .map_or(0, |(i, _)| i)
+}
+
+/// One xorshift64 step: the harness's deterministic pseudo-randomness.
+fn xorshift64(state: &mut u64) -> u64 {
+    *state ^= *state << 13;
+    *state ^= *state >> 7;
+    *state ^= *state << 17;
+    *state
+}
+
+/// Uniform `[0, 1)` from the top 53 bits of a xorshift64 word.
+fn rng_unit(word: u64) -> f64 {
+    (word >> 11) as f64 / ((1u64 << 53) as f64)
 }
 
 fn top(l: &[f32], n: usize) -> Vec<(usize, f32)> {
+    // A zero-length request must not index v[n - 1] below.
+    if n == 0 || l.is_empty() {
+        return Vec::new();
+    }
     // linear top-k: keep a sorted best-n, no big allocations
     let mut v: Vec<(usize, f32)> = Vec::with_capacity(n + 1);
     for (i, &x) in l.iter().enumerate() {
@@ -1095,22 +1127,77 @@ fn residual_sample(vrow: &[f32], drow: &[f32], rng: &mut u64) -> u32 {
         z += r;
     }
     if z <= 0.0 {
-        return vrow
-            .iter()
-            .enumerate()
-            .max_by(|a, b| a.1.total_cmp(b.1))
-            .unwrap()
-            .0 as u32;
+        return argmax(vrow) as u32;
     }
-    *rng ^= *rng << 13;
-    *rng ^= *rng >> 7;
-    *rng ^= *rng << 17;
-    let mut u = (*rng >> 11) as f64 / ((1u64 << 53) as f64) * z;
+    let mut u = rng_unit(xorshift64(rng)) * z;
     for (i, &r) in res.iter().enumerate() {
         u -= r;
         if u <= 0.0 {
             return i as u32;
         }
     }
-    vrow.len() as u32 - 1
+    vrow.len().saturating_sub(1) as u32
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{argmax, read_ids_file, rng_unit, top, xorshift64};
+
+    #[test]
+    fn argmax_handles_empty_and_hostile_rows() {
+        assert_eq!(argmax(&[]), 0, "an empty row must not panic");
+        assert_eq!(argmax(&[0.1, 0.9, 0.2]), 1);
+        assert_eq!(argmax(&[-3.0, -1.0, -2.0]), 1);
+        assert_eq!(
+            argmax(&[f32::NAN, 1.0, 0.5]),
+            0,
+            "total_cmp orders NaN above finite values"
+        );
+    }
+
+    #[test]
+    fn top_with_zero_or_an_empty_row_returns_nothing() {
+        // The old code indexed v[n - 1] and panicked for n == 0.
+        assert!(top(&[1.0, 2.0], 0).is_empty(), "top(l, 0) must be empty");
+        assert!(top(&[], 3).is_empty(), "top of an empty row must be empty");
+        assert_eq!(top(&[0.5, 0.9, 0.1], 2), [(1, 0.9), (0, 0.5)]);
+    }
+
+    #[test]
+    fn read_ids_file_rejects_torn_words() {
+        let dir = std::env::temp_dir().join(format!(
+            "inkwell-ids-test-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        std::fs::create_dir_all(&dir).expect("temp dir");
+
+        let good = dir.join("good.ids");
+        std::fs::write(&good, [1u32.to_le_bytes(), 2u32.to_le_bytes()].concat()).expect("write ids");
+        assert_eq!(read_ids_file(good.as_os_str()).expect("read ids"), [1, 2]);
+
+        let torn = dir.join("torn.ids");
+        std::fs::write(&torn, [0u8; 7]).expect("write torn ids");
+        let err = read_ids_file(torn.as_os_str()).expect_err("7 bytes is not u32 ids");
+        assert!(err.contains("multiple of 4"), "got: {err}");
+
+        assert!(
+            read_ids_file(dir.join("missing.ids").as_os_str()).is_err(),
+            "a missing file must be an error, not a panic"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn xorshift_rng_is_deterministic_and_unit_bounded() {
+        let mut a = 42u64;
+        let mut b = 42u64;
+        assert_eq!(xorshift64(&mut a), xorshift64(&mut b));
+        assert_ne!(a, 0, "xorshift must never collapse to a zero state");
+
+        assert!(rng_unit(0) >= 0.0);
+        assert!(rng_unit(0) < 1.0);
+        assert!(rng_unit(u64::MAX) < 1.0, "top 53 bits stay below 1.0");
+        assert!((0.0..1.0).contains(&rng_unit(0x243f_6a88_85a3_08d3)));
+    }
 }
