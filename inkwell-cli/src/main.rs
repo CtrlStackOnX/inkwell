@@ -18,7 +18,8 @@ USAGE:\n\
   inkwell chat  [model] [OPTIONS]       Interactive multi-turn terminal chat (interactive picker if model omitted)\n\
   inkwell run   <model> -p <prompt>     One-shot streaming generation\n\
   inkwell models                        List local EXL3 models and Hugging Face EXL3 presets\n\
-  inkwell update [--check|--rollback]   Update inkwell from GitHub Releases (SHA-256 verified)\n\
+  inkwell update [--check|--rollback|--refresh-wrapper|--version <tag>]\n\
+                                        Update inkwell from GitHub Releases (SHA-256 verified)\n\
   inkwell <model> --run                 Legacy benchmark harness\n\
 \n\
 GLOBAL OPTIONS:\n\
@@ -26,20 +27,28 @@ GLOBAL OPTIONS:\n\
   -V, --version           Show the version and exit\n\
   --dev                   Developer diagnostics (same as INKWELL_DEV=1)\n\
 \n\
+UPDATE OPTIONS:\n\
+  --check                 Check for a newer release without installing\n\
+  --rollback              Switch back to the previously installed version\n\
+  --refresh-wrapper       Rewrite ~/.local/bin/inkwell for the active version\n\
+  --version <tag>         Install a specific release tag (e.g. v0.1.2)\n\
+\n\
 SERVE OPTIONS:\n\
+  -v, --verbose           Verbose diagnostics (same as --dev)\n\
   --host <addr>           Bind address (default: 127.0.0.1)\n\
   --port <port>           Bind port (default: 8080; 0 picks an ephemeral port)\n\
   --ctx <tokens>          Max context length, 256..=1048576 (default: 4096)\n\
   --effort <level>        Default reasoning effort: none|minimal|low|medium|high|xhigh|max (default: none)\n\
 \n\
 CHAT / RUN OPTIONS:\n\
+  -v, --verbose           Verbose diagnostics (same as --dev)\n\
   -p, --prompt <text>     Prompt text (required for `run`, rejected by `chat`)\n\
   --system <text>         System prompt\n\
   --ctx <tokens>          Max context length, 256..=1048576 (default: 4096)\n\
   --max-tokens <n>        Max generated tokens, >= 1 (default: 2048)\n\
   --temp <f32>            Sampling temperature, finite and >= 0.0; 0.0 = greedy (default: 0.0)\n\
   --top-p <f32>           Nucleus sampling threshold, (0.0, 1.0] (default: 0.95)\n\
-  --top-k <n>             Top-k sampling cap (default: 40)\n\
+  --top-k <n>             Top-k sampling cap (default: 40; 0 = off)\n\
   --effort <level>        Reasoning effort: none|minimal|low|medium|high|xhigh|max (default: none)\n\
   --raw                   Skip chat template (`run` only, rejected by `chat`)\n\
 "
@@ -66,7 +75,6 @@ const VALUE_TAKING_FLAGS: &[&str] = &[
     "--top-p",
     "--effort",
     "--version",
-    "--model",
     // Legacy dev harness modes that read a value: without these, `--dev`
     // after e.g. `--encode-file` would be stripped as a global flag.
     "--tok",
@@ -133,7 +141,7 @@ impl From<String> for CliError {
 }
 
 /// Print `err` (unless the user simply cancelled) and exit with its code.
-fn exit_with(err: CliError) -> ! {
+fn exit_with(err: &CliError) -> ! {
     let code = err.exit_code();
     if code != 0 {
         eprintln!("error: {err}");
@@ -292,6 +300,33 @@ fn env_dev_enabled() -> bool {
     dev_enabled_from(dev.as_deref(), verbose.as_deref(), &config)
 }
 
+/// The global developer-diagnostics switch.
+///
+/// A named enum instead of a bare `bool` parameter: `DevMode::On` says what the
+/// argument means at the call site, and a `bool` cannot grow a third mode.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DevMode {
+    /// Normal, user-facing output.
+    Off,
+    /// `--dev`, `-v`/`--verbose`, `INKWELL_DEV`, or `dev = true` in the config.
+    On,
+}
+
+impl DevMode {
+    /// `On` when either the flag or the environment/config turned it on.
+    fn or_env(self) -> Self {
+        if self == Self::On || env_dev_enabled() {
+            Self::On
+        } else {
+            Self::Off
+        }
+    }
+
+    const fn is_on(self) -> bool {
+        matches!(self, Self::On)
+    }
+}
+
 /// Print the soft vision-tower banner for a freshly chosen model.
 fn note_vision(chosen: &models::ModelChoice) {
     if chosen.vision_enabled {
@@ -302,7 +337,7 @@ fn note_vision(chosen: &models::ModelChoice) {
 /// Run the interactive `inkwell` menu on the large-stack worker thread so a loaded
 /// `Engine` can stay resident across `chat <-> serve` switches and quietly unload
 /// after 4 seconds of idle time at the menu.
-fn interactive_launcher(dev_mode: bool) -> Result<(), String> {
+fn interactive_launcher(dev_mode: DevMode) -> Result<(), String> {
     use std::io::{self, IsTerminal};
     if !io::stdin().is_terminal() {
         print!("{HELP_TEXT}");
@@ -331,7 +366,7 @@ fn read_menu_line_with_idle_unload(
                 revents: 0,
             };
             let timeout = if warm.is_some() { 200 } else { -1 };
-            let ready = unsafe { libc::poll(&mut pfd, 1, timeout) };
+            let ready = unsafe { libc::poll(std::ptr::from_mut(&mut pfd), 1, timeout) };
             if ready < 0 {
                 let err = io::Error::last_os_error();
                 // A signal (^Z, SIGWINCH, a profiling timer) is not a reason to
@@ -394,7 +429,7 @@ fn warm_or_load(
     Ok((chosen.path, eng))
 }
 
-fn interactive_launcher_inner(dev_mode: bool) -> Result<(), String> {
+fn interactive_launcher_inner(dev_mode: DevMode) -> Result<(), String> {
     use std::io::{self, IsTerminal, Write};
     use std::time::Duration;
 
@@ -424,7 +459,7 @@ fn interactive_launcher_inner(dev_mode: bool) -> Result<(), String> {
 
         match line.trim().to_ascii_lowercase().as_str() {
             "" | "1" | "serve" => {
-                inkwell_run::runner::set_verbose(dev_mode || env_dev_enabled());
+                inkwell_run::runner::set_verbose(dev_mode.or_env().is_on());
                 let (model_path, mut eng) = warm_or_load(&mut warm, "serve")?;
                 let serve_opts = server::ServeOpts {
                     model: model_path.clone(),
@@ -437,7 +472,7 @@ fn interactive_launcher_inner(dev_mode: bool) -> Result<(), String> {
                 warm = Some((model_path, eng));
             }
             "2" | "chat" => {
-                inkwell_run::runner::set_verbose(dev_mode || env_dev_enabled());
+                inkwell_run::runner::set_verbose(dev_mode.or_env().is_on());
                 let (model_path, mut eng) = warm_or_load(&mut warm, "chat")?;
                 let chat_opts = cli_ui::CliRunOpts {
                     model: model_path.clone(),
@@ -457,10 +492,10 @@ fn interactive_launcher_inner(dev_mode: bool) -> Result<(), String> {
 
 fn parse_serve_and_run(
     mut args: std::vec::IntoIter<String>,
-    dev_flag: bool,
+    dev_flag: DevMode,
 ) -> Result<(), CliError> {
     let mut model: Option<String> = None;
-    let mut verbose = dev_flag || env_dev_enabled();
+    let mut verbose = dev_flag.or_env().is_on();
     let mut opts = server::ServeOpts {
         model: String::new(),
         host: "127.0.0.1".to_owned(),
@@ -486,7 +521,8 @@ fn parse_serve_and_run(
                 chat_template::parse_effort(Some(&v)).map_err(CliError::usage)?;
                 opts.default_effort = v;
             }
-            "--dev" | "-v" | "--verbose" => verbose = true,
+            // `--dev` was already split out globally by `strip_dev_flag`.
+            "-v" | "--verbose" => verbose = true,
             "-h" | "--help" => {
                 print!("{HELP_TEXT}");
                 return Ok(());
@@ -503,13 +539,12 @@ fn parse_serve_and_run(
         }
     }
     inkwell_run::runner::set_verbose(verbose);
-    opts.model = match model {
-        Some(m) => m,
-        None => {
-            let chosen = models::select_or_download_model().map_err(CliError::model)?;
-            note_vision(&chosen);
-            chosen.path
-        }
+    opts.model = if let Some(m) = model {
+        m
+    } else {
+        let chosen = models::select_or_download_model().map_err(CliError::model)?;
+        note_vision(&chosen);
+        chosen.path
     };
     run_on_big_stack(move || server::run_server(&opts).map(|_| ())).map_err(CliError::runtime)
 }
@@ -529,10 +564,10 @@ fn check_run_prompt(cmd: &str, opts: &cli_ui::CliRunOpts) -> Result<(), CliError
 fn parse_cli_opts(
     mut args: std::vec::IntoIter<String>,
     cmd: &str,
-    dev_flag: bool,
+    dev_flag: DevMode,
 ) -> Result<Option<cli_ui::CliRunOpts>, CliError> {
     let mut model: Option<String> = None;
-    let mut verbose = dev_flag || env_dev_enabled();
+    let mut verbose = dev_flag.or_env().is_on();
     let mut opts = cli_ui::CliRunOpts::default();
     while let Some(arg) = args.next() {
         match arg.as_str() {
@@ -580,7 +615,8 @@ fn parse_cli_opts(
                 }
                 opts.raw = true;
             }
-            "--dev" | "-v" | "--verbose" => verbose = true,
+            // `--dev` was already split out globally by `strip_dev_flag`.
+            "-v" | "--verbose" => verbose = true,
             "-h" | "--help" => {
                 print!("{HELP_TEXT}");
                 return Ok(None);
@@ -599,13 +635,12 @@ fn parse_cli_opts(
     inkwell_run::runner::set_verbose(verbose);
     // Validate the prompt before the model picker, which may download gigabytes.
     check_run_prompt(cmd, &opts)?;
-    opts.model = match model {
-        Some(m) => m,
-        None => {
-            let chosen = models::select_or_download_model().map_err(CliError::model)?;
-            note_vision(&chosen);
-            chosen.path
-        }
+    opts.model = if let Some(m) = model {
+        m
+    } else {
+        let chosen = models::select_or_download_model().map_err(CliError::model)?;
+        note_vision(&chosen);
+        chosen.path
     };
     Ok(Some(opts))
 }
@@ -614,7 +649,7 @@ fn parse_cli_opts(
 fn run_chat_or_run(
     args: std::vec::IntoIter<String>,
     cmd: &'static str,
-    dev_flag: bool,
+    dev_flag: DevMode,
 ) -> Result<(), CliError> {
     let Some(opts) = parse_cli_opts(args, cmd, dev_flag)? else {
         return Ok(());
@@ -631,10 +666,11 @@ fn run_chat_or_run(
 
 fn main() {
     let (raw_args, dev_flag) = strip_dev_flag(std::env::args().skip(1).collect());
+    let dev = if dev_flag { DevMode::On } else { DevMode::Off };
     let mut args = raw_args.into_iter();
     let Some(first) = args.next() else {
-        if let Err(e) = interactive_launcher(dev_flag) {
-            exit_with(CliError::model(e));
+        if let Err(e) = interactive_launcher(dev) {
+            exit_with(&CliError::model(e));
         }
         return;
     };
@@ -649,7 +685,7 @@ fn main() {
         }
         "models" => {
             if let Some(extra) = args.next() {
-                exit_with(CliError::usage(format!(
+                exit_with(&CliError::usage(format!(
                     "unexpected argument for 'inkwell models': {extra}"
                 )));
             }
@@ -658,25 +694,25 @@ fn main() {
         }
         "update" => {
             if let Err(e) = update::run_update(args) {
-                exit_with(e);
+                exit_with(&e);
             }
             return;
         }
         "serve" => {
-            if let Err(e) = parse_serve_and_run(args, dev_flag) {
-                exit_with(e);
+            if let Err(e) = parse_serve_and_run(args, dev) {
+                exit_with(&e);
             }
             return;
         }
         "chat" => {
-            if let Err(e) = run_chat_or_run(args, "chat", dev_flag) {
-                exit_with(e);
+            if let Err(e) = run_chat_or_run(args, "chat", dev) {
+                exit_with(&e);
             }
             return;
         }
         "run" => {
-            if let Err(e) = run_chat_or_run(args, "run", dev_flag) {
-                exit_with(e);
+            if let Err(e) = run_chat_or_run(args, "run", dev) {
+                exit_with(&e);
             }
             return;
         }
@@ -687,10 +723,10 @@ fn main() {
     // Anything that is not a known subcommand must be a model path on disk.
     // A typo'd subcommand exits cleanly instead of panicking inside GgufFile::open.
     if !std::path::Path::new(&path).exists() {
-        exit_with(CliError::usage(format!("unknown command '{path}'")));
+        exit_with(&CliError::usage(format!("unknown command '{path}'")));
     }
     if let Err(e) = dev::run_legacy(path, args) {
-        exit_with(CliError::runtime(e));
+        exit_with(&CliError::runtime(e));
     }
 }
 
@@ -698,8 +734,8 @@ fn main() {
 mod tests {
     use super::{
         check_run_prompt, dev_enabled_from, parse_cli_opts, parse_ctx, parse_max_tokens,
-        parse_temp, parse_top_p, strip_dev_flag, truthy_flag, CliError, HELP_TEXT, MAX_CTX,
-        MIN_CTX,
+        parse_serve_and_run, parse_temp, parse_top_p, strip_dev_flag, truthy_flag, CliError,
+        DevMode, HELP_TEXT, MAX_CTX, MIN_CTX,
     };
     use crate::cli_ui::CliRunOpts;
     use crate::models;
@@ -804,7 +840,7 @@ mod tests {
         assert_eq!(err.exit_code(), 2);
 
         // The same checks run through the real option parser.
-        let err = parse_cli_opts(iter(&["m.gguf", "--top-p", "0"]), "run", false)
+        let err = parse_cli_opts(iter(&["m.gguf", "--top-p", "0"]), "run", DevMode::Off)
             .expect_err("--top-p 0 must fail while parsing");
         assert_eq!(err.exit_code(), 2);
     }
@@ -813,7 +849,7 @@ mod tests {
     fn run_without_prompt_fails_before_model_selection() {
         // A busy or empty model directory would make the picker download GBs;
         // the missing prompt must be reported first.
-        let err = parse_cli_opts(iter(&["m.gguf"]), "run", false)
+        let err = parse_cli_opts(iter(&["m.gguf"]), "run", DevMode::Off)
             .expect_err("run without -p must fail");
         assert_eq!(err.exit_code(), 2);
         assert!(err.to_string().contains("-p/--prompt"), "got: {err}");
@@ -824,7 +860,7 @@ mod tests {
 
         // With a prompt the parse succeeds and never touches the model dir
         // because the model was given explicitly.
-        let parsed = parse_cli_opts(iter(&["m.gguf", "-p", "hi"]), "run", false)
+        let parsed = parse_cli_opts(iter(&["m.gguf", "-p", "hi"]), "run", DevMode::Off)
             .expect("run with prompt")
             .expect("help was not requested");
         assert_eq!(parsed.model, "m.gguf");
@@ -832,7 +868,7 @@ mod tests {
 
     #[test]
     fn help_flag_returns_cleanly_instead_of_exiting() {
-        let parsed = parse_cli_opts(iter(&["m.gguf", "--help"]), "run", false)
+        let parsed = parse_cli_opts(iter(&["m.gguf", "--help"]), "run", DevMode::Off)
             .expect("--help is not an error");
         assert!(parsed.is_none(), "--help must not build options");
     }
@@ -840,7 +876,7 @@ mod tests {
     #[test]
     fn chat_rejects_prompt_and_raw_options() {
         for flag in ["-p", "--prompt"] {
-            let err = parse_cli_opts(iter(&["m.gguf", flag, "hi"]), "chat", false)
+            let err = parse_cli_opts(iter(&["m.gguf", flag, "hi"]), "chat", DevMode::Off)
                 .expect_err("chat must reject prompt flags");
             assert_eq!(err.exit_code(), 2);
             assert_eq!(
@@ -848,14 +884,14 @@ mod tests {
                 format!("option {flag} is only valid for 'inkwell run', not 'inkwell chat'")
             );
         }
-        let err = parse_cli_opts(iter(&["m.gguf", "--raw"]), "chat", false)
+        let err = parse_cli_opts(iter(&["m.gguf", "--raw"]), "chat", DevMode::Off)
             .expect_err("chat must reject --raw");
         assert_eq!(err.exit_code(), 2);
         assert_eq!(
             err.to_string(),
             "option --raw is only valid for 'inkwell run', not 'inkwell chat'"
         );
-        let opts = parse_cli_opts(iter(&["m.gguf", "-p", "hi"]), "run", false)
+        let opts = parse_cli_opts(iter(&["m.gguf", "-p", "hi"]), "run", DevMode::Off)
             .expect("run prompt")
             .expect("help was not requested");
         assert_eq!(opts.prompt.as_deref(), Some("hi"));
@@ -863,11 +899,11 @@ mod tests {
 
     #[test]
     fn extra_positional_argument_is_not_reported_as_an_unknown_flag() {
-        let err = parse_cli_opts(iter(&["m.gguf", "second.gguf"]), "run", false)
+        let err = parse_cli_opts(iter(&["m.gguf", "second.gguf"]), "run", DevMode::Off)
             .expect_err("extra positional");
         assert_eq!(err.to_string(), "unexpected extra positional argument: second.gguf");
 
-        let err = parse_cli_opts(iter(&["m.gguf", "--nope"]), "run", false)
+        let err = parse_cli_opts(iter(&["m.gguf", "--nope"]), "run", DevMode::Off)
             .expect_err("unknown flag");
         assert_eq!(err.to_string(), "unknown option for run: --nope");
         assert_eq!(err.exit_code(), 2);
@@ -875,7 +911,7 @@ mod tests {
 
     #[test]
     fn invalid_effort_is_rejected_before_model_load() {
-        let err = parse_cli_opts(iter(&["m.gguf", "--effort", "bogus"]), "run", false)
+        let err = parse_cli_opts(iter(&["m.gguf", "--effort", "bogus"]), "run", DevMode::Off)
             .expect_err("bad effort");
         assert!(err.to_string().contains("unknown reasoning_effort"), "got: {err}");
         assert_eq!(err.exit_code(), 2);
@@ -902,5 +938,92 @@ mod tests {
         assert_eq!(truthy_flag("On"), Some(true));
         assert_eq!(truthy_flag("OFF"), Some(false));
         assert_eq!(truthy_flag("maybe"), None);
+    }
+
+    #[test]
+    fn help_text_documents_every_supported_option() {
+        for needle in [
+            "--top-k",
+            "0 = off",
+            "-v, --verbose",
+            "--check",
+            "--rollback",
+            "--refresh-wrapper",
+            "--version <tag>",
+        ] {
+            assert!(HELP_TEXT.contains(needle), "help must document {needle:?}");
+        }
+    }
+
+    #[test]
+    fn serve_options_are_validated_at_parse_time() {
+        // Port overflow: 65535 is the largest u16, so 65536 cannot bind.
+        let err = parse_serve_and_run(iter(&["m.gguf", "--port", "65536"]), DevMode::Off)
+            .expect_err("--port above u16 must be rejected");
+        assert_eq!(err.exit_code(), 2);
+        assert!(err.to_string().contains("invalid port: 65536"), "got: {err}");
+        assert!(
+            parse_serve_and_run(iter(&["m.gguf", "--port", "nope"]), DevMode::Off).is_err(),
+            "a non-numeric port must be rejected"
+        );
+
+        // Every value-taking option reports a missing value instead of using "".
+        let err = parse_serve_and_run(iter(&["m.gguf", "--host"]), DevMode::Off)
+            .expect_err("--host without a value");
+        assert_eq!(err.to_string(), "missing value for --host");
+
+        // `--raw` is run-only, so serve must not silently accept it.
+        let err = parse_serve_and_run(iter(&["m.gguf", "--raw"]), DevMode::Off)
+            .expect_err("serve must reject --raw");
+        assert_eq!(err.to_string(), "unknown option for serve: --raw");
+
+        // A second positional names the offending argument.
+        let err = parse_serve_and_run(iter(&["m.gguf", "extra.gguf"]), DevMode::Off)
+            .expect_err("extra positional");
+        assert_eq!(
+            err.to_string(),
+            "unexpected extra positional argument: extra.gguf"
+        );
+
+        // `--ctx` keeps the shared bounds check.
+        let err = parse_serve_and_run(iter(&["m.gguf", "--ctx", "1"]), DevMode::Off)
+            .expect_err("ctx below the minimum");
+        assert_eq!(err.exit_code(), 2);
+
+        // `--help` prints usage and returns instead of binding a socket.
+        assert!(parse_serve_and_run(iter(&["m.gguf", "--help"]), DevMode::Off).is_ok());
+    }
+
+    #[test]
+    fn invalid_update_arguments_are_usage_errors() {
+        // A user-typed tag that would escape versions/<tag> must exit 2 like any
+        // other bad argument, before any network access or filesystem write.
+        let err = crate::update::run_update(iter(&["--version", "../bad"]))
+            .expect_err("a path-like tag must be rejected");
+        assert_eq!(err.exit_code(), 2, "got: {err}");
+        assert!(err.to_string().contains("unsafe release tag"), "got: {err}");
+
+        let err = crate::update::run_update(iter(&["--version", "--rollback"]))
+            .expect_err("a tag starting with '-' must be rejected");
+        assert_eq!(err.exit_code(), 2, "got: {err}");
+        assert!(
+            err.to_string().contains("invalid value for --version"),
+            "got: {err}"
+        );
+
+        let err = crate::update::run_update(iter(&["--check", "--rollback"]))
+            .expect_err("two actions must be rejected");
+        assert_eq!(err.exit_code(), 2, "got: {err}");
+        assert!(err.to_string().contains("mutually exclusive"), "got: {err}");
+
+        let err = crate::update::run_update(iter(&["--nope"])).expect_err("unknown option");
+        assert_eq!(err.exit_code(), 2);
+        assert_eq!(err.to_string(), "unknown option for update: --nope");
+
+        let err = crate::update::run_update(iter(&["--version"])).expect_err("missing tag");
+        assert_eq!(err.to_string(), "missing value for --version");
+
+        // `--help` is not an error and performs no work.
+        assert!(crate::update::run_update(iter(&["--help"])).is_ok());
     }
 }

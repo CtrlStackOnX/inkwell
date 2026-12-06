@@ -329,14 +329,22 @@ enum VisionTower {
 
 impl VisionTower {
     fn from_env() -> Self {
-        if std::env::var("INKWELL_VISION").as_deref() == Ok("1") {
+        Self::from_value(std::env::var("INKWELL_VISION").ok().as_deref())
+    }
+
+    /// `INKWELL_VISION` uses the same truthy spellings as `--dev` / `INKWELL_DEV`
+    /// (`1`/`true`/`yes`/`on`, case-insensitive, surrounding space ignored);
+    /// everything else - including a typo - leaves the v0.1 default of Off.
+    fn from_value(raw: Option<&str>) -> Self {
+        if raw.and_then(crate::truthy_flag) == Some(true) {
             Self::On
         } else {
             Self::Off
         }
     }
 
-    fn label(self, tty: bool) -> String {
+    fn label(self) -> String {
+        let tty = io::stdout().is_terminal();
         match self {
             Self::On => format!("{}[vision: ON]{}", color(tty, GREEN), color(tty, RESET)),
             Self::Off => format!("{}[vision: OFF]{}", color(tty, DIM), color(tty, RESET)),
@@ -355,7 +363,7 @@ impl VisionTower {
 fn render_catalog(local: &[LocalModel], available: &[&HfPreset], vision: VisionTower) {
     let tty = io::stdout().is_terminal();
     let root = models_dir();
-    let v_tag = vision.label(tty);
+    let v_tag = vision.label();
 
     println!(
         "\n{}{}inkwell models{}  {}({}){}",
@@ -536,37 +544,64 @@ pub fn download_preset(preset: &HfPreset) -> Result<PathBuf, String> {
     }))
 }
 
-/// Shard files named by the index `weight_map` that are missing or empty.
+/// Shard files named by the index `weight_map`, sorted and deduplicated.
+fn shard_names(index: &serde_json::Value, index_path: &Path) -> Result<Vec<String>, String> {
+    let weight_map = index
+        .get("weight_map")
+        .and_then(serde_json::Value::as_object)
+        .ok_or_else(|| format!("{} has no weight_map object", index_path.display()))?;
+    let mut shards: Vec<String> = weight_map
+        .values()
+        .filter_map(serde_json::Value::as_str)
+        .map(ToOwned::to_owned)
+        .collect();
+    shards.sort_unstable();
+    shards.dedup();
+    Ok(shards)
+}
+
+/// Everything wrong with the downloaded weights; empty when they look complete.
 ///
 /// Verifying only `model.safetensors.index.json` accepts a snapshot whose JSON
 /// downloaded but whose 8-10 GB of weights did not, which later fails deep
-/// inside the loader with a confusing error.
+/// inside the loader with a confusing error. So every shard the index names must
+/// exist and be non-empty, and when the index records `metadata.total_size` the
+/// shards on disk must add up to at least that much: each safetensors shard
+/// carries a small JSON header, so a complete set is always larger than the
+/// payload, while a truncated download is smaller.
 fn bad_shards(dir: &Path) -> Result<Vec<String>, String> {
     let index_path = dir.join("model.safetensors.index.json");
     let raw = fs::read_to_string(&index_path)
         .map_err(|e| format!("failed to read {}: {e}", index_path.display()))?;
     let index: serde_json::Value = serde_json::from_str(&raw)
         .map_err(|e| format!("invalid {}: {e}", index_path.display()))?;
-    let weight_map = index
-        .get("weight_map")
-        .and_then(serde_json::Value::as_object)
-        .ok_or_else(|| format!("{} has no weight_map object", index_path.display()))?;
+    let shards = shard_names(&index, &index_path)?;
 
-    let mut shards: Vec<&str> = weight_map
-        .values()
-        .filter_map(serde_json::Value::as_str)
-        .collect();
-    shards.sort_unstable();
-    shards.dedup();
-
-    let mut bad = Vec::new();
-    for shard in shards {
-        let present = fs::metadata(dir.join(shard)).is_ok_and(|m| m.len() > 0);
-        if !present {
-            bad.push(shard.to_owned());
+    let mut problems = Vec::new();
+    let mut on_disk = 0u64;
+    for shard in &shards {
+        match fs::metadata(dir.join(shard)) {
+            Ok(meta) if meta.len() > 0 => on_disk += meta.len(),
+            _ => problems.push(format!("{shard} is missing or empty")),
         }
     }
-    Ok(bad)
+    if !problems.is_empty() {
+        // A missing shard already explains a short total: one problem is enough.
+        return Ok(problems);
+    }
+
+    if let Some(total) = index
+        .get("metadata")
+        .and_then(|m| m.get("total_size"))
+        .and_then(serde_json::Value::as_u64)
+    {
+        if on_disk < total {
+            problems.push(format!(
+                "shards hold {on_disk} bytes but the index declares metadata.total_size = {total} (truncated download)"
+            ));
+        }
+    }
+    Ok(problems)
 }
 
 /// Check a downloaded snapshot against the preset's catalog hash, then check
@@ -588,12 +623,16 @@ fn verify_download(preset: &HfPreset, dir: &Path) -> Result<(), String> {
     }
 
     let bad = bad_shards(dir)?;
-    if !bad.is_empty() {
+    if let Some(first) = bad.first() {
+        let rest = bad.len() - 1;
         return Err(format!(
-            "downloaded {} is incomplete: {} weight shard(s) named by model.safetensors.index.json are missing or empty (first: {})",
+            "downloaded {} is incomplete: {first}{}",
             preset.slug,
-            bad.len(),
-            bad[0]
+            if rest == 0 {
+                String::new()
+            } else {
+                format!(" (and {rest} more weight-shard problem(s))")
+            }
         ));
     }
     Ok(())
@@ -606,20 +645,6 @@ pub struct ModelChoice {
     pub path: String,
     /// Soft vision-tower toggle state (`false` by default in v0.1).
     pub vision_enabled: bool,
-}
-
-/// Reject an empty catalog before the picker can index into it.
-///
-/// With zero entries the default choice (`1`) used to fall through to
-/// `available[0]` and panic; an empty catalog is a plain user error.
-fn ensure_catalog_non_empty(total: usize) -> Result<(), String> {
-    if total == 0 {
-        return Err(format!(
-            "no EXL3 models found in {} and no curated preset is pending download; pass <model> or set INKWELL_MODELS_DIR",
-            models_dir().display()
-        ));
-    }
-    Ok(())
 }
 
 /// Interactive selector used when `inkwell serve` or `inkwell chat` is invoked without `<model>`.
@@ -644,8 +669,9 @@ pub fn select_or_download_model() -> Result<ModelChoice, String> {
         ));
     }
 
+    // `EXL3_PRESETS` is a non-empty const, so `available` can never be empty and
+    // `total` is always at least one: there is no empty catalog to reject.
     let total = local.len() + available.len();
-    ensure_catalog_non_empty(total)?;
 
     // With nothing installed there is no default: defaulting to entry 1 would
     // silently start an 8-10 GB download on a bare Enter.
@@ -678,16 +704,15 @@ pub fn select_or_download_model() -> Result<ModelChoice, String> {
             continue;
         }
         let choice: usize = if s.is_empty() {
-            match default_idx {
-                Some(idx) => idx,
-                None => {
-                    println!(
-                        "{}Nothing is downloaded by default: type 1-{total} to pick a preset, 'v', or 'q'.{}",
-                        color(tty, YELLOW),
-                        color(tty, RESET)
-                    );
-                    continue;
-                }
+            if let Some(idx) = default_idx {
+                idx
+            } else {
+                println!(
+                    "{}Nothing is downloaded by default: type 1-{total} to pick a preset, 'v', or 'q'.{}",
+                    color(tty, YELLOW),
+                    color(tty, RESET)
+                );
+                continue;
             }
         } else {
             match s.parse() {
@@ -719,8 +744,19 @@ pub fn select_or_download_model() -> Result<ModelChoice, String> {
 
 #[cfg(test)]
 mod tests {
-    use super::{ensure_catalog_non_empty, sha256_file, sha256_hex};
+    use super::{sha256_file, sha256_hex};
     use std::path::PathBuf;
+
+    /// Fresh, test-local scratch directory (removed by each caller when done).
+    fn tmp(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "inkwell-models-{tag}-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        dir
+    }
 
     /// NIST FIPS 180-4 example vectors plus the padding boundaries that a
     /// hand-rolled SHA-256 gets wrong.
@@ -781,13 +817,6 @@ mod tests {
     }
 
     #[test]
-    fn empty_catalog_is_an_error_not_a_panic() {
-        let err = ensure_catalog_non_empty(0).expect_err("empty catalog must be rejected");
-        assert!(err.contains("no EXL3 models found"), "unexpected: {err}");
-        assert!(ensure_catalog_non_empty(1).is_ok());
-    }
-
-    #[test]
     fn transient_download_directories_are_not_models() {
         assert!(super::is_transient_name(
             "inkling-2-mini-exl3-2.26bpw.partial.4242"
@@ -796,6 +825,8 @@ mod tests {
             "inkling-2-mini-exl3-2.26bpw.old.4242"
         ));
         assert!(!super::is_transient_name("inkling-2-mini-exl3-2.26bpw"));
+        assert!(!super::is_transient_name("partial-notes"));
+        assert!(!super::is_transient_name("old"));
     }
 
     #[test]
@@ -894,6 +925,183 @@ mod tests {
         let dir = snapshot_dir("noweightmap", index, &[]);
         let err = super::bad_shards(&dir).expect_err("no weight_map must be an error");
         assert!(err.contains("no weight_map"), "unexpected: {err}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn bad_shards_detects_truncated_shards_against_metadata_total_size() {
+        // The index promises 100 bytes of weights; each shard adds a JSON header,
+        // so a complete set is larger than that and a truncated one is smaller.
+        let index = br#"{"metadata":{"total_size":100},"weight_map":{"a":"model-00001-of-00001.safetensors"}}"#;
+        let preset = preset_for_index(index);
+
+        let short = snapshot_dir(
+            "truncated",
+            index,
+            &[("model-00001-of-00001.safetensors", b"short")],
+        );
+        let problems = super::bad_shards(&short).expect("the index parses");
+        assert_eq!(problems.len(), 1, "got: {problems:?}");
+        assert!(
+            problems[0].contains("truncated download"),
+            "got: {}",
+            problems[0]
+        );
+        assert!(
+            problems[0].contains("metadata.total_size = 100"),
+            "got: {}",
+            problems[0]
+        );
+        let err = super::verify_download(&preset, &short).expect_err("truncated shards must fail");
+        assert!(err.contains("incomplete"), "got: {err}");
+        assert!(err.contains("truncated download"), "got: {err}");
+        let _ = std::fs::remove_dir_all(&short);
+
+        // Exactly total_size bytes on disk is accepted (a complete shard is
+        // always a little larger, so `>=` is the right comparison).
+        let payload = vec![0u8; 100];
+        let complete = snapshot_dir(
+            "complete-size",
+            index,
+            &[("model-00001-of-00001.safetensors", payload.as_slice())],
+        );
+        assert!(
+            super::bad_shards(&complete)
+                .expect("the index parses")
+                .is_empty(),
+            "a complete shard set must pass"
+        );
+        super::verify_download(&preset, &complete).expect("complete snapshot must verify");
+        let _ = std::fs::remove_dir_all(&complete);
+
+        // Without metadata.total_size the size check is skipped, not assumed.
+        let no_total = br#"{"weight_map":{"a":"model-00001-of-00001.safetensors"}}"#;
+        let dir = snapshot_dir("no-total", no_total, &[("model-00001-of-00001.safetensors", b"x")]);
+        assert_eq!(
+            super::bad_shards(&dir).expect("the index parses"),
+            Vec::<String>::new()
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn is_exl3_dir_requires_the_safetensors_index() {
+        let dir = tmp("exl3");
+        std::fs::create_dir_all(&dir).expect("create dir");
+        assert!(!super::is_exl3_dir(&dir), "an empty directory is not a model");
+        std::fs::write(dir.join("model.safetensors"), b"weights").expect("write shard");
+        assert!(
+            !super::is_exl3_dir(&dir),
+            "a shard without the index is not a model"
+        );
+        std::fs::write(dir.join("model.safetensors.index.json"), b"{}").expect("write index");
+        assert!(super::is_exl3_dir(&dir), "index + shard is a model");
+        assert!(
+            !super::is_exl3_dir(&dir.join("model.safetensors.index.json")),
+            "a plain file is not a model directory"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn safetensors_size_sums_only_real_shard_files() {
+        let dir = tmp("size");
+        std::fs::create_dir_all(&dir).expect("create dir");
+        std::fs::write(dir.join("model-00001.safetensors"), vec![0u8; 10]).expect("write shard");
+        std::fs::write(dir.join("model-00002.safetensors"), vec![0u8; 32]).expect("write shard");
+        std::fs::write(dir.join("model.safetensors.index.json"), b"{}").expect("write index");
+        std::fs::write(dir.join("notes.bin"), vec![0u8; 7]).expect("write unrelated file");
+        assert_eq!(super::safetensors_size(&dir), 42);
+
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(
+                dir.join("model-00001.safetensors"),
+                dir.join("linked.safetensors"),
+            )
+            .expect("create symlink");
+            assert_eq!(
+                super::safetensors_size(&dir),
+                42,
+                "a symlinked shard must not be counted twice"
+            );
+        }
+
+        assert_eq!(
+            super::safetensors_size(&dir.join("missing")),
+            0,
+            "a missing directory is empty, not an error"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn vision_flag_accepts_the_same_truthy_spellings_as_dev() {
+        use super::VisionTower;
+        for on in ["1", "true", "TRUE", "Yes", "on", " ON "] {
+            assert_eq!(
+                VisionTower::from_value(Some(on)),
+                VisionTower::On,
+                "{on:?} must enable vision"
+            );
+        }
+        for off in ["0", "false", "No", "off", "", "  ", "garbage"] {
+            assert_eq!(
+                VisionTower::from_value(Some(off)),
+                VisionTower::Off,
+                "{off:?} must leave vision off"
+            );
+        }
+        assert_eq!(VisionTower::from_value(None), VisionTower::Off);
+    }
+
+    #[test]
+    fn install_staged_replaces_the_previous_snapshot() {
+        let dir = tmp("install");
+        let dest = dir.join("model");
+        let staging = dir.join("model.partial.1");
+        std::fs::create_dir_all(dest.join("nested")).expect("create previous install");
+        std::fs::write(dest.join("old.txt"), b"old").expect("write old file");
+        std::fs::create_dir_all(&staging).expect("create staging dir");
+        std::fs::write(staging.join("new.txt"), b"new").expect("write new file");
+
+        let installed = super::install_staged(&staging, &dest).expect("install staged snapshot");
+        assert_eq!(installed, dest);
+        assert!(dest.join("new.txt").is_file(), "the new snapshot must be in place");
+        assert!(
+            !dest.join("old.txt").exists(),
+            "the previous install must be gone"
+        );
+        assert!(!staging.exists(), "staging is renamed, not copied");
+        let leftovers: Vec<_> = std::fs::read_dir(&dir)
+            .expect("read scratch dir")
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .filter(|name| name.contains(".old."))
+            .collect();
+        assert!(
+            leftovers.is_empty(),
+            "the backup must be deleted after a successful install: {leftovers:?}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn install_staged_restores_the_previous_snapshot_when_the_rename_fails() {
+        let dir = tmp("install-fail");
+        let dest = dir.join("model");
+        std::fs::create_dir_all(&dest).expect("create previous install");
+        std::fs::write(dest.join("keep.txt"), b"keep").expect("write old file");
+
+        // A staging path that does not exist makes rename() fail *after* the
+        // previous install has been moved aside.
+        let missing = dir.join("model.partial.404");
+        let err = super::install_staged(&missing, &dest).expect_err("rename must fail");
+        assert!(err.contains("failed to install"), "got: {err}");
+        assert!(
+            dest.join("keep.txt").is_file(),
+            "the previous install must be restored, not lost: {err}"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

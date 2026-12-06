@@ -86,16 +86,9 @@ pub fn run_legacy(path: String, mut args: std::vec::IntoIter<String>) -> Result<
         Some("--decode-file") => decode_file(&g, &mut args),
         // deep ggml graphs (48 visits) overflow the default 8 MB stack in
         // ggml_build_forward_expand's recursive DFS — run on a big-stack thread
-        Some("--run") => run_on_big_stack(move || {
-            run_e2e(&g, &cfg, &path);
-            Ok(())
-        }),
+        Some("--run") => run_on_big_stack(move || run_e2e(&g, &cfg, &path)),
         Some("--types") => {
             print_types(&g);
-            Ok(())
-        }
-        Some("--spec") => {
-            bench_spec();
             Ok(())
         }
         Some("--graph") => {
@@ -317,7 +310,8 @@ fn bench_pager(g: &GgufFile, cfg: &InklingConfig) {
                     sel.push(if keep {
                         prev[l][k as usize]
                     } else {
-                        (rng() % 128) as u32
+                        // Uniform over the experts the config actually declares.
+                        (rng() % n_expert as u64) as u32
                     });
                 }
                 // draft-window prefetch: predict with prev_sel, 4 MiB budget
@@ -453,23 +447,6 @@ fn op_name(op: &inkwell_graph::Op) -> &'static str {
     }
 }
 
-/// Spec-decode projection: emitted tokens per weight read at varying
-/// acceptance, crossed with the pager's stream/token.
-fn bench_spec() {
-    const OVERLAP: f64 = 1.3;
-    println!(
-        "{:>14} {:>14} {:>14} {:>12}",
-        "draft k", "acc/round", "tok/read", "t/s proj"
-    );
-    // one weight read per round covers the whole draft (union of
-    // expert selections ~1.3x a single pass at 63% pager hit ~325 MiB)
-    for (k, acc) in [(4u32, 1.6f64), (4, 2.0), (8, 2.5), (8, 3.2), (8, 4.0)] {
-        let tok_per_read = acc + 1.0; // accepted + bonus token
-        let tps = tok_per_read * 10_000.0 / (325.0 * OVERLAP);
-        println!("{k:>14} {acc:>14.1} {tok_per_read:>14.1} {tps:>12.1}");
-    }
-}
-
 /// Read a file of little-endian `u32` token ids.
 fn read_ids_file(path: &std::ffi::OsStr) -> Result<Vec<u32>, String> {
     let shown = std::path::Path::new(path).display();
@@ -487,7 +464,11 @@ fn read_ids_file(path: &std::ffi::OsStr) -> Result<Vec<u32>, String> {
 }
 
 /// End-to-end decode: encode prompt tokens one at a time, then generate.
-fn run_e2e(gg: &GgufFile, cfg: &InklingConfig, path: &str) {
+///
+/// Returns `Err` for a prompt that cannot be loaded (unreadable ids file, empty
+/// prompt) so the process exits non-zero instead of reporting a clean run that
+/// generated nothing.
+fn run_e2e(gg: &GgufFile, cfg: &InklingConfig, path: &str) -> Result<(), String> {
     use inkwell_run::runner::Runner;
     use std::time::Instant;
     inkwell_run::prof::init();
@@ -510,13 +491,7 @@ fn run_e2e(gg: &GgufFile, cfg: &InklingConfig, path: &str) {
     eprintln!("runner loaded");
     // real prompt via our tokenizer (bit-identical to llama.cpp)
     let ids = if let Ok(path) = std::env::var("INKWELL_PROMPT_IDS") {
-        match read_ids_file(std::ffi::OsStr::new(&path)) {
-            Ok(ids) => ids,
-            Err(e) => {
-                eprintln!("{e}");
-                return;
-            }
-        }
+        read_ids_file(std::ffi::OsStr::new(&path))?
     } else {
         {
             let _g = inkwell_run::prof::guard("tokenizer");
@@ -527,8 +502,10 @@ fn run_e2e(gg: &GgufFile, cfg: &InklingConfig, path: &str) {
         }
     };
     if ids.is_empty() {
-        eprintln!("prompt is empty: set INKWELL_PROMPT, INKWELL_PROMPT_IDS, or pass a tokenizer model");
-        return;
+        return Err(
+            "prompt is empty: set INKWELL_PROMPT, INKWELL_PROMPT_IDS, or pass a tokenizer model"
+                .to_owned(),
+        );
     }
     // upstream adds no BOS for this model (add_bos=false)
     let t0 = Instant::now();
@@ -583,21 +560,16 @@ fn run_e2e(gg: &GgufFile, cfg: &InklingConfig, path: &str) {
     // INKWELL_FORCE_IDS=<u32le file>: teacher-force this generated-token sequence.
     // Row 0 is produced from the final prompt token; force[0] is then fed at row 1.
     let force_ids = match std::env::var_os("INKWELL_FORCE_IDS") {
-        Some(path) => match read_ids_file(&path) {
-            Ok(ids) => Some(ids),
-            Err(e) => {
-                eprintln!("{e}");
-                return;
-            }
-        },
+        Some(path) => Some(read_ids_file(&path)?),
         None => None,
     };
     if let Some(f) = &force_ids {
-        assert!(
-            f.len() >= n_gen,
-            "INKWELL_FORCE_IDS has {} tokens, need {n_gen}",
-            f.len()
-        );
+        if f.len() < n_gen {
+            return Err(format!(
+                "INKWELL_FORCE_IDS has {} tokens, need {n_gen}",
+                f.len()
+            ));
+        }
     }
     // INKWELL_VTEST8: after every serial step, replay the 8 tokens just
     // processed as one step_block (conv state snapshotted 8 steps back) and
@@ -627,10 +599,15 @@ fn run_e2e(gg: &GgufFile, cfg: &InklingConfig, path: &str) {
     // INKWELL_BTEST8: run one 8-token block at the current position and dump
     // its rows. Inputs are the final prompt token followed by force[0..7].
     if std::env::var_os("INKWELL_BTEST8").is_some() {
-        let f = force_ids
-            .as_ref()
-            .expect("INKWELL_BTEST8 needs INKWELL_FORCE_IDS");
-        assert!(f.len() >= 7, "INKWELL_BTEST8 needs at least 7 forced ids");
+        let Some(f) = force_ids.as_ref() else {
+            return Err("INKWELL_BTEST8 needs INKWELL_FORCE_IDS".to_owned());
+        };
+        if f.len() < 7 {
+            return Err(format!(
+                "INKWELL_BTEST8 needs at least 7 forced ids, got {}",
+                f.len()
+            ));
+        }
         let mut blk = [0u32; 8];
         blk[0] = id;
         blk[1..].copy_from_slice(&f[..7]);
@@ -647,7 +624,7 @@ fn run_e2e(gg: &GgufFile, cfg: &InklingConfig, path: &str) {
             }
         }
         eprintln!("BTEST8 base={pos} rows=8");
-        return;
+        return Ok(());
     }
     for g in 0..n_gen {
         if g == warm_gen {
@@ -807,11 +784,12 @@ fn run_e2e(gg: &GgufFile, cfg: &InklingConfig, path: &str) {
 
     if std::env::var("INKWELL_SPEC").as_deref() == Ok("mtp") {
         run_spec_mtp(&mut r, gg, &ids, &gen_ids, id, pos, path, max_ctx);
-        return;
+        return Ok(());
     }
     if let Ok(spec) = std::env::var("INKWELL_SPEC") {
         run_spec_ngram(&mut r, gg, &ids, &gen_ids, id, pos, &spec);
     }
+    Ok(())
 }
 
 /// `INKWELL_SPEC=mtp`: `DSpark` draft cycles over `step_block`.

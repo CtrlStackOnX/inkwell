@@ -62,29 +62,213 @@ fn check_message(current: &str, latest: &str) -> String {
     }
 }
 
-/// `update` performs exactly one action: asking for two at once is a usage error.
-fn exclusive_action(
-    check: bool,
-    rollback: bool,
-    refresh: bool,
-    version: bool,
-) -> Result<(), String> {
-    let chosen: Vec<&str> = [
-        check.then_some("--check"),
-        rollback.then_some("--rollback"),
-        refresh.then_some("--refresh-wrapper"),
-        version.then_some("--version"),
-    ]
-    .into_iter()
-    .flatten()
-    .collect();
-    if chosen.len() > 1 {
+/// What `inkwell update` was asked to do. Exactly one action per run.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum UpdateAction {
+    /// No action flag: download and install the newest release.
+    Install,
+    /// `--check`: report whether a newer release exists.
+    Check,
+    /// `--rollback`: switch back to the previously installed version.
+    Rollback,
+    /// `--refresh-wrapper`: rewrite the launcher for the active version.
+    RefreshWrapper,
+    /// `--version <tag>`: install one specific release tag.
+    InstallTag(String),
+}
+
+impl UpdateAction {
+    /// The flag a user typed for this action, for "mutually exclusive" errors.
+    const fn flag(&self) -> &'static str {
+        match self {
+            Self::Install => "the default install",
+            Self::Check => "--check",
+            Self::Rollback => "--rollback",
+            Self::RefreshWrapper => "--refresh-wrapper",
+            Self::InstallTag(_) => "--version",
+        }
+    }
+}
+
+/// Record `action`, refusing a second one: `update` performs exactly one action.
+fn exclusive_action(chosen: &mut Option<UpdateAction>, action: UpdateAction) -> Result<(), String> {
+    if let Some(previous) = chosen {
         return Err(format!(
-            "{} are mutually exclusive; pass at most one update action",
-            chosen.join(" and ")
+            "{} and {} are mutually exclusive; pass at most one update action",
+            previous.flag(),
+            action.flag()
         ));
     }
+    *chosen = Some(action);
     Ok(())
+}
+
+const UPDATE_HELP: &str = "\
+Usage: inkwell update [--check | --rollback | --refresh-wrapper | --version <tag>]\n\
+\n\
+Options:\n\
+  --check            Check for a newer release without installing\n\
+  --rollback         Switch back to the previously installed version\n\
+  --refresh-wrapper  Rewrite ~/.local/bin/inkwell for the active version\n\
+  --version <tag>    Install a specific release tag (e.g. v0.1.2)";
+
+/// Parse `update` arguments. `Ok(None)` means `--help` was printed.
+fn parse_update_args(
+    args: &mut std::vec::IntoIter<String>,
+) -> Result<Option<UpdateAction>, crate::CliError> {
+    let mut chosen: Option<UpdateAction> = None;
+    while let Some(arg) = args.next() {
+        let action = match arg.as_str() {
+            "--check" => UpdateAction::Check,
+            "--rollback" => UpdateAction::Rollback,
+            "--refresh-wrapper" => UpdateAction::RefreshWrapper,
+            "--version" => {
+                let raw = args
+                    .next()
+                    .ok_or_else(|| crate::CliError::usage("missing value for --version"))?;
+                // A tag never starts with '-': that is a swallowed flag, i.e. a
+                // missing value, not a release to install.
+                if raw.starts_with('-') {
+                    return Err(crate::CliError::usage(format!(
+                        "invalid value for --version: {raw}"
+                    )));
+                }
+                let tag = if raw.starts_with('v') {
+                    raw
+                } else {
+                    format!("v{raw}")
+                };
+                // A tag the user typed is a usage mistake (exit 2), not a
+                // runtime failure: reject it before any network access.
+                validate_tag(&tag).map_err(crate::CliError::usage)?;
+                UpdateAction::InstallTag(tag)
+            }
+            "-h" | "--help" => {
+                println!("{UPDATE_HELP}");
+                return Ok(None);
+            }
+            other => {
+                return Err(crate::CliError::usage(format!(
+                    "unknown option for update: {other}"
+                )));
+            }
+        };
+        exclusive_action(&mut chosen, action).map_err(crate::CliError::usage)?;
+    }
+    Ok(Some(chosen.unwrap_or(UpdateAction::Install)))
+}
+
+/// Entry point for `inkwell update [--check | --rollback | --refresh-wrapper | --version <tag>]`.
+pub fn run_update(mut args: std::vec::IntoIter<String>) -> Result<(), crate::CliError> {
+    let Some(action) = parse_update_args(&mut args)? else {
+        return Ok(());
+    };
+    let root = data_root()?;
+    match action {
+        UpdateAction::RefreshWrapper => {
+            let wrapper = write_wrapper(&root)?;
+            println!("Refreshed inkwell wrapper ({}).", wrapper.display());
+            Ok(())
+        }
+        UpdateAction::Rollback => rollback(&root).map_err(crate::CliError::runtime),
+        UpdateAction::Check => {
+            let tag = fetch_latest_tag()?;
+            validate_tag(&tag)?;
+            println!("{}", check_message(CURRENT_VERSION, &tag));
+            Ok(())
+        }
+        UpdateAction::Install => install_release(&root, None),
+        UpdateAction::InstallTag(tag) => install_release(&root, Some(tag)),
+    }
+}
+
+/// Install `tag`, or the newest release when `tag` is `None`.
+fn install_release(root: &Path, tag: Option<String>) -> Result<(), crate::CliError> {
+    let tag = if let Some(tag) = tag {
+        tag
+    } else {
+        // A hand-made remote tag still has to stay inside `versions/`.
+        let latest = fetch_latest_tag()?;
+        validate_tag(&latest)?;
+        latest
+    };
+    if tag == CURRENT_VERSION && root.join("versions").join(&tag).join("inkwell").is_file() {
+        println!("inkwell {CURRENT_VERSION} is already up to date.");
+        return Ok(());
+    }
+    let dest = fetch_and_activate(root, &tag)?;
+    println!("Updated inkwell to {tag} ({}).", dest.display());
+    Ok(())
+}
+
+/// Download and SHA-256 verify release `tag`, extract it into `versions/<tag>`,
+/// then point `current` and the wrapper at it. Returns the installed directory.
+fn fetch_and_activate(root: &Path, tag: &str) -> Result<PathBuf, crate::CliError> {
+    let asset = format!("inkwell-{tag}-{ASSET_SUFFIX}");
+    let base_url = format!("https://github.com/{REPO}/releases/download/{tag}");
+    // Pid-scoped inside StagingDir::create, so a concurrent run keeps its own.
+    let staging = StagingDir::create(&root.join("staging").join(tag))?;
+
+    let tarball = staging.path().join(&asset);
+    let sums = staging.path().join("SHA256SUMS");
+
+    println!("Downloading {asset}...");
+    download_file(&format!("{base_url}/{asset}"), &tarball, Progress::Show)?;
+    download_file(&format!("{base_url}/SHA256SUMS"), &sums, Progress::Quiet)?;
+
+    println!("Verifying SHA-256...");
+    verify_sha256(&tarball, &sums, &asset)?;
+
+    let versions = root.join("versions");
+    fs::create_dir_all(&versions)
+        .map_err(|e| format!("failed to create {}: {e}", versions.display()))?;
+    let dest = versions.join(tag);
+    let tmp_dest = versions.join(format!(".{tag}.tmp-{}", std::process::id()));
+    let backup_dest = versions.join(format!(".{tag}.old-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&tmp_dest);
+    let _ = fs::remove_dir_all(&backup_dest);
+    fs::create_dir_all(&tmp_dest)
+        .map_err(|e| format!("failed to create {}: {e}", tmp_dest.display()))?;
+
+    let status = Command::new("tar")
+        .args(["-xzf"])
+        .arg(&tarball)
+        .args(["-C"])
+        .arg(&tmp_dest)
+        .status()
+        .map_err(|e| format!("failed to run tar: {e}"))?;
+    if !status.success() {
+        let _ = fs::remove_dir_all(&tmp_dest);
+        return Err(crate::CliError::Runtime("failed to extract release archive".to_owned()));
+    }
+    if !tmp_dest.join("inkwell").is_file() {
+        let _ = fs::remove_dir_all(&tmp_dest);
+        return Err(crate::CliError::Runtime(
+            "invalid release archive: missing inkwell binary".to_owned(),
+        ));
+    }
+
+    // The verified bundle is complete before it appears at versions/<tag>.
+    // Keep any prior install in a backup until the replacement rename succeeds.
+    if dest.exists() {
+        fs::rename(&dest, &backup_dest)
+            .map_err(|e| format!("failed to move aside existing install: {e}"))?;
+    }
+    if let Err(e) = fs::rename(&tmp_dest, &dest) {
+        if backup_dest.exists() {
+            let _ = fs::rename(&backup_dest, &dest);
+        }
+        return Err(crate::CliError::Runtime(format!(
+            "failed to install verified release: {e}"
+        )));
+    }
+    let _ = fs::remove_dir_all(&backup_dest);
+
+    atomic_swap_current(root, &PathBuf::from("versions").join(tag))?;
+    refresh_wrapper(root)?;
+    drop(staging);
+    prune_old_versions(root, tag);
+    Ok(dest)
 }
 
 /// Number of a finished `curl` run, or a readable stand-in for a signal.
@@ -124,12 +308,26 @@ fn curl_failure(
     )
 }
 
+/// Append `separator` and the current pid to `base`.
+///
+/// Every temporary path the updater touches lives under `~/.local/share/inkwell`,
+/// which two concurrent `inkwell update` runs share. Pid-scoping keeps one run
+/// from deleting another run's in-flight tarball or half-written symlink.
+fn pid_scoped(base: &Path, separator: &str) -> PathBuf {
+    let mut name = base.as_os_str().to_os_string();
+    name.push(separator);
+    name.push(std::process::id().to_string());
+    PathBuf::from(name)
+}
+
 /// Staging directory that deletes itself on drop, so a failed download or a
 /// SHA-256 mismatch leaves no half-verified artifacts behind.
 struct StagingDir(PathBuf);
 
 impl StagingDir {
-    fn create(path: PathBuf) -> Result<Self, String> {
+    /// Create the pid-scoped staging directory under `base`.
+    fn create(base: &Path) -> Result<Self, String> {
+        let path = pid_scoped(base, "-");
         let _ = fs::remove_dir_all(&path);
         fs::create_dir_all(&path).map_err(|e| format!("failed to create staging dir: {e}"))?;
         Ok(Self(path))
@@ -202,9 +400,18 @@ fn fetch_latest_tag() -> Result<String, String> {
         .ok_or_else(|| "missing tag_name in GitHub release response".to_owned())
 }
 
-fn download_file(url: &str, dst: &Path, show_progress: bool) -> Result<(), String> {
+/// Whether `curl` draws its progress meter while downloading.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Progress {
+    /// Multi-GB bundle: the meter is the only feedback the user gets.
+    Show,
+    /// Small metadata file: a meter would be noise.
+    Quiet,
+}
+
+fn download_file(url: &str, dst: &Path, progress: Progress) -> Result<(), String> {
     let mut cmd = Command::new("curl");
-    if show_progress {
+    if progress == Progress::Show {
         cmd.arg("-fL#");
     } else {
         cmd.arg("-fsSL");
@@ -212,7 +419,7 @@ fn download_file(url: &str, dst: &Path, show_progress: bool) -> Result<(), Strin
     cmd.args(["--connect-timeout", "15", "--speed-limit", "1024", "--speed-time", "60", "-o"])
         .arg(dst)
         .arg(url);
-    if show_progress {
+    if progress == Progress::Show {
         // A multi-GB bundle needs its progress meter on the terminal, so stderr
         // stays inherited here; curl's own error is then already visible above.
         let status = cmd.status().map_err(|e| curl_spawn_error(&e))?;
@@ -260,13 +467,28 @@ fn verify_sha256(tarball: &Path, sums_path: &Path, asset_name: &str) -> Result<(
 }
 
 fn atomic_swap_current(root: &Path, target_rel: &Path) -> Result<(), String> {
-    let tmp_link = root.join(".current.tmp");
+    // Pid-scoped: a concurrent run must not remove or replace this link between
+    // the symlink() and the rename() below. Created next to `current` so the
+    // rename stays on one filesystem and is atomic.
+    let tmp_link = pid_scoped(&root.join(".current.tmp"), ".");
     let current = root.join("current");
     let _ = fs::remove_file(&tmp_link);
     #[cfg(unix)]
-    std::os::unix::fs::symlink(target_rel, &tmp_link)
-        .map_err(|e| format!("failed to create symlink: {e}"))?;
-    fs::rename(&tmp_link, &current).map_err(|e| format!("failed to swap current symlink: {e}"))?;
+    let swapped = std::os::unix::fs::symlink(target_rel, &tmp_link);
+    #[cfg(not(unix))]
+    let swapped: std::io::Result<()> = Err(std::io::Error::new(
+        std::io::ErrorKind::Unsupported,
+        "atomic symlink swap is only implemented on unix",
+    ));
+    if let Err(e) = swapped {
+        // A partial symlink must not survive to confuse the next run.
+        let _ = fs::remove_file(&tmp_link);
+        return Err(format!("failed to create symlink: {e}"));
+    }
+    if let Err(e) = fs::rename(&tmp_link, &current) {
+        let _ = fs::remove_file(&tmp_link);
+        return Err(format!("failed to swap current symlink: {e}"));
+    }
     Ok(())
 }
 
@@ -371,6 +593,41 @@ fn refresh_wrapper(root: &Path) -> Result<(), String> {
     refresh_wrapper_to(root, &wrapper)
 }
 
+/// Every version directory under `versions/`, newest first.
+///
+/// Shared by `--rollback` and prune so both agree on what counts as an
+/// installed version and on the mtime ordering.
+fn version_dirs(versions_dir: &Path) -> Result<Vec<(std::time::SystemTime, String)>, String> {
+    let entries = fs::read_dir(versions_dir)
+        .map_err(|e| format!("failed to read {}: {e}", versions_dir.display()))?;
+    let mut list: Vec<(std::time::SystemTime, String)> = Vec::new();
+    for entry in entries.flatten() {
+        if !entry.path().is_dir() {
+            continue;
+        }
+        let mtime = entry
+            .metadata()
+            .and_then(|m| m.modified())
+            .unwrap_or(std::time::UNIX_EPOCH);
+        list.push((mtime, entry.file_name().to_string_lossy().into_owned()));
+    }
+    list.sort_by_key(|(mtime, _)| std::cmp::Reverse(*mtime));
+    Ok(list)
+}
+
+/// Version `--rollback` switches to: the newest installed tag that is not the
+/// one `current` already points at.
+fn pick_rollback_target(
+    installed: &[(std::time::SystemTime, String)],
+    current: Option<&str>,
+) -> Option<String> {
+    installed
+        .iter()
+        .filter(|(_, name)| Some(name.as_str()) != current)
+        .max_by_key(|(mtime, _)| *mtime)
+        .map(|(_, name)| name.clone())
+}
+
 fn rollback(root: &Path) -> Result<(), String> {
     let versions_dir = root.join("versions");
     let current = root.join("current");
@@ -386,29 +643,15 @@ fn rollback(root: &Path) -> Result<(), String> {
         .ok()
         .and_then(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()));
 
-    let mut installed: Vec<(std::time::SystemTime, String)> = Vec::new();
-    let entries = fs::read_dir(&versions_dir)
-        .map_err(|e| format!("failed to read {}: {e}", versions_dir.display()))?;
-    for entry in entries.flatten() {
-        let p = entry.path();
-        if !p.is_dir() || !p.join("inkwell").is_file() {
-            continue;
-        }
-        let name = entry.file_name().to_string_lossy().into_owned();
-        if cur_name.as_deref() == Some(name.as_str()) {
-            continue;
-        }
-        let mtime = entry
-            .metadata()
-            .and_then(|m| m.modified())
-            .unwrap_or(std::time::UNIX_EPOCH);
-        installed.push((mtime, name));
-    }
-    installed.sort_by(|a, b| b.0.cmp(&a.0));
-    let Some((_, prev)) = installed.first() else {
+    let installed: Vec<(std::time::SystemTime, String)> = version_dirs(&versions_dir)?
+        .into_iter()
+        // A directory without the binary is a leftover, not a rollback target.
+        .filter(|(_, name)| versions_dir.join(name).join("inkwell").is_file())
+        .collect();
+    let Some(prev) = pick_rollback_target(&installed, cur_name.as_deref()) else {
         return Err("no previous version installed to roll back to".to_owned());
     };
-    atomic_swap_current(root, &PathBuf::from("versions").join(prev))?;
+    atomic_swap_current(root, &PathBuf::from("versions").join(&prev))?;
     refresh_wrapper(root)?;
     println!("Rolled back inkwell to {prev}.");
     Ok(())
@@ -416,22 +659,9 @@ fn rollback(root: &Path) -> Result<(), String> {
 
 fn prune_old_versions(root: &Path, keep_tag: &str) {
     let versions_dir = root.join("versions");
-    let Ok(entries) = fs::read_dir(&versions_dir) else {
+    let Ok(list) = version_dirs(&versions_dir) else {
         return;
     };
-    let mut list: Vec<(std::time::SystemTime, String)> = Vec::new();
-    for entry in entries.flatten() {
-        let p = entry.path();
-        if !p.is_dir() {
-            continue;
-        }
-        let name = entry.file_name().to_string_lossy().into_owned();
-        let mtime = entry
-            .metadata()
-            .and_then(|m| m.modified())
-            .unwrap_or(std::time::UNIX_EPOCH);
-        list.push((mtime, name));
-    }
     for name in versions_to_prune(&list, keep_tag) {
         let _ = fs::remove_dir_all(versions_dir.join(name));
     }
@@ -444,7 +674,7 @@ fn prune_old_versions(root: &Path, keep_tag: &str) {
 /// two others whenever `keep_tag` is not the newest on disk.
 fn versions_to_prune(list: &[(std::time::SystemTime, String)], keep_tag: &str) -> Vec<String> {
     let mut sorted: Vec<&(std::time::SystemTime, String)> = list.iter().collect();
-    sorted.sort_by(|a, b| b.0.cmp(&a.0));
+    sorted.sort_by_key(|(mtime, _)| std::cmp::Reverse(*mtime));
     let mut delete = Vec::new();
     let mut kept_previous = 0usize;
     for (_, name) in sorted {
@@ -460,154 +690,17 @@ fn versions_to_prune(list: &[(std::time::SystemTime, String)], keep_tag: &str) -
     delete
 }
 
-/// Entry point for `inkwell update [--check | --rollback | --refresh-wrapper | --version <tag>]`.
-pub fn run_update(mut args: std::vec::IntoIter<String>) -> Result<(), crate::CliError> {
-    let mut check_only = false;
-    let mut do_rollback = false;
-    let mut refresh_only = false;
-    let mut target_tag: Option<String> = None;
-
-    while let Some(arg) = args.next() {
-        match arg.as_str() {
-            "--check" => check_only = true,
-            "--rollback" => do_rollback = true,
-            "--refresh-wrapper" => refresh_only = true,
-            "--version" => {
-                let v = args
-                    .next()
-                    .ok_or_else(|| crate::CliError::usage("missing value for --version"))?;
-                target_tag = Some(if v.starts_with('v') {
-                    v
-                } else {
-                    format!("v{v}")
-                });
-            }
-            "-h" | "--help" => {
-                println!(
-                    "Usage: inkwell update [--check | --rollback | --refresh-wrapper | --version <tag>]\n\
-                     \n\
-                     Options:\n\
-                       --check            Check for a newer release without installing\n\
-                       --rollback         Switch back to the previously installed version\n\
-                       --refresh-wrapper  Rewrite ~/.local/bin/inkwell for the active version\n\
-                       --version <tag>    Install a specific release tag (e.g. v0.1.2)"
-                );
-                return Ok(());
-            }
-            other => {
-                return Err(crate::CliError::usage(format!(
-                    "unknown option for update: {other}"
-                )));
-            }
-        }
-    }
-
-    exclusive_action(check_only, do_rollback, refresh_only, target_tag.is_some())
-        .map_err(crate::CliError::usage)?;
-
-    let root = data_root()?;
-    if refresh_only {
-        let wrapper = write_wrapper(&root)?;
-        println!("Refreshed inkwell wrapper ({}).", wrapper.display());
-        return Ok(());
-    }
-    if do_rollback {
-        return rollback(&root).map_err(crate::CliError::runtime);
-    }
-
-    let tag = match target_tag {
-        Some(t) => t,
-        None => fetch_latest_tag()?,
-    };
-    validate_tag(&tag)?;
-
-    if check_only {
-        println!("{}", check_message(CURRENT_VERSION, &tag));
-        return Ok(());
-    }
-
-    if tag == CURRENT_VERSION && root.join("versions").join(&tag).join("inkwell").is_file() {
-        println!("inkwell {CURRENT_VERSION} is already up to date.");
-        return Ok(());
-    }
-
-    let asset = format!("inkwell-{tag}-{ASSET_SUFFIX}");
-    let base_url = format!("https://github.com/{REPO}/releases/download/{tag}");
-    let staging = StagingDir::create(root.join("staging").join(&tag))?;
-
-    let tarball = staging.path().join(&asset);
-    let sums = staging.path().join("SHA256SUMS");
-
-    println!("Downloading {asset}...");
-    download_file(&format!("{base_url}/{asset}"), &tarball, true)?;
-    download_file(&format!("{base_url}/SHA256SUMS"), &sums, false)?;
-
-    println!("Verifying SHA-256...");
-    verify_sha256(&tarball, &sums, &asset)?;
-
-    let versions = root.join("versions");
-    fs::create_dir_all(&versions)
-        .map_err(|e| format!("failed to create {}: {e}", versions.display()))?;
-    let dest = versions.join(&tag);
-    let tmp_dest = versions.join(format!(".{tag}.tmp-{}", std::process::id()));
-    let backup_dest = versions.join(format!(".{tag}.old-{}", std::process::id()));
-    let _ = fs::remove_dir_all(&tmp_dest);
-    let _ = fs::remove_dir_all(&backup_dest);
-    fs::create_dir_all(&tmp_dest)
-        .map_err(|e| format!("failed to create {}: {e}", tmp_dest.display()))?;
-
-    let status = Command::new("tar")
-        .args(["-xzf"])
-        .arg(&tarball)
-        .args(["-C"])
-        .arg(&tmp_dest)
-        .status()
-        .map_err(|e| format!("failed to run tar: {e}"))?;
-    if !status.success() {
-        let _ = fs::remove_dir_all(&tmp_dest);
-        return Err(crate::CliError::Runtime("failed to extract release archive".to_owned()));
-    }
-    if !tmp_dest.join("inkwell").is_file() {
-        let _ = fs::remove_dir_all(&tmp_dest);
-        return Err(crate::CliError::Runtime(
-            "invalid release archive: missing inkwell binary".to_owned(),
-        ));
-    }
-
-    // The verified bundle is complete before it appears at versions/<tag>.
-    // Keep any prior install in a backup until the replacement rename succeeds.
-    if dest.exists() {
-        fs::rename(&dest, &backup_dest)
-            .map_err(|e| format!("failed to move aside existing install: {e}"))?;
-    }
-    if let Err(e) = fs::rename(&tmp_dest, &dest) {
-        if backup_dest.exists() {
-            let _ = fs::rename(&backup_dest, &dest);
-        }
-        return Err(crate::CliError::Runtime(format!(
-            "failed to install verified release: {e}"
-        )));
-    }
-    let _ = fs::remove_dir_all(&backup_dest);
-
-    atomic_swap_current(&root, &PathBuf::from("versions").join(&tag))?;
-    refresh_wrapper(&root)?;
-    drop(staging);
-    prune_old_versions(&root, &tag);
-
-    println!("Updated inkwell to {tag} ({}).", dest.display());
-    Ok(())
-}
-
 #[cfg(test)]
 mod tests {
     use super::{
-        check_message, exclusive_action, parse_semver, refresh_wrapper_to, sh_quote, validate_tag,
-        verify_sha256, versions_to_prune, wrapper_script, StagingDir,
+        check_message, curl_failure, exclusive_action, exit_code_label, parse_semver, pid_scoped,
+        pick_rollback_target, refresh_wrapper_to, sh_quote, validate_tag, verify_sha256,
+        versions_to_prune, wrapper_script, StagingDir, UpdateAction,
     };
     use std::fs;
-    use std::path::PathBuf;
+    use std::path::{Path, PathBuf};
     use std::process::Command;
+    use std::time::{Duration, UNIX_EPOCH};
 
     #[test]
     fn semver_tags_compare_numerically() {
@@ -632,24 +725,48 @@ mod tests {
         assert!(msg.contains("v0.1.10"), "got: {msg}");
     }
 
+    /// Run `exclusive_action` over a sequence, as the argument parser does.
+    fn choose(actions: &[UpdateAction]) -> Result<Option<UpdateAction>, String> {
+        let mut chosen = None;
+        for action in actions {
+            exclusive_action(&mut chosen, action.clone())?;
+        }
+        Ok(chosen)
+    }
+
     #[test]
     fn update_actions_are_mutually_exclusive() {
-        assert!(exclusive_action(false, false, false, false).is_ok());
-        assert!(exclusive_action(true, false, false, false).is_ok());
-        assert!(exclusive_action(false, false, false, true).is_ok());
+        assert!(choose(&[]).expect("no action is valid").is_none());
+        assert_eq!(
+            choose(&[UpdateAction::Check]).expect("one action"),
+            Some(UpdateAction::Check)
+        );
+        assert_eq!(
+            choose(&[UpdateAction::InstallTag("v0.1.2".to_owned())]).expect("one action"),
+            Some(UpdateAction::InstallTag("v0.1.2".to_owned()))
+        );
 
-        let err = exclusive_action(true, true, false, false).expect_err("--check with --rollback");
+        let err = choose(&[UpdateAction::Check, UpdateAction::Rollback])
+            .expect_err("--check with --rollback");
         assert!(err.contains("mutually exclusive"), "got: {err}");
-        let err = exclusive_action(false, true, true, false)
+        let err = choose(&[UpdateAction::Rollback, UpdateAction::RefreshWrapper])
             .expect_err("--rollback with --refresh-wrapper");
         assert!(err.contains("--rollback and --refresh-wrapper"), "got: {err}");
-        let err = exclusive_action(true, false, false, true).expect_err("--check with --version");
+        let err = choose(&[
+            UpdateAction::Check,
+            UpdateAction::InstallTag("v0.1.2".to_owned()),
+        ])
+        .expect_err("--check with --version");
         assert!(err.contains("--check and --version"), "got: {err}");
+
+        // A rejected second action must leave the first one recorded.
+        let mut chosen = Some(UpdateAction::Check);
+        assert!(exclusive_action(&mut chosen, UpdateAction::Rollback).is_err());
+        assert_eq!(chosen, Some(UpdateAction::Check));
     }
 
     #[test]
     fn prune_keeps_current_plus_one_previous_version() {
-        use std::time::{Duration, UNIX_EPOCH};
         let at = |secs: u64| UNIX_EPOCH + Duration::from_secs(secs);
         let list = vec![
             (at(4), "v4".to_owned()),
@@ -667,7 +784,7 @@ mod tests {
 
         // Nothing else installed: nothing to delete.
         let single = vec![(at(1), "v1".to_owned())];
-        assert!(versions_to_prune(&single, "v1").is_empty());
+        assert_eq!(versions_to_prune(&single, "v1"), Vec::<String>::new());
     }
 
     #[test]
@@ -727,14 +844,146 @@ mod tests {
             "inkwell-staging-test-{}",
             std::process::id()
         ));
-        let path = base.join("v0.0.1");
-        {
-            let staging = StagingDir::create(path.clone()).expect("create staging dir");
+        let path = {
+            let staging = StagingDir::create(&base.join("v0.0.1")).expect("create staging dir");
+            let path = staging.path().to_path_buf();
             assert!(path.is_dir());
-            fs::write(staging.path().join("SHA256SUMS"), b"x").expect("write staging file");
-        }
+            fs::write(path.join("SHA256SUMS"), b"x").expect("write staging file");
+            path
+        };
         assert!(!path.exists(), "staging dir must be removed on drop");
         let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn temp_paths_are_pid_scoped() {
+        let pid = std::process::id().to_string();
+        let base = PathBuf::from("/data");
+        assert_eq!(
+            pid_scoped(&base.join(".current.tmp"), "."),
+            PathBuf::from(format!("/data/.current.tmp.{pid}")),
+            "the swap link must carry the pid"
+        );
+        assert_eq!(
+            pid_scoped(&base.join("staging").join("v0.1.2"), "-"),
+            PathBuf::from(format!("/data/staging/v0.1.2-{pid}")),
+            "the staging dir must carry the pid"
+        );
+
+        let tmp = std::env::temp_dir().join(format!("inkwell-pid-test-{}", std::process::id()));
+        let tag_dir = tmp.join("staging").join("v0.1.2");
+        let staging = StagingDir::create(&tag_dir).expect("create staging dir");
+        assert_eq!(
+            staging.path(),
+            tag_dir.with_file_name(format!("v0.1.2-{pid}"))
+        );
+        drop(staging);
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn atomic_swap_current_points_at_the_target_and_leaves_no_temp_link() {
+        let base = std::env::temp_dir().join(format!("inkwell-swap-test-{}", std::process::id()));
+        let root = base.join("data");
+        fs::create_dir_all(root.join("versions").join("v0.1.2")).expect("create version dir");
+
+        super::atomic_swap_current(&root, Path::new("versions/v0.1.2")).expect("swap current");
+        assert_eq!(
+            fs::read_link(root.join("current")).expect("read current link"),
+            PathBuf::from("versions/v0.1.2")
+        );
+        assert!(
+            !pid_scoped(&root.join(".current.tmp"), ".").exists(),
+            "the pid-scoped temp link must not survive the swap"
+        );
+
+        // A `current` that cannot be replaced makes rename() fail: the temp link
+        // must still be cleaned up instead of being left as an orphan.
+        fs::remove_file(root.join("current")).expect("remove current link");
+        fs::create_dir_all(root.join("current").join("busy")).expect("create blocking current dir");
+        let err = super::atomic_swap_current(&root, Path::new("versions/v0.1.2"))
+            .expect_err("swapping onto a non-empty directory must fail");
+        assert!(err.contains("failed to swap current symlink"), "got: {err}");
+        assert!(
+            !pid_scoped(&root.join(".current.tmp"), ".").exists(),
+            "a failed swap must not leave a temp symlink behind"
+        );
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn rollback_target_is_the_newest_version_that_is_not_current() {
+        let at = |secs: u64| UNIX_EPOCH + Duration::from_secs(secs);
+        let list = vec![
+            (at(2), "v0.1.2".to_owned()),
+            (at(4), "v0.1.4".to_owned()),
+            (at(3), "v0.1.3".to_owned()),
+            (at(1), "v0.1.1".to_owned()),
+        ];
+        // Newest first regardless of the order the directory listing produced.
+        assert_eq!(
+            pick_rollback_target(&list, Some("v0.1.4")),
+            Some("v0.1.3".to_owned())
+        );
+        // The current version is never its own rollback target.
+        assert_eq!(
+            pick_rollback_target(&list, Some("v0.1.3")),
+            Some("v0.1.4".to_owned())
+        );
+        // Without a readable `current` the newest install wins.
+        assert_eq!(
+            pick_rollback_target(&list, None),
+            Some("v0.1.4".to_owned())
+        );
+
+        // Only the current version on disk: nothing to roll back to.
+        let single = vec![(at(1), "v0.1.2".to_owned())];
+        assert_eq!(pick_rollback_target(&single, Some("v0.1.2")), None);
+        assert_eq!(pick_rollback_target(&[], None), None);
+    }
+
+    /// A finished `curl` run with `code` as its exit status.
+    fn exit_status(code: i32) -> std::process::ExitStatus {
+        Command::new("sh")
+            .arg("-c")
+            .arg(format!("exit {code}"))
+            .status()
+            .expect("run sh to build an exit status")
+    }
+
+    #[test]
+    fn exit_code_label_reports_the_status_number() {
+        assert_eq!(exit_code_label(exit_status(0)), "0");
+        assert_eq!(exit_code_label(exit_status(22)), "22");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn exit_code_label_names_a_signal_death() {
+        use std::os::unix::process::ExitStatusExt;
+        let status = std::process::ExitStatus::from_raw(9);
+        assert_eq!(exit_code_label(status), "killed by signal");
+    }
+
+    #[test]
+    fn curl_failure_names_the_step_url_status_and_stderr() {
+        let msg = curl_failure(
+            "download",
+            "https://example.invalid/inkwell.tar.gz",
+            exit_status(22),
+            "curl: (22) The requested URL returned error: 404\n",
+        );
+        assert!(msg.starts_with("download failed for https://example.invalid/"), "got: {msg}");
+        assert!(msg.contains("curl exit status 22"), "got: {msg}");
+        assert!(msg.ends_with(": curl: (22) The requested URL returned error: 404"), "got: {msg}");
+
+        // Silent stderr must not leave a dangling ": " in the message.
+        let quiet = curl_failure("latest release query", "https://example.invalid", exit_status(6), "  \n");
+        assert_eq!(
+            quiet,
+            "latest release query failed for https://example.invalid (curl exit status 6)"
+        );
     }
 
     #[test]
