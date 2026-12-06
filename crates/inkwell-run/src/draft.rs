@@ -117,10 +117,15 @@ unsafe fn dev_dump_ptr(p: *const f32, n: usize, path: &str) {
     std::fs::write(path, f32_as_bytes(&v)).unwrap();
 }
 
+/// bf16 bytes -> f32 host vector, using the one shared (AVX2-dispatched)
+/// widening in [`crate::runner`] so the drafter and the target agree bit for bit.
 fn bf16_to_f32(src: &[u8], dst: &mut [f32]) {
-    for (i, d) in dst.iter_mut().enumerate() {
-        *d = f32::from_bits((u16::from_le_bytes([src[2 * i], src[2 * i + 1]]) as u32) << 16);
-    }
+    // SAFETY: every f32 bit pattern is a valid f32, `dst` is writable for
+    // `dst.len() * 4` bytes, and the widening writes exactly that many.
+    let out = unsafe {
+        std::slice::from_raw_parts_mut(dst.as_mut_ptr().cast::<u8>(), dst.len() * std::mem::size_of::<f32>())
+    };
+    crate::runner::bf16_to_f32_into(src, out);
 }
 
 /// load a bf16 weight vector, upconvert to f32, upload.
@@ -174,11 +179,17 @@ pub struct Mtp {
     pub dz: Vec<Vec<f32>>,
     posd: inkwell_cuda::DevBuf,
     x0: inkwell_cuda::DevBuf,
-    // host-side target embedding table + norm (mmap'd repo, 'static)
+    // host-side target embedding table + norm (mmap'd repo, owned by `_mrepo`)
     embd: *const u8,
     embd_stride: usize,
+    /// rows of the `model.llm.embed.weight` table `embd` points into.
+    embd_rows: usize,
     embed_norm: Vec<f32>,
-    _repo: &'static inkwell_st::StRepo,
+    /// owners of the mmaps `embd`/the EXL3 payloads point at. Declared after
+    /// the pointers but before nothing else uses them: a raw pointer has no
+    /// drop glue, so `embd` stays valid for the whole `Mtp` lifetime.
+    _repo: inkwell_st::StRepo,
+    _mrepo: inkwell_st::StRepo,
     feats: *const f32,
     /// first ctx position ever written (rows below are zeros — mask them out).
     lo: i64,
@@ -195,15 +206,15 @@ impl Mtp {
     #[allow(clippy::too_many_arguments, clippy::cast_possible_truncation)]
     pub fn new(model_dir: &str, un_desc: (*const c_void, *const c_void, *const c_void, usize, usize, usize, bool, *mut f32),
                feats: *const f32, maxctx: usize) -> Self {
-        let repo: &'static inkwell_st::StRepo = Box::leak(Box::new(
-            inkwell_st::StRepo::open(std::path::Path::new(model_dir).join("mtp.safetensors"))
-                .expect("mtp.safetensors")));
-        // target model repo (leaked): embed table + embed_norm for the anchor row
-        let mrepo: &'static inkwell_st::StRepo = Box::leak(Box::new(
-            inkwell_st::StRepo::open(model_dir).expect("model repo")));
+        let repo_owned = inkwell_st::StRepo::open(std::path::Path::new(model_dir).join("mtp.safetensors"))
+            .expect("mtp.safetensors");
+        // target model repo: embed table + embed_norm for the anchor row
+        let mrepo_owned = inkwell_st::StRepo::open(model_dir).expect("model repo");
+        let (repo, mrepo) = (&repo_owned, &mrepo_owned);
         let et = mrepo.tensor("model.llm.embed.weight").expect("embed.weight");
         let embd = mrepo.data("model.llm.embed.weight").unwrap().as_ptr();
         let embd_row_bytes = et.nbytes() as usize / et.shape[0] as usize;
+        let embd_rows = et.shape[0] as usize;
         let en = mrepo.data("model.llm.embed_norm.weight").unwrap();
         let mut embed_norm = vec![0f32; 2304];
         bf16_to_f32(en, &mut embed_norm);
@@ -287,8 +298,10 @@ impl Mtp {
             x0: inkwell_cuda::DevBuf::new(H),
             embd,
             embd_stride: embd_row_bytes,
+            embd_rows,
             embed_norm,
-            _repo: repo,
+            _repo: repo_owned,
+            _mrepo: mrepo_owned,
             feats,
             lo: -1,
             maxctx: maxctx as i64,
@@ -365,10 +378,17 @@ impl Mtp {
     /// `frow` = feats row of the anchor (its index in the last verify block).
     /// `kp` receives the adaptive verify length (1 + kd drafts that clear the
     /// confidence cumprod threshold, reference draft.py semantics).
+    ///
+    /// # Panics
+    /// When `anchor` is outside the embedding table.
     pub fn propose(&mut self, c: i64, anchor: u32, frow: usize, kp: &mut usize) -> [u32; NB] {
         unsafe {
             // x[0] = rms(embd[anchor]) * embed_norm (host) ; rows 1..7 = mask_embed
             let mut e = vec![0f32; H];
+            // A bogus anchor (corrupt token id, sampler bug) must not read past
+            // the mmap'd embedding table.
+            assert!((anchor as usize) < self.embd_rows,
+                "draft anchor {anchor} outside the {}-row embedding table", self.embd_rows);
             let row = std::slice::from_raw_parts(self.embd.add(anchor as usize * self.embd_stride), H * 2);
             bf16_to_f32(row, &mut e);
             let ss: f32 = e.iter().map(|v| v * v).sum::<f32>() / H as f32;

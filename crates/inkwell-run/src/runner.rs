@@ -43,6 +43,106 @@ macro_rules! vlog {
     };
 }
 
+/// Cache a boolean env switch so hot paths never call `getenv` again.
+fn env_flag(cell: &'static std::sync::OnceLock<bool>, name: &'static str) -> bool {
+    *cell.get_or_init(|| std::env::var_os(name).is_some())
+}
+
+/// `env_flag!(CELL, "NAME")` — one process-lifetime `OnceLock` per call site.
+macro_rules! env_flag {
+    ($cell:ident, $name:literal) => {{
+        static $cell: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        env_flag(&$cell, $name)
+    }};
+}
+
+/// Graph-build userdata allocations, freed when the graph that points at them
+/// is dropped.
+///
+/// A `GGML_OP_CUSTOM` callback receives `userdata` as a raw pointer, so the
+/// argument struct has to outlive the graph build. It must also stay put while
+/// the graph is replayed: `RefCell<Vec<Box<_>>>` gives stable heap addresses
+/// that survive the vector reallocating.
+#[derive(Default)]
+struct UserDataArena(std::cell::RefCell<Vec<Box<dyn std::any::Any>>>);
+
+impl std::fmt::Debug for UserDataArena {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "UserDataArena({})", self.0.borrow().len())
+    }
+}
+
+impl UserDataArena {
+    /// Box `v`, remember it, and hand back its address for the custom op.
+    fn keep<T: 'static>(&self, v: T) -> *mut T {
+        let b = Box::new(v);
+        let p = (&*b as *const T).cast_mut();
+        self.0.borrow_mut().push(b);
+        p
+    }
+
+    /// Drop every kept argument (only valid once no graph references them).
+    fn clear(&self) {
+        self.0.borrow_mut().clear();
+    }
+
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        self.0.borrow().len()
+    }
+}
+
+/// Identity of the zeroed `direct_relbias` mask inputs: both device pointers
+/// *and* both byte lengths. The pointer alone is not enough — a rebuild at a
+/// larger `max_ctx` can reuse the address for a longer mask, which then needs
+/// zeroing again.
+type RelbiasMaskKey = (usize, usize, usize, usize);
+
+fn relbias_mask_key(full: (usize, usize), swa: (usize, usize)) -> RelbiasMaskKey {
+    (full.0, swa.0, full.1, swa.1)
+}
+
+/// Pinned `in_pin` mirror bytes needed to hold one step's packed input block
+/// (`StepCache::in_span`) at `max_ctx`.
+///
+/// `rel_pos_full` is 4 B/token and `mask_full` 4 B/token; the sliding-window
+/// copies of both never exceed `max_ctx` tokens. The embedding row and one
+/// 256 B alignment pad per input are the only fixed terms. Rounded up to whole
+/// MiB so a ragged `max_ctx` cannot land a byte short.
+fn in_pin_bytes_for_ctx(max_ctx: usize) -> usize {
+    const MIB: usize = 1 << 20;
+    // embedding row (2304 f32) + 12 inputs x 256 B alignment padding
+    const FIXED: usize = 2304 * 4 + 12 * 256;
+    let span = 16 * max_ctx + FIXED + 8;
+    span.div_ceil(MIB) * MIB
+}
+
+/// `INKWELL_DUMP` / `INKWELL_DUMP_IDS`: read once, so the per-layer
+/// `format!` at the dump call sites can be skipped entirely when off.
+fn dump_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        std::env::var_os("INKWELL_DUMP").is_some() || std::env::var_os("INKWELL_DUMP_IDS").is_some()
+    })
+}
+
+/// `INKWELL_ATTN_DUMP_DIR` presence, read once.
+fn attn_dump_on() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    env_flag(&ENABLED, "INKWELL_ATTN_DUMP_DIR")
+}
+
+/// `INKWELL_SR_DUMP_DIR` config: `(dir, layer, pos)`, read once.
+fn sr_dump_cfg() -> Option<&'static (std::ffi::OsString, usize, i64)> {
+    static CFG: std::sync::OnceLock<Option<(std::ffi::OsString, usize, i64)>> = std::sync::OnceLock::new();
+    CFG.get_or_init(|| {
+        let dir = std::env::var_os("INKWELL_SR_DUMP_DIR")?;
+        let want_l = std::env::var("INKWELL_SR_DUMP_LAYER").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(5);
+        let want_pos = std::env::var("INKWELL_SR_DUMP_POS").ok().and_then(|v| v.parse::<i64>().ok()).unwrap_or(64);
+        Some((dir, want_l, want_pos))
+    }).as_ref()
+}
+
 const F32: i32 = 0;
 const F16: i32 = 1;
 const I32: i32 = 26;
@@ -289,10 +389,14 @@ pub struct Runner {
     /// pooled userdata for fused conv-step custom ops (stable addresses)
     conv_args: std::cell::UnsafeCell<Vec<Box<ConvStepArgs>>>,
     conv_arg_idx: std::cell::Cell<usize>,
+    /// userdata of the live step graph's custom ops; cleared on every rebuild
+    userdata: UserDataArena,
     /// persistent ggml context (graph nodes), reset per step
     cur_ctx: Ptr,
-    /// per-step cache of mix()'s block-stack prefix concat, keyed by block ptrs
-    mix_prefix: std::cell::UnsafeCell<Option<(usize, Ptr)>>,
+    /// per-step cache of mix()'s block-stack prefix concat. The key is the
+    /// exact list of block pointers, not a hash: a collision would silently
+    /// reuse another stack's concat.
+    mix_prefix: std::cell::UnsafeCell<Option<(Vec<usize>, Ptr)>>,
     dump_list: std::cell::UnsafeCell<Vec<(String, Ptr)>>,
     /// persistent device buffer for step inputs (ids/pos/onehot/sink)
     in_buf: Option<Buf>,
@@ -346,8 +450,8 @@ pub struct Runner {
     swa_legacy_min: bool,
     visits: Vec<(usize /*layer*/, usize /*slot*/)>,
     /// device ptrs of the `mask_full`/`mask_swa` inputs already zeroed for the
-    /// `direct_relbias` fast path (`(0, 0)` = nothing zeroed).
-    relbias_zeroed: std::cell::Cell<(usize, usize)>,
+    /// `direct_relbias` fast path (see [`RelbiasMaskKey`]; all-zero = nothing).
+    relbias_zeroed: std::cell::Cell<RelbiasMaskKey>,
     /// built step graph kept alive across tokens while padded n_kv shapes are
     /// stable (rebuild on each 64-token boundary). `None` after `step_block`.
     step_gcache: Option<StepCache>,
@@ -513,7 +617,8 @@ pub struct Exl3Blk {
 }
 
 impl Exl3Blk {
-    /// Allocate the 8-row scratch on first use (the serial decode path never uses it).
+    /// Allocate the 8-row scratch. Called eagerly by `load_st`; idempotent, so
+    /// the graph-build call sites may keep calling it.
     fn ensure_scratch(&self) {
         self.scratch.get_or_init(|| inkwell_cuda::DevBuf::new(self.scratch_len));
     }
@@ -526,7 +631,8 @@ unsafe extern "C" fn exl3_ntok_cb(dst: *mut std::ffi::c_void, _ith: i32, _nth: i
     let x = unsafe { inkwell_ggml::ink_tensor_src(dst, 0) };
     let x_dev = unsafe { inkwell_ggml::ink_tensor_data(x) } as *const f32;
     let y = unsafe { inkwell_ggml::ink_tensor_data(dst) } as *mut f32;
-    let scratch = w.scratch.get_or_init(|| inkwell_cuda::DevBuf::new(w.scratch_len));
+    // Never lazily allocate here: this callback runs inside graph capture.
+    let scratch = w.scratch.get().expect("Exl3Blk scratch is allocated eagerly by load_st");
     unsafe {
         inkwell_cuda::exl3_gemv_ntok_async(w.trel, w.suh, w.svh,
             x_dev, y, w.k, w.n, w.ka, w.halfk, scratch.dev_ptr().cast());
@@ -1086,15 +1192,24 @@ fn bf16_t(d: &[u8], shape: &[u64]) -> Vec<u8> {
     out
 }
 
+/// bf16 bytes -> f32 bytes, into a caller-owned buffer (`out.len() >= 2 * d.len()`).
+///
+/// The single widening implementation: `runner` uploads bytes and `draft`
+/// reinterprets its f32 slice, so both sides widen identically.
+pub(crate) fn bf16_to_f32_into(d: &[u8], out: &mut [u8]) {
+    assert!(out.len() >= d.len() * 2, "f32 output buffer smaller than 2x the bf16 input");
+    #[cfg(target_arch = "x86_64")]
+    if std::arch::is_x86_feature_detected!("avx2") {
+        unsafe { bf16_to_f32_avx2(d, out) };
+        return;
+    }
+    bf16_to_f32_scalar(d, out);
+}
+
 /// bf16 bytes -> f32 bytes.
 fn bf16_to_f32(d: &[u8]) -> Vec<u8> {
     let mut out = vec![0u8; d.len() * 2];
-    #[cfg(target_arch = "x86_64")]
-    if std::arch::is_x86_feature_detected!("avx2") {
-        unsafe { bf16_to_f32_avx2(d, &mut out) };
-        return out;
-    }
-    bf16_to_f32_scalar(d, &mut out);
+    bf16_to_f32_into(d, &mut out);
     out
 }
 
@@ -1704,11 +1819,14 @@ impl Runner {
         let swa = i64::from(cfg.swa);
         let KvArenas { visits, k_arena, v_arena, conv_state, kvq, kv_bytes: _ } =
             build_kv_arenas(&rt, buft_dev, cfg, max_ctx, KvElem::F32, swa_oracle);
+        // Last lazy device buffers: allocate them now, never inside capture.
+        crate::moe::warmup_staging();
 
         Self {
             sched_cpu: Some((sched, cpu)),
             conv_args: std::cell::UnsafeCell::new(Vec::new()),
             conv_arg_idx: std::cell::Cell::new(0),
+            userdata: UserDataArena::default(),
             cur_ctx: Ptr(std::ptr::null_mut()),
             mix_prefix: std::cell::UnsafeCell::new(None),
             dump_list: std::cell::UnsafeCell::new(Vec::new()),
@@ -1719,7 +1837,7 @@ impl Runner {
             embd_src, embd_rows: GGUF_EMBD_ROWS, embd_dev, embd_row, tok_norm, output, output_norm, output_res_query,
             msg_query_packed: Ptr(std::ptr::null_mut()), out_head,
             k_arena, v_arena, conv_state, kvq, conv_snap: Vec::new(), block_feats: None, feat_ud: std::cell::RefCell::new(Vec::new()), feat_ops: std::cell::RefCell::new(Vec::new()), max_ctx, swa, swa_oracle, swa_legacy_min, visits,
-            relbias_zeroed: std::cell::Cell::new((0, 0)), step_gcache: None, sid: None,
+            relbias_zeroed: std::cell::Cell::new((0, 0, 0, 0)), step_gcache: None, sid: None,
         }
     }
 
@@ -2373,10 +2491,10 @@ impl Runner {
                 scratch_len: 8 * e.k + 64 * e.n,
                 scratch: std::sync::OnceLock::new(),
             });
-            // INKWELL_NO_LAZY_BLKSCRATCH=1 restores eager allocation at load.
-            if std::env::var_os("INKWELL_NO_LAZY_BLKSCRATCH").is_some() {
-                b.ensure_scratch();
-            }
+            // Eager, always: a first-use cudaMalloc inside CUDA-graph capture
+            // would invalidate the capture (the batched GEMV runs in the
+            // verify block graph).
+            b.ensure_scratch();
             b
         }).collect();
 
@@ -2719,10 +2837,13 @@ impl Runner {
         if embd_dev.is_null() && std::env::var_os("INKWELL_NO_EMBED_WARM").is_none() {
             warm_file_pages(embd_src.0, embd_bytes.len());
         }
+        // Last lazy device buffers: allocate them now, never inside capture.
+        crate::moe::warmup_staging();
         Self {
             sched_cpu: Some((sched, cpu)),
             conv_args: std::cell::UnsafeCell::new(Vec::new()),
             conv_arg_idx: std::cell::Cell::new(0),
+            userdata: UserDataArena::default(),
             cur_ctx: Ptr(std::ptr::null_mut()),
             mix_prefix: std::cell::UnsafeCell::new(None),
             dump_list: std::cell::UnsafeCell::new(Vec::new()),
@@ -2733,7 +2854,7 @@ impl Runner {
             embd_src, embd_rows: embd_rows_st, embd_dev, embd_row, tok_norm, output, output_norm, output_res_query,
             msg_query_packed, out_head,
             k_arena, v_arena, conv_state, kvq, conv_snap: Vec::new(), block_feats: None, feat_ud: std::cell::RefCell::new(Vec::new()), feat_ops: std::cell::RefCell::new(Vec::new()), max_ctx, swa, swa_oracle, swa_legacy_min, visits,
-            relbias_zeroed: std::cell::Cell::new((0, 0)), step_gcache: None, sid: None,
+            relbias_zeroed: std::cell::Cell::new((0, 0, 0, 0)), step_gcache: None, sid: None,
         }
     }
 }
@@ -2810,7 +2931,7 @@ impl Runner {
     fn norm3(&self, xs: [Ptr; 3], ws: [Ptr; 3]) -> Option<[Ptr; 3]> {
         let c = self.cur_ctx;
         let n = self.cfg.n_embd as i64;
-        if n != 2304 || std::env::var_os("INKWELL_NO_RMS3").is_some() { return None; }
+        if n != 2304 || env_flag!(NO_RMS3, "INKWELL_NO_RMS3") { return None; }
         let ok = xs.iter().chain(ws.iter()).all(|x| unsafe {
             inkwell_ggml::ink_is_contiguous(x.0) != 0
                 && inkwell_ggml::ink_tensor_type(x.0) == F32
@@ -2831,21 +2952,15 @@ impl Runner {
     /// register a tensor for post-compute dump (INKWELL_DUMP)
     fn dump(&self, name: &str, t0: Ptr) {
         // Read once per process: this runs hundreds of times per graph build.
-        static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        if !*ENABLED.get_or_init(|| {
-            std::env::var_os("INKWELL_DUMP").is_some() || std::env::var_os("INKWELL_DUMP_IDS").is_some()
-        }) {
-            return;
-        }
+        if !dump_enabled() { return; }
         t::output(t0); // keep alive: gallocr won't reuse output memory
         unsafe { (*self.dump_list.get()).push((name.to_string(), t0)); }
     }
 
     fn sr_dump(&self, il: usize, pass: usize, pos: i64, name: &str, t0: Ptr) {
-        if std::env::var_os("INKWELL_SR_DUMP_DIR").is_none() { return; }
-        let want_l = std::env::var("INKWELL_SR_DUMP_LAYER").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(5);
-        let want_pos = std::env::var("INKWELL_SR_DUMP_POS").ok().and_then(|v| v.parse::<i64>().ok()).unwrap_or(64);
-        if il != want_l || pass != 0 || pos + 1 != want_pos { return; }
+        // 3 calls per layer per build: the env config is read once per process.
+        let Some((_dir, want_l, want_pos)) = sr_dump_cfg() else { return };
+        if il != *want_l || pass != 0 || pos + 1 != *want_pos { return; }
         t::output(t0);
         unsafe { (*self.dump_list.get()).push((format!("sr_pos{}_l{il}p{pass}_{name}", pos + 1), t0)); }
     }
@@ -2871,7 +2986,7 @@ impl Runner {
         })
     }
     fn dump_attn_bin(&self, name: String, t0: Ptr) {
-        if std::env::var_os("INKWELL_ATTN_DUMP_DIR").is_none() { return; }
+        if !attn_dump_on() { return; }
         t::output(t0);
         unsafe { (*self.dump_list.get()).push((name, t0)); }
     }
@@ -2939,16 +3054,22 @@ impl Runner {
         unsafe { (*self.dump_list.get()).clear(); }
     }
 
+    /// Keep a custom-op argument struct alive for the current graph: the
+    /// graph references it by raw pointer and it is freed by
+    /// `userdata.clear()` on the next rebuild.
+    fn keep<T: 'static>(&self, v: T) -> *mut T {
+        self.userdata.keep(v)
+    }
+
     fn clip(&self, x: Ptr, scale: Option<Ptr>, thr: f32) -> Ptr {
         let c = self.cur_ctx;
-        if std::env::var_os("INKWELL_NO_CLIPFUSE").is_none() {
-            let a: &'static ClipL2Args = Box::leak(Box::new(ClipL2Args {
-                thr, has_w: scale.is_some() as i32 }));
+        if !env_flag!(NO_CLIPFUSE, "INKWELL_NO_CLIPFUSE") {
+            let a = self.keep(ClipL2Args { thr, has_w: scale.is_some() as i32 });
             let mut args = vec![x.0];
             if let Some(s) = scale { args.push(s.0); }
             let (d, h, nt) = (t::ne(x, 0), t::ne(x, 1), t::ne(x, 2));
             return Ptr(unsafe { inkwell_ggml::custom_4d(c.0, F32, [d, h, nt, 1], &mut args,
-                clip_l2_cb as *const () as usize, (a as *const ClipL2Args).cast_mut().cast()) });
+                clip_l2_cb as *const () as usize, a.cast()) });
         }
         let mut cur = x;
         if let Some(s) = scale { cur = t::mul(c, cur, s); }
@@ -2963,8 +3084,8 @@ impl Runner {
         let n_embd = self.cfg.n_embd as i64;
         let q_cols = t::ne(query, 1);
         let n_rows = blocks.len() as i64 + 1;
-        let zero_cat = std::env::var_os("INKWELL_NO_MIX_ZEROCAT").is_none()
-            && std::env::var_os("INKWELL_NO_MIXFUSE").is_none()
+        let zero_cat = !env_flag!(NO_MIX_ZEROCAT, "INKWELL_NO_MIX_ZEROCAT")
+            && !env_flag!(NO_MIXFUSE_A, "INKWELL_NO_MIXFUSE")
             && n_embd == 2304 && n_rows <= 9 && q_cols <= 8
             && unsafe { inkwell_ggml::ink_is_contiguous(cur.0) != 0 }
             && unsafe { inkwell_ggml::ink_is_contiguous(query.0) != 0 }
@@ -2973,36 +3094,38 @@ impl Runner {
             let mut margs: Vec<*mut std::ffi::c_void> = blocks.iter().rev().map(|b| b.0).collect();
             margs.push(cur.0);
             margs.push(query.0);
-            let ud = Box::leak(Box::new(MixPtrsArgs {
+            let ud = self.keep(MixPtrsArgs {
                 embd: n_embd as i32, rows: n_rows as i32, qcols: q_cols as i32,
-                scale: 1.0 / (n_embd as f32).sqrt() }));
+                scale: 1.0 / (n_embd as f32).sqrt() });
             return Ptr(unsafe { inkwell_ggml::custom_4d(c.0, F32, [n_embd, q_cols, 1, 1], &mut margs,
-                mix_ptrs_cb as *const () as usize, (ud as *mut MixPtrsArgs).cast()) });
+                mix_ptrs_cb as *const () as usize, ud.cast()) });
         }
         // same block stack is re-mixed ~4x per visit (res/ffn/msg/output):
         // cache the [b_n..b_1] prefix so only one concat adds `cur` per call
-        let key = blocks.iter().fold(0usize, |a, b| a.wrapping_mul(31).wrapping_add(b.0 as usize));
-        let prefix = match unsafe { *self.mix_prefix.get() } {
-            Some((k, p)) if k == key => p,
-            _ => {
-                let mut p = t::reshape3(c, if blocks.is_empty() { cur } else { blocks[0] }, n_embd, 1, 1);
-                for b in &blocks[1..] {
-                    p = t::concat(c, t::reshape3(c, *b, n_embd, 1, 1), p, 1);
-                }
-                unsafe { *self.mix_prefix.get() = Some((key, p)) };
-                p
+        let cached = unsafe { &*self.mix_prefix.get() }.as_ref()
+            .is_some_and(|(k, _)| k.len() == blocks.len()
+                && k.iter().zip(blocks.iter()).all(|(a, b)| *a == b.0 as usize));
+        let prefix = if cached {
+            unsafe { (*self.mix_prefix.get()).as_ref().expect("mix prefix").1 }
+        } else {
+            let mut p = t::reshape3(c, if blocks.is_empty() { cur } else { blocks[0] }, n_embd, 1, 1);
+            for b in &blocks[1..] {
+                p = t::concat(c, t::reshape3(c, *b, n_embd, 1, 1), p, 1);
             }
+            let key: Vec<usize> = blocks.iter().map(|b| b.0 as usize).collect();
+            unsafe { *self.mix_prefix.get() = Some((key, p)) };
+            p
         };
         let states = if blocks.is_empty() { prefix } else { t::concat(c, prefix, t::reshape3(c, cur, n_embd, 1, 1), 1) };
         let n_rows = t::ne(states, 1);
-        let wide_ok = n_rows <= 8 && q_cols <= 64 && std::env::var_os("INKWELL_NO_MIX_V2").is_none();
-        if ((n_rows <= 64 && q_cols <= 8) || wide_ok) && std::env::var_os("INKWELL_NO_MIXFUSE").is_none() {
+        let wide_ok = n_rows <= 8 && q_cols <= 64 && !env_flag!(NO_MIX_V2_A, "INKWELL_NO_MIX_V2");
+        if ((n_rows <= 64 && q_cols <= 8) || wide_ok) && !env_flag!(NO_MIXFUSE_B, "INKWELL_NO_MIXFUSE") {
             let mut margs = [states.0, query.0];
-            let ud = Box::leak(Box::new(MixArgs {
+            let ud = self.keep(MixArgs {
                 embd: n_embd as i32, rows: n_rows as i32, qcols: q_cols as i32,
-                scale: 1.0 / (n_embd as f32).sqrt() }));
+                scale: 1.0 / (n_embd as f32).sqrt() });
             Ptr(unsafe { inkwell_ggml::custom_4d(c.0, F32, [n_embd, q_cols, 1, 1], &mut margs,
-                mix_cb as *const () as usize, (ud as *mut MixArgs).cast()) })
+                mix_cb as *const () as usize, ud.cast()) })
         } else {
             let states = t::rms_norm(c, states, 1e-6);
             let n_rows = t::ne(query, 1);
@@ -3048,7 +3171,7 @@ impl Runner {
         }
         let arg = &*pool[idx];
         self.conv_arg_idx.set(idx + 1);
-        if std::env::var_os("INKWELL_VDBG").is_some() {
+        if env_flag!(VDBG_CONV, "INKWELL_VDBG") {
             eprintln!("convdbg idx={idx} slot={slot} roff={region_off} ch={ch} nh={n_heads} state={:?}", arg.state);
         }
         let mut args: Vec<*mut std::ffi::c_void> = vec![x_in.0, w.0];
@@ -3063,7 +3186,7 @@ impl Runner {
         let c = self.cur_ctx;
         let contiguous = unsafe { inkwell_ggml::ink_is_contiguous(x_in.0) != 0 }
             && unsafe { inkwell_ggml::ink_is_contiguous(residual.0) != 0 };
-        if contiguous && std::env::var_os("INKWELL_NO_CONV_ADD").is_none() {
+        if contiguous && !env_flag!(NO_CONV_ADD, "INKWELL_NO_CONV_ADD") {
             let n_conv = 4i64;
             let ch = t::ne(x_in, 0);
             let n_heads = dynamic.map_or(0, |d| t::ne(d, 0) / n_conv) as i32;
@@ -3104,12 +3227,12 @@ impl Runner {
     #[expect(clippy::too_many_arguments)]
     fn kvq_attn_op(&self, c: Ptr, q3: Ptr, kq_b: Ptr, kq_mask: Ptr, pos: Ptr, nkv: Ptr, dep: Ptr, slot: usize, hd: i64, nh: i64, chunk_len: i32, mask_zero: i32, key_cap: i32, bias_mode: i32) -> Ptr {
         let pass = self.kvq.as_ref().expect("kvq").passes[slot].as_ref().expect("kvq slot");
-        let ud = Box::leak(Box::new(KvQAttnArgs { desc: &pass.desc, chunk_len, mask_zero, key_cap, bias_mode,
-            swa: self.swa as i32, rel_extent: self.cfg.rel_extent as i32 }));
+        let ud = self.keep(KvQAttnArgs { desc: &pass.desc, chunk_len, mask_zero, key_cap, bias_mode,
+            swa: self.swa as i32, rel_extent: self.cfg.rel_extent as i32 });
         let mut args = vec![q3.0, kq_b.0, kq_mask.0, pos.0, nkv.0, dep.0];
         Ptr(unsafe {
             inkwell_ggml::custom_4d(c.0, F32, [hd * nh, 1, 1, 1], &mut args,
-                kvq_attn_cb as *const () as usize, (ud as *mut KvQAttnArgs).cast())
+                kvq_attn_cb as *const () as usize, ud.cast())
         })
     }
 
@@ -3175,7 +3298,7 @@ impl Runner {
     /// Batch the three attention controllers into one custom op when their
     /// BF16 concatenated gain/forget layout exactly matches gf_apply.
     fn control_triad(&self, inputs: [Ptr; 3], msgs: [Ptr; 3], l: &L) -> Option<[Ptr; 3]> {
-        if std::env::var_os("INKWELL_NO_CTRLBATCH").is_some() { return None; }
+        if env_flag!(NO_CTRLBATCH, "INKWELL_NO_CTRLBATCH") { return None; }
         let c = self.cur_ctx;
         let n = t::ne(inputs[0], 0);
         if n != 2304 { return None; }
@@ -3199,10 +3322,10 @@ impl Runner {
             }
             fo = foj as i32;
         }
-        let ud = Box::leak(Box::new(CtrlTriadArgs { down, gf, fo }));
+        let ud = self.keep(CtrlTriadArgs { down, gf, fo });
         let mut args = [inputs[0].0, msgs[0].0, inputs[1].0, msgs[1].0, inputs[2].0, msgs[2].0];
         let out = Ptr(unsafe { inkwell_ggml::custom_4d(c.0, F32, [n, 3, 1, 1], &mut args,
-            ctrl_triad_cb as *const () as usize, (ud as *mut CtrlTriadArgs).cast()) });
+            ctrl_triad_cb as *const () as usize, ud.cast()) });
         let stride = t::nb(out, 1);
         Some([
             t::view2(c, out, n, 1, stride, 0),
@@ -3217,7 +3340,7 @@ impl Runner {
         // glue fusion (INKWELL_NO_CTRLFUSE=1 restores the unfused chain):
         // rms2cat packs the two rms_norms + concat into one kernel, and
         // ctrl_apply does tanh x2 + the (1-forget)*cur + gain*msg tail.
-        let fuse = std::env::var_os("INKWELL_NO_CTRLFUSE").is_none();
+        let fuse = !env_flag!(NO_CTRLFUSE, "INKWELL_NO_CTRLFUSE");
         let n = t::ne(cur, 0);
         let ntok = t::ne(cur, 1);
         if ntok > 1 {
@@ -3238,7 +3361,7 @@ impl Runner {
         let dn = l.ctrl_down[ctrl].expect("ctrl_down");
         // rms2down fuses rms2cat + the down GEMV (INKWELL_NO_RMSDOWN=1
         // restores the pair). Bit-identical to it.
-        let gate = if fuse && n == 2304 && std::env::var_os("INKWELL_NO_RMSDOWN").is_none() {
+        let gate = if fuse && n == 2304 && !env_flag!(NO_RMSDOWN, "INKWELL_NO_RMSDOWN") {
             let mut args = [cur.0, msg.0, dn.0];
             Ptr(unsafe { inkwell_ggml::custom_4d(c.0, F32, [t::ne(dn, 1), 1, 1, 1], &mut args,
                 rms2down_cb as *const () as usize, std::ptr::null_mut()) })
@@ -3258,7 +3381,7 @@ impl Runner {
             let ok = fuse && n % 4 == 0 && n / 4 <= 1024 && go == 0 && fo == n && t::ne(cat, 1) - fo == n;
             // gf_apply fuses the g3 GEMV + apply tail (INKWELL_NO_GFAPPLY=1
             // restores the mmq + ctrl_apply chain). Bit-identical to it.
-            if ok && std::env::var_os("INKWELL_NO_GFAPPLY").is_none() {
+            if ok && !env_flag!(NO_GFAPPLY, "INKWELL_NO_GFAPPLY") {
                 let mut args = [cat.0, gate.0, cur.0, msg.0];
                 return Ptr(unsafe { inkwell_ggml::custom_4d(c.0, F32, [n, 1, 1, 1], &mut args,
                     gf_apply_cb as *const () as usize, fo as usize as *mut std::ffi::c_void) });
@@ -3289,7 +3412,6 @@ impl Runner {
         let is_swa = self.is_swa_layer(il);
         let (n_embd, hd, nh, hkv, n_rel) =
             (self.cfg.n_embd as i64, 128i64, 24i64, 8i64, self.cfg.n_rel as i64);
-        let _n_rep = nh / hkv;
         let inp_sa = cur;
 
         // attention inputs
@@ -3314,7 +3436,7 @@ impl Runner {
                 }
             }
         }
-        if il == 0 && std::env::var("INKWELL_DUMP").is_ok() {
+        if il == 0 && dump_enabled() {
             let nw = l.attn_norm.expect("attn_norm");
             let mut nv = vec![0f32; 8];
             unsafe { t::get(nw, nv.as_mut_ptr().cast(), 0, 32) };
@@ -3346,7 +3468,7 @@ impl Runner {
         // (wq/gate/rel on inputs[0..2]) into one multi-stream custom op —
         // each ~100us gemv runs as a parallel branch of the captured graph.
         let mz_keys: [&'static str; 5] = ["wq", "gate", "rel", "wk", "wv"];
-        let mz_ok = std::env::var_os("INKWELL_NO_MZ").is_none()
+        let mz_ok = !env_flag!(NO_MZ, "INKWELL_NO_MZ")
             && mz_keys.iter().all(|k| l.exl3.contains_key(*k));
         let mut mz_nmax = 0i64;
         let (q, gate_lin, r_pre, wk_p, wv_p) = if mz_ok {
@@ -3358,12 +3480,11 @@ impl Runner {
                 n_max = n_max.max(e.n as i64);
             }
             mz_nmax = n_max;
-            let a: &'static mut Exl3MzArgs = Box::leak(Box::new(Exl3MzArgs {
-                ws, xidx: [0, 0, 0, 1, 2, 0], nz: 5 }));
+            let a = self.keep(Exl3MzArgs { ws, xidx: [0, 0, 0, 1, 2, 0], nz: 5 });
             let mut args = [inputs[0].0, inputs[1].0, inputs[2].0];
             let out = Ptr(unsafe { inkwell_ggml::custom_4d(c.0, F32,
                 [n_max, 5, 1, 1], &mut args,
-                exl3_mz_cb as *const () as usize, (a as *mut Exl3MzArgs).cast()) });
+                exl3_mz_cb as *const () as usize, a.cast()) });
             let n = |k: &'static str| self.exl3_w[l.exl3[k]].n as i64;
             (
                 t::view1(c, out, n("wq"), 0),
@@ -3400,7 +3521,7 @@ impl Runner {
             (None, None)
         } else {
             let (wk, wv) = (l.attn_k_conv_proj.expect("kcp"), l.attn_v_conv_proj.expect("vcp"));
-            let batch = std::env::var_os("INKWELL_NO_KVBATCH").is_none() && unsafe {
+            let batch = !env_flag!(NO_KVBATCH, "INKWELL_NO_KVBATCH") && unsafe {
                 inkwell_ggml::ink_tensor_type(wk.0) == BF16 && inkwell_ggml::ink_tensor_type(wv.0) == BF16
                     && inkwell_ggml::ink_tensor_ne(wk.0, 0) == 2304 && inkwell_ggml::ink_tensor_ne(wk.0, 1) == 32
                     && inkwell_ggml::ink_tensor_ne(wv.0, 0) == 2304 && inkwell_ggml::ink_tensor_ne(wv.0, 1) == 32
@@ -3426,10 +3547,10 @@ impl Runner {
             step.n_kv_full_pad
         };
         let kv_idx = if is_swa { step.kv_idx_swa } else { step.kv_idx_full };
-        let qkvr_kvwrite = !use_kvq && std::env::var_os("INKWELL_NO_QKVR_KVWRITE").is_none()
+        let qkvr_kvwrite = !use_kvq && !env_flag!(NO_QKVR_KVWRITE, "INKWELL_NO_QKVR_KVWRITE")
             && unsafe { inkwell_ggml::ink_tensor_type(self.k_arena[slot].0) == F16 }
             && unsafe { inkwell_ggml::ink_tensor_type(self.v_arena[slot].0) == F16 };
-        let qkvr_active = std::env::var_os("INKWELL_NO_QKVR_FUSE").is_none()
+        let qkvr_active = !env_flag!(NO_QKVR_FUSE, "INKWELL_NO_QKVR_FUSE")
             && mz_ok && hd == 128 && nh == 24 && hkv == 8 && n_rel == 16 && mz_nmax > 0
             && (is_swa || kv_dyn_batch)
             && l.attn_q_clip.is_none_or(|x| unsafe { inkwell_ggml::ink_is_contiguous(x.0) != 0 })
@@ -3439,8 +3560,8 @@ impl Runner {
             let qkvr_total = hd * nh + 2 * hd * hkv + n_rel * nh;
             let qkvr_sink_w = l.attn_sink_proj.expect("sink");
             let qkvr_rel_w = l.attn_rel_bias_pad.or(l.attn_rel_bias).expect("relbias");
-            let qkvr_sink = std::env::var_os("INKWELL_NO_QKVR_SINK").is_none()
-                && std::env::var_os("INKWELL_NO_SINKRELBIAS").is_none()
+            let qkvr_sink = !env_flag!(NO_QKVR_SINK, "INKWELL_NO_QKVR_SINK")
+                && !env_flag!(NO_SINKRELBIAS_A, "INKWELL_NO_SINKRELBIAS")
                 && !use_kvq && step.dyn_nkv
                 && unsafe {
                     inkwell_ggml::ink_tensor_type(qkvr_sink_w.0) == BF16
@@ -3484,7 +3605,7 @@ impl Runner {
                 (-1, std::ptr::null(), std::ptr::null(), std::ptr::null(), std::ptr::null(), 0)
             };
             let conv_scale = 1.0 / ((if is_swa { 1.0 } else { 2.0 }) * 4.0f32 + 1.0).sqrt();
-            let ud = Box::leak(Box::new(QkvrPrepArgs {
+            let ud = self.keep(QkvrPrepArgs {
                 state: unsafe { inkwell_ggml::ink_tensor_data(self.conv_state[slot].0) }.cast(),
                 kvpos: if qkvr_kvwrite { unsafe { inkwell_ggml::ink_tensor_data(kv_idx.0) }.cast() } else { std::ptr::null() },
                 kdst: if qkvr_kvwrite { unsafe { inkwell_ggml::ink_tensor_data(self.k_arena[slot].0) } } else { std::ptr::null_mut() },
@@ -3518,9 +3639,9 @@ impl Runner {
                 sink_mode,
                 sink_swa: self.swa as i32,
                 sink_rel_extent: self.cfg.rel_extent as i32,
-            }));
+            });
             let packed = Ptr(unsafe { inkwell_ggml::custom_4d(c.0, F32, [total, 1, 1, 1], &mut args,
-                qkvr_prep_cb as *const () as usize, (ud as *mut QkvrPrepArgs).cast()) });
+                qkvr_prep_cb as *const () as usize, ud.cast()) });
             if qkvr_sink {
                 qkvr_bias = Some(t::reshape4(c,
                     t::view1(c, packed, bias_len, qkvr_total * 4), n_kv, 1, nh, 1));
@@ -3549,12 +3670,16 @@ impl Runner {
         };
         if il == 0 {
             self.dump("rel_raw", r); self.dump("inputs0", inputs[0]);
-            // weight raw bytes check (GGUF path only)
-            if let Some(wp) = l.attn_rel {
-                let nbytes = t::nbytes(wp);
-                let mut vb = vec![0u8; nbytes.min(64) as usize];
-                unsafe { t::get(wp, vb.as_mut_ptr().cast(), 0, vb.len()) };
-                eprintln!("DBG attn_rel nbytes={nbytes} head={:?}", &vb[..16]);
+            // Weight raw-bytes check (GGUF path only): a synchronous DtoH per
+            // rebuild, so it stays behind the cached INKWELL_VDBG switch.
+            if env_flag!(VDBG_REL, "INKWELL_VDBG") {
+                if let Some(wp) = l.attn_rel {
+                    let nbytes = t::nbytes(wp);
+                    let mut vb = vec![0u8; nbytes.min(64) as usize];
+                    let head = vb.len().min(16);
+                    unsafe { t::get(wp, vb.as_mut_ptr().cast(), 0, vb.len()) };
+                    eprintln!("DBG attn_rel nbytes={nbytes} head={:?}", &vb[..head]);
+                }
             }
         }
 
@@ -3592,7 +3717,7 @@ impl Runner {
         let sink_w = l.attn_sink_proj.expect("sink");
         let rel_w = l.attn_rel_bias_pad.or(l.attn_rel_bias).expect("relbias");
         let rel_pos = if is_swa { step.rel_pos_swa } else { step.rel_pos_full };
-        let fuse_sink_relbias = std::env::var_os("INKWELL_NO_SINKRELBIAS").is_none() && unsafe {
+        let fuse_sink_relbias = !env_flag!(NO_SINKRELBIAS_B, "INKWELL_NO_SINKRELBIAS") && unsafe {
             inkwell_ggml::ink_tensor_type(sink_w.0) == BF16
                 && inkwell_ggml::ink_tensor_type(rel_w.0) == BF16
                 && inkwell_ggml::ink_tensor_ne(rel_w.0, 0) == n_rel
@@ -3618,16 +3743,16 @@ impl Runner {
             } else {
                 (-1, rel_pos, rel_pos, 0)
             };
-            let ud = Box::leak(Box::new(SinkRelbiasArgs {
-                mode, swa: self.swa as i32, rel_extent: self.cfg.rel_extent as i32, dynamic }));
+            let ud = self.keep(SinkRelbiasArgs {
+                mode, swa: self.swa as i32, rel_extent: self.cfg.rel_extent as i32, dynamic });
             let out = if dynamic != 0 {
                 let mut args = [sink_w.0, inputs[0].0, rel_w.0, r.0, pos_src.0, nkv_src.0];
                 Ptr(unsafe { inkwell_ggml::custom_4d(c.0, F32, [n_kv, 1, nh, 1], &mut args,
-                    sink_relbias_cb as *const () as usize, (ud as *mut SinkRelbiasArgs).cast()) })
+                    sink_relbias_cb as *const () as usize, ud.cast()) })
             } else {
                 let mut args = [sink_w.0, inputs[0].0, rel_w.0, r.0, pos_src.0];
                 Ptr(unsafe { inkwell_ggml::custom_4d(c.0, F32, [n_kv, 1, nh, 1], &mut args,
-                    sink_relbias_cb as *const () as usize, (ud as *mut SinkRelbiasArgs).cast()) })
+                    sink_relbias_cb as *const () as usize, ud.cast()) })
             };
             (out, None)
         } else {
@@ -3639,17 +3764,17 @@ impl Runner {
                 let nkv_dev = if is_swa { step.n_kv_swa_dev } else { step.n_kv_full_dev }.expect("dyn n_kv scalar");
                 if step.direct_relbias {
                     let mode = if !is_swa { 0 } else if self.swa_legacy_min { 2 } else { 1 };
-                    let ud = Box::leak(Box::new(RelbiasDynPosArgs {
-                        mode, swa: self.swa as i32, rel_extent: self.cfg.rel_extent as i32 }));
+                    let ud = self.keep(RelbiasDynPosArgs {
+                        mode, swa: self.swa as i32, rel_extent: self.cfg.rel_extent as i32 });
                     let mut args = [table.0, sinks.0, step.pos.0, nkv_dev.0];
                     Ptr(unsafe { inkwell_ggml::custom_4d(c.0, F32, [n_kv, 1, nh, 1], &mut args,
-                        relbias_dynpos_cb as *const () as usize, (ud as *mut RelbiasDynPosArgs).cast()) })
+                        relbias_dynpos_cb as *const () as usize, ud.cast()) })
                 } else {
                     let mut args = [table.0, sinks.0, rel_pos.0, nkv_dev.0];
                     Ptr(unsafe { inkwell_ggml::custom_4d(c.0, F32, [n_kv, 1, nh, 1], &mut args,
                         relbias_dyn_cb as *const () as usize, std::ptr::null_mut()) })
                 }
-            } else if std::env::var_os("INKWELL_NO_RELGATHER").is_none() {
+            } else if !env_flag!(NO_RELGATHER, "INKWELL_NO_RELGATHER") {
                 let mut args = [table.0, sinks.0, rel_pos.0];
                 Ptr(unsafe { inkwell_ggml::custom_4d(c.0, F32, [n_kv, 1, nh, 1], &mut args,
                     relbias_cb as *const () as usize, std::ptr::null_mut()) })
@@ -3700,19 +3825,18 @@ impl Runner {
             } else {
                 (step.attn_regime_full, step.attn_allow_gqa_full)
             };
-            let ud = Box::leak(Box::new(AttnDynArgs {
+            let ud = self.keep(AttnDynArgs {
                 use_split: i32::from(regime != 0), allow_gqa: i32::from(allow_gqa),
                 chunk_len: attn_chunk_len(regime), split_min: attn_split_cfg().1,
-            }));
-            t::attn_fused_dyn(c, k_view, v_view, q3, kq_b, kq_mask, nkv_dev, hd, nh,
-                (ud as *mut AttnDynArgs).cast())
+            });
+            t::attn_fused_dyn(c, k_view, v_view, q3, kq_b, kq_mask, nkv_dev, hd, nh, ud.cast())
         } else {
             t::attn_fused(c, k_view, v_view, q3, kq_b, kq_mask, hd, nh)
         }
         }; // [hd*nh, 1]
 
         if il == 0 { self.dump("kqv_out-0", out); }
-        let fuse_wo_gate = std::env::var_os("INKWELL_NO_WO_GATE_FUSE").is_none()
+        let fuse_wo_gate = !env_flag!(NO_WO_GATE_FUSE, "INKWELL_NO_WO_GATE_FUSE")
             && l.exl3.contains_key("wo")
             && unsafe {
                 inkwell_ggml::ink_is_contiguous(out.0) != 0
@@ -3748,11 +3872,11 @@ impl Runner {
         // MoE — sigmoid gating + bias select, fused gate_up, SITU
         let gate_w = l.ffn_gate_inp.expect("g");
         let (ids, weights3);
-        if std::env::var_os("INKWELL_NO_ROUTERFUSE").is_none() {
+        if !env_flag!(NO_ROUTERFUSE, "INKWELL_NO_ROUTERFUSE") {
             // fused: sigmoid+bias+top8+normalize in one kernel; dst[0..8]=w, dst[8..16]=ids bits
             let pb = l.ffn_exp_probs_b.expect("pb");
-            let ud = Box::leak(Box::new(RouterArgs {
-                wscale: self.cfg.expert_weights_scale, wfloor: 6.103515625e-5 }));
+            let ud = self.keep(RouterArgs {
+                wscale: self.cfg.expert_weights_scale, wfloor: 6.103515625e-5 });
             let fuse_gate = unsafe {
                 inkwell_ggml::ink_tensor_type(gate_w.0) == BF16
                     && inkwell_ggml::ink_tensor_ne(gate_w.0, 0) == 2304
@@ -3761,13 +3885,13 @@ impl Runner {
             let r_out = if fuse_gate {
                 let mut rargs = [gate_w.0, fcur.0, pb.0];
                 Ptr(unsafe { inkwell_ggml::custom_4d(c.0, F32, [16, 1, 1, 1], &mut rargs,
-                    gate_router_cb as *const () as usize, (ud as *mut RouterArgs).cast()) })
+                    gate_router_cb as *const () as usize, ud.cast()) })
             } else {
                 // Non-BF16 fallback: keep the ggml GEMV but use the parallel router.
                 let logits = t::mmq(c, gate_w, fcur); // [128, 1]
                 let mut rargs = [logits.0, pb.0];
                 Ptr(unsafe { inkwell_ggml::custom_4d(c.0, F32, [16, 1, 1, 1], &mut rargs,
-                    router_cb as *const () as usize, (ud as *mut RouterArgs).cast()) })
+                    router_cb as *const () as usize, ud.cast()) })
             };
             ids = t::view1(c, r_out, 8, 32);
             weights3 = t::reshape3(c, t::view1(c, r_out, 8, 0), 1, 8, 1);
@@ -3796,14 +3920,14 @@ impl Runner {
             let fuse_moe_conv = inkling_shape
                 && unsafe { inkwell_ggml::ink_is_contiguous(pc.0) != 0 }
                 && unsafe { inkwell_ggml::ink_is_contiguous(ffn_inp.0) != 0 }
-                && std::env::var_os("INKWELL_NO_MOE_CONV").is_none()
-                && std::env::var_os("INKWELL_NO_HADVEC").is_none();
+                && !env_flag!(NO_MOE_CONV, "INKWELL_NO_MOE_CONV")
+                && !env_flag!(NO_HADVEC, "INKWELL_NO_HADVEC");
             let mut args: Vec<*mut std::ffi::c_void> = vec![fcur.0, ids.0, weights3.0, pc.0, ffn_inp.0, self.conv_state[slot].0];
-            let ud = Box::leak(Box::new(crate::moe::MoeExl3Call {
-                args: &**m as *const crate::moe::MoeArgsExl3, fuse_conv: fuse_moe_conv }));
+            let ud = self.keep(crate::moe::MoeExl3Call {
+                args: &**m as *const crate::moe::MoeArgsExl3, fuse_conv: fuse_moe_conv });
             let ffn_out = Ptr(unsafe {
                 inkwell_ggml::custom_4d(c.0, F32, [n_embd, 1, 1, 1], &mut args,
-                    crate::moe::moe_cb_exl3_addr(), (ud as *mut crate::moe::MoeExl3Call).cast())
+                    crate::moe::moe_cb_exl3_addr(), ud.cast())
             });
             // EXL3 experts are device-side (VRAM staging + pinned DMA): do NOT pin
             // ffn_out to CPU — that forced a backend split + host copies per layer.
@@ -3812,7 +3936,7 @@ impl Runner {
             };
             if il == 0 { self.dump("ffn_out-0", fcur); }
             let out = fcur;
-            self.dump(&format!("s_lout{il}"), out);
+            if dump_enabled() { self.dump(&format!("s_lout{il}"), out); }
             return out;
         }
         let m = &self.moe_args[l.moe.expect("moe")];
@@ -3832,7 +3956,7 @@ impl Runner {
         let fcur = self.convolve_add(ffn_out, l.ffn_post_conv.expect("fpc"), None, slot, 2 * gqa + n_embd, stores, std::ptr::null_mut(), ffn_inp);
         if il == 0 { self.dump("ffn_out-0", fcur); }
         let out2 = fcur;
-        self.dump(&format!("l_out-{slot}"), out2);
+        if dump_enabled() { self.dump(&format!("l_out-{slot}"), out2); }
         out2
     }
 }
@@ -3941,6 +4065,10 @@ impl Runner {
         }
         unsafe { *self.mix_prefix.get() = None };
         self.conv_arg_idx.set(0);
+        // The cached step graph (and every custom-op userdata it points at) is
+        // gone: sched_reset + ctx_reset just invalidated it, so the arena can
+        // be emptied before this rebuild starts filling it again.
+        self.userdata.clear();
         let c = self.cur_ctx;
         let n_embd = self.cfg.n_embd as i64;
         let (_hd, nh, hkv) = (128i64, 24i64, 8i64);
@@ -4039,8 +4167,8 @@ impl Runner {
         }
         let prelude = cur;
         let prelude_blocks = blocks.clone();
-        let msg_batch = std::env::var_os("INKWELL_NO_MSG_BATCH").is_none()
-            && std::env::var_os("INKWELL_NO_MIX_V2").is_none()
+        let msg_batch = !env_flag!(NO_MSG_BATCH, "INKWELL_NO_MSG_BATCH")
+            && !env_flag!(NO_MIX_V2_B, "INKWELL_NO_MIX_V2")
             && !self.msg_query_packed.is_null();
         for pass in 0..np {
             let mut bank: Vec<Ptr> = Vec::new();
@@ -4136,6 +4264,8 @@ impl Runner {
         }
         // (unpadded vocab is a contiguous prefix slice of the padded logits)
         if caching {
+            // The pinned mirror replays this exact span on every cache hit.
+            self.check_in_span(o);
             // keep ctx + cgraph + sched split + instantiated CUDA graph alive
             self.step_gcache = Some(StepCache { step, graph: g, out: cur, head_in, in_offs, in_span: o, embd_off, input_copy_len, has_head: !skip_head });
         } else {
@@ -4207,9 +4337,12 @@ impl Runner {
             if s.direct_relbias {
                 // The mask is a fixed all-zero vector here: zero the device
                 // inputs once per buffer instead of re-allocating and uploading
-                // ~256 KiB of zeros on every decode step.
-                let key = (inkwell_ggml::ink_tensor_data(s.mask_full.0) as usize,
-                           inkwell_ggml::ink_tensor_data(s.mask_swa.0) as usize);
+                // ~256 KiB of zeros on every decode step. The key carries the
+                // byte lengths too, so a mask that grew under a recycled
+                // address is zeroed again instead of being trusted.
+                let key = relbias_mask_key(
+                    (inkwell_ggml::ink_tensor_data(s.mask_full.0) as usize, t::nbytes(s.mask_full)),
+                    (inkwell_ggml::ink_tensor_data(s.mask_swa.0) as usize, t::nbytes(s.mask_swa)));
                 if self.relbias_zeroed.get() != key {
                     let mk_f = vec![0.0f32; (s.cap_full + 1) as usize];
                     let mk_s = vec![0.0f32; (s.cap_swa + 1) as usize];
@@ -4220,7 +4353,7 @@ impl Runner {
             } else {
                 // Real masks are about to land in these buffers: any zeroed
                 // direct-relbias state is stale.
-                self.relbias_zeroed.set((0, 0));
+                self.relbias_zeroed.set((0, 0, 0, 0));
                 let mk_f: Vec<f32> = if s.dyn_nkv {
                     vec![0.0; (n_kv_full_raw + 1) as usize]
                 } else {
@@ -4252,7 +4385,7 @@ impl Runner {
 
     /// Issue this token's expert prefetch on the side stream.
     fn issue_moe_prefetch(&mut self, pos: i64) {
-        let pfstat = pos % 7 == 6 && std::env::var_os("INKWELL_PF_STAT").is_some();
+        let pfstat = pos % 7 == 6 && env_flag!(PF_STAT, "INKWELL_PF_STAT");
         let active = self.moe_args_exl3.iter().any(|a|
             a.cache.as_ref().is_some_and(|c| c.prefetch.is_some()));
         let mut reuse_event = std::ptr::null_mut();
@@ -4366,14 +4499,18 @@ impl Runner {
         if self.sid.is_none() {
             let am = inkwell_cuda::DevBuf::new(8 + 2 * 128 + 8);
             am.zero(); // argmax ticket ctr must start at 0
+            // Sized from max_ctx: the mirror holds the two rel_pos vectors and
+            // the two -inf masks, which are 4 B/token each. A flat 1 MiB
+            // overflowed past 64k tokens (1.05 MiB at --ctx 131072).
+            let pin_bytes = in_pin_bytes_for_ctx(self.max_ctx_usize());
             let in_pin = [
-                inkwell_cuda::host_alloc_mapped(1 << 20),
-                inkwell_cuda::host_alloc_mapped(1 << 20),
+                inkwell_cuda::host_alloc_mapped(pin_bytes),
+                inkwell_cuda::host_alloc_mapped(pin_bytes),
             ];
             // zero once: the sink_zero mirror region stays zero forever
             unsafe {
-                std::ptr::write_bytes(in_pin[0].host, 0, 1 << 20);
-                std::ptr::write_bytes(in_pin[1].host, 0, 1 << 20);
+                std::ptr::write_bytes(in_pin[0].host, 0, pin_bytes);
+                std::ptr::write_bytes(in_pin[1].host, 0, pin_bytes);
             }
             self.sid = Some(SidBufs {
                 am,
@@ -4386,6 +4523,20 @@ impl Runner {
             });
         }
         self.sid.as_mut().expect("sid")
+    }
+
+    /// Configured context length as a host `usize` (always > 0).
+    fn max_ctx_usize(&self) -> usize {
+        usize::try_from(self.max_ctx.max(1)).expect("max_ctx fits usize")
+    }
+
+    /// The pinned `in_pin` mirror has to hold one packed step input block:
+    /// assert it while building the graph cache, where `in_span` is known.
+    fn check_in_span(&self, span: usize) {
+        let cap = in_pin_bytes_for_ctx(self.max_ctx_usize());
+        assert!(span <= cap,
+            "step input span {span} B exceeds the {cap} B pinned in_pin mirror at max_ctx={}",
+            self.max_ctx);
     }
 
     /// Raw pointers into `sid` (argmax buf, readback, mirrors, event) —
@@ -4459,14 +4610,14 @@ impl Runner {
                 if self.swa_oracle {
                     // Non-zero mask bytes reach the device input buffer below:
                     // the one-shot direct-relbias zeroing is stale after this.
-                    self.relbias_zeroed.set((0, 0));
+                    self.relbias_zeroed.set((0, 0, 0, 0));
                     let ms = dst.add(offs[7]) as *mut f32;
                     for j in 0..=nsr {
                         ms.add(j as usize).write(if j == nsr || self.swa_visible(pos, j) { 0.0 } else { f32::NEG_INFINITY });
                     }
                 }
             } else {
-                self.relbias_zeroed.set((0, 0));
+                self.relbias_zeroed.set((0, 0, 0, 0));
                 let mf = dst.add(offs[6]) as *mut f32;
                 for j in 0..=s.n_kv_full_pad {
                     mf.add(j as usize).write(if j < nfr || j == s.n_kv_full_pad { 0.0 } else { f32::NEG_INFINITY });
@@ -4598,6 +4749,8 @@ impl Runner {
     /// Drop the prompt-shaped cache before generation builds/uses the headed graph.
     pub fn clear_step_cache(&mut self) {
         self.step_gcache = None;
+        // nothing can replay the dropped graph, so its custom-op userdata goes
+        self.userdata.clear();
         self.set_queued(i64::MIN);
         self.set_marshaled(i64::MIN);
     }
@@ -4894,7 +5047,6 @@ impl Runner {
         let is_swa = self.is_swa_layer(il);
         let (n_embd, hd, nh, hkv, n_rel) =
             (self.cfg.n_embd as i64, 128i64, 24i64, 8i64, self.cfg.n_rel as i64);
-        let _n_rep = nh / hkv;
         let gqa = (hd * hkv) as i64;
         let inp_sa = cur;
 
@@ -4903,14 +5055,14 @@ impl Runner {
             let mixed = self.mix8(blocks, cur, rq); // [n, 3, NT]
             for (j, inp) in inputs.iter_mut().enumerate() {
                 let (a, n, rs, off) = (mixed, n_embd, t::nb(mixed, 2), (if is_swa { 0 } else { j as i64 }) * t::nb(mixed, 1));
-                if std::env::var_os("INKWELL_VDBG").is_some() { eprintln!("vdbg il={il} p{pass} mixed[{},{},{}] nb[{},{},{}] n0={n} rs={rs} off={off}", t::ne(a,0),t::ne(a,1),t::ne(a,2),t::nb(a,0),t::nb(a,1),t::nb(a,2)); }
+                if env_flag!(VDBG_BLK_A, "INKWELL_VDBG") { eprintln!("vdbg il={il} p{pass} mixed[{},{},{}] nb[{},{},{}] n0={n} rs={rs} off={off}", t::ne(a,0),t::ne(a,1),t::ne(a,2),t::nb(a,0),t::nb(a,1),t::nb(a,2)); }
                 *inp = t::cont(c, t::view2(c, a, n, NT as i64, rs, off));
             }
         }
         if let Some(msgs) = messages {
             for (j, inp) in inputs.iter_mut().enumerate() {
                 let (a, n, rs, off) = (msgs, n_embd, t::nb(msgs, 2), j as i64 * t::nb(msgs, 1));
-                if std::env::var_os("INKWELL_VDBG").is_some() { eprintln!("vdbg il={il} p{pass} msgs[{},{},{}] nb[{},{},{}] n0={n} rs={rs} off={off}", t::ne(a,0),t::ne(a,1),t::ne(a,2),t::nb(a,0),t::nb(a,1),t::nb(a,2)); }
+                if env_flag!(VDBG_BLK_B, "INKWELL_VDBG") { eprintln!("vdbg il={il} p{pass} msgs[{},{},{}] nb[{},{},{}] n0={n} rs={rs} off={off}", t::ne(a,0),t::ne(a,1),t::ne(a,2),t::nb(a,0),t::nb(a,1),t::nb(a,2)); }
                 let m = t::cont(c, t::view2(c, a, n, NT as i64, rs, off));
                 *inp = self.control(*inp, m, l, j);
             }
@@ -4937,7 +5089,7 @@ impl Runner {
             let out = t::mmq(c, cat, inputs[0]); // [n_cat, NT]
             let slice = |off: i64, n: i64, key: &'static str, w: Option<Ptr>| {
                 if off >= 0 {
-                    if std::env::var_os("INKWELL_VDBG").is_some() { eprintln!("vdbg il={il} p{pass} catout[{},{},{}] nb[{},{},{}] n0={n} rs={} off={}", t::ne(out,0),t::ne(out,1),t::ne(out,2),t::nb(out,0),t::nb(out,1),t::nb(out,2), t::nb(out,1), off*4); }
+                    if env_flag!(VDBG_BLK_C, "INKWELL_VDBG") { eprintln!("vdbg il={il} p{pass} catout[{},{},{}] nb[{},{},{}] n0={n} rs={} off={}", t::ne(out,0),t::ne(out,1),t::ne(out,2),t::nb(out,0),t::nb(out,1),t::nb(out,2), t::nb(out,1), off*4); }
                     t::view2(c, out, n, NT as i64, t::nb(out, 1), off * 4)
                 } else { self.proj8(c, l, key, w, inputs[0]) }
             };
@@ -5053,7 +5205,7 @@ impl Runner {
         let sel8 = t::add(c, probs8, l.ffn_exp_probs_b.expect("pb"));
         let ids8v = t::argsort_top_k(c, sel8, 8); // view — make contiguous
         let ids8 = t::cont(c, ids8v); // [8, 8] — linear dst[t*8+j]
-        self.dump(&format!("b_ids{il}"), ids8);
+        if dump_enabled() { self.dump(&format!("b_ids{il}"), ids8); }
         let probs3 = t::reshape3(c, probs8, 1, 128, 8);
         let ids3 = t::reshape3(c, ids8, 8, 8, 1); // get_rows: dst[1,8,8] = probs3[0, ids[j,t], t]
         let weights = t::get_rows(c, probs3, ids3); // [1, 8, 8]
@@ -5074,7 +5226,7 @@ impl Runner {
         }
         let fcur = self.cat8(c, &fouts);
         let out = t::add(c, ffn_inp, fcur);
-        self.dump(&format!("b_lout{il}"), out);
+        if dump_enabled() { self.dump(&format!("b_lout{il}"), out); }
         out
     }
 
@@ -5101,6 +5253,7 @@ impl Runner {
     pub fn reset(&mut self) {
         inkwell_cuda::DevBuf::sync();
         self.clear_step_cache();
+        self.userdata.clear();
         for s in &self.conv_state {
             unsafe {
                 let n = t::ne(*s, 0) as usize * t::ne(*s, 1) as usize;
@@ -5208,9 +5361,11 @@ impl Runner {
         }
         unsafe { *self.mix_prefix.get() = None };
         self.conv_arg_idx.set(0);
+        // the single-token graph cache was just dropped; free its userdata
+        self.userdata.clear();
         // This path writes real (non-zero) masks into `in_buf`, so any
         // direct-relbias zeroing of the single-token path is stale.
-        self.relbias_zeroed.set((0, 0));
+        self.relbias_zeroed.set((0, 0, 0, 0));
         let c = self.cur_ctx;
         let n_embd = self.cfg.n_embd as i64;
 
@@ -7070,5 +7225,71 @@ mod kv_estimate_tests {
         let table: (*const u8, i32, usize) = (std::ptr::null(), -2, 2304 * 2);
         // Panics before dereferencing the (null) table pointer.
         unsafe { dequant_embd_row(table, 100, 100, row.as_mut_ptr()) };
+    }
+}
+
+#[cfg(test)]
+mod graph_lifetime_tests {
+    use super::{in_pin_bytes_for_ctx, relbias_mask_key, UserDataArena};
+
+    /// The step input block is 4 B/token for `rel_pos_full` and 4 B/token for
+    /// `mask_full`, plus the same pair for the sliding window (never wider than
+    /// `max_ctx`). The old flat 1 MiB pinned mirror overflowed at 128k.
+    #[test]
+    fn in_pin_mirror_fits_the_step_input_span() {
+        for (max_ctx, want) in [(4096usize, 1usize << 20), (65_536, 2 << 20),
+                                (131_072, 3 << 20), (262_144, 5 << 20)] {
+            let got = in_pin_bytes_for_ctx(max_ctx);
+            assert_eq!(got, want, "max_ctx={max_ctx}");
+            assert_eq!(got % (1 << 20), 0, "whole MiB at max_ctx={max_ctx}");
+            assert!(got > 16 * max_ctx,
+                "must exceed the four 4 B/token vectors: {got} vs {}", 16 * max_ctx);
+        }
+        // the 128k case that broke the hardcoded 1 MiB buffer
+        assert!(in_pin_bytes_for_ctx(131_072) > 1 << 20);
+        assert!(in_pin_bytes_for_ctx(262_144) > in_pin_bytes_for_ctx(131_072));
+        // 4k needs less than a MiB but still gets a usable single-MiB mirror
+        assert!(in_pin_bytes_for_ctx(4096) > 16 * 4096);
+    }
+
+    /// `keep` must hand out heap addresses that survive the arena growing, and
+    /// `clear` must drop everything so a rebuild starts from an empty arena.
+    #[test]
+    fn userdata_arena_keeps_addresses_stable_until_cleared() {
+        struct Arg(u64);
+        let arena = UserDataArena::default();
+        let mut ptrs = Vec::new();
+        for v in 0..64u64 {
+            let p = arena.keep(Arg(v));
+            unsafe { assert_eq!((*p).0, v) };
+            ptrs.push(p);
+        }
+        assert_eq!(arena.len(), 64);
+        // every push may have reallocated the Vec of boxes; the boxes themselves
+        // must not have moved, because the graph holds their raw addresses
+        for (v, p) in ptrs.iter().enumerate() {
+            let q: *mut Arg = *p;
+            unsafe { assert_eq!((*q).0, v as u64, "userdata {v} moved while the arena grew") };
+        }
+        arena.clear();
+        assert_eq!(arena.len(), 0);
+        // reusing a cleared arena keeps working
+        let p = arena.keep(Arg(7));
+        unsafe { assert_eq!((*p).0, 7) };
+        assert_eq!(arena.len(), 1);
+    }
+
+    /// The direct-relbias key must distinguish the same device address with a
+    /// different mask length: a rebuild at a larger `max_ctx` reuses the address.
+    #[test]
+    fn relbias_zeroed_key_covers_mask_lengths() {
+        let same_ptr_short = relbias_mask_key((0x1000, 65_540), (0x2000, 4100));
+        let same_ptr_long = relbias_mask_key((0x1000, 131_076), (0x2000, 4100));
+        assert_ne!(same_ptr_short, same_ptr_long,
+            "a longer mask at the same pointer must re-zero");
+        assert_eq!(same_ptr_short, relbias_mask_key((0x1000, 65_540), (0x2000, 4100)),
+            "equal keys must not re-zero every step");
+        let other_swa = relbias_mask_key((0x1000, 65_540), (0x3000, 4100));
+        assert_ne!(same_ptr_short, other_swa, "swa pointer is part of the key");
     }
 }

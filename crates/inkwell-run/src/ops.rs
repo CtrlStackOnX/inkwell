@@ -240,7 +240,8 @@ pub mod t {
     pub fn reshape4(c: Ptr, a: Ptr, n0: i64, n1: i64, n2: i64, n3: i64) -> Ptr {
         Ptr(unsafe { inkwell_ggml::ink_reshape_4d(c.0, a.0, n0, n1, n2, n3) })
     }
-    /// view 1d (offset in elements).
+    /// view 1d. `n` is a length in elements; `off` is a byte offset into `a`
+    /// (ggml `ggml_view_1d` semantics), so an f32 row index must be `* 4`.
     #[must_use]
     pub fn view1(c: Ptr, a: Ptr, n: i64, off: i64) -> Ptr {
         Ptr(unsafe { inkwell_ggml::ink_view_1d(c.0, a.0, n, off) })

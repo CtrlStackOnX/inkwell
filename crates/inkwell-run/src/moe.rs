@@ -123,6 +123,19 @@ pub fn warm_staging() {
     cu::ch2dense_startup();
 }
 
+/// Touch every device scratch the MoE callbacks allocate lazily
+/// ([`staging`], [`vscratch`], and the global [`moe_pool`] when enabled).
+///
+/// Call once after load: a first-use `cudaMalloc` inside CUDA-graph capture
+/// invalidates the capture, so all of them must exist before the first compute.
+pub(crate) fn warmup_staging() {
+    let _ = staging();
+    let _ = vscratch();
+    if std::env::var_os("INKWELL_MOE_POOL").is_some() {
+        let _ = moe_pool();
+    }
+}
+
 fn staging() -> &'static Staging {
     STAGING.get_or_init(|| Staging {
         stats: { let d = cu::DevBuf::new_bytes(16); d.zero(); d },
