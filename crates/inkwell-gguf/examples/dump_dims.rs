@@ -1,3 +1,4 @@
+//! Print the dims/type/byte size of every `blk.6.*` tensor.
 use inkwell_gguf::GgufFile;
 fn main() {
     let g = GgufFile::open(std::env::args().nth(1).unwrap()).unwrap();

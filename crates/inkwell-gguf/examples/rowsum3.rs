@@ -1,3 +1,4 @@
+//! Print dims/type/byte size of the expert, attention and loop weights.
 use inkwell_gguf::GgufFile;
 fn main() {
     let g = GgufFile::open(std::env::args().nth(1).unwrap()).unwrap();

@@ -1,3 +1,4 @@
+//! Sum each row of the loop/residual `*_query` weight matrices.
 use inkwell_gguf::GgufFile;
 fn main() {
     let g = GgufFile::open(std::env::args().nth(1).unwrap()).unwrap();

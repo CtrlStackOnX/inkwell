@@ -1,3 +1,7 @@
+//! Write a synthetic prose prompt of exactly N tokens to a text file.
+//!
+//! `tokprompt <model-dir|gguf> <tokens> <out.txt>`
+
 use inkwell_gguf::GgufFile;
 use inkwell_tokenizer::Tokenizer;
 

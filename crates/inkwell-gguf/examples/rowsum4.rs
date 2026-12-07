@@ -1,3 +1,4 @@
+//! Print two rows of `blk.0.ffn_gate_inp.weight`.
 use inkwell_gguf::GgufFile;
 fn main() {
     let g = GgufFile::open(std::env::args().nth(1).unwrap()).unwrap();

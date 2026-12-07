@@ -1,3 +1,7 @@
+//! Write the first N token ids of a text file as little-endian `u32`s.
+//!
+//! `tokids <model-dir|gguf> <text-file> <tokens> <out.ids>`
+
 use inkwell_gguf::GgufFile;
 use inkwell_tokenizer::Tokenizer;
 

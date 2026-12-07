@@ -1,14 +1,14 @@
 //! Minimal safetensors reader: mmap + header JSON + tensor index.
 //! Shards stay on disk; tensor bytes are `mmap[data_start + begin .. end]`.
 
+use std::collections::hash_map::Entry;
 use std::collections::HashMap;
 use std::fs::File;
 use std::path::{Component, Path};
 
 use memmap2::Mmap;
-use serde::de::{self, MapAccess, Visitor};
+use serde::de::{self, DeserializeSeed, MapAccess, SeqAccess, Visitor};
 use serde::Deserialize;
-use serde_json::Value;
 use thiserror::Error;
 
 /// Errors opening or indexing a safetensors file.
@@ -107,16 +107,244 @@ impl<'de> Deserialize<'de> for TensorHeader {
                         let ent = map.next_value::<HeaderTensor>()?;
                         // A repeated key would silently keep the last entry, so
                         // remember the first one and fail once parsing is done.
-                        if duplicate.is_none() && entries.contains_key(&key) {
-                            duplicate = Some(key.clone());
+                        // `entry` reaches the slot once: `contains_key` followed
+                        // by `insert` hashed every name twice.
+                        match entries.entry(key) {
+                            Entry::Occupied(mut slot) => {
+                                if duplicate.is_none() {
+                                    duplicate = Some(slot.key().clone());
+                                }
+                                slot.insert(ent);
+                            }
+                            Entry::Vacant(slot) => {
+                                slot.insert(ent);
+                            }
                         }
-                        entries.insert(key, ent);
                     }
                 }
                 Ok(TensorHeader { entries, duplicate })
             }
         }
         deserializer.deserialize_map(HeaderVisitor)
+    }
+}
+
+/// Distinct shard file names named by `model.safetensors.index.json`.
+///
+/// The shipped index maps 38,787 tensor names to two shard files. Parsing it
+/// into a `serde_json::Value` DOM (or a `HashMap<String, String>`) would build
+/// 38,787 owned strings just to collapse them to two, so the document is walked
+/// as a stream instead: tensor names are skipped as [`de::IgnoredAny`] and a
+/// shard name is copied only the first time it is seen.
+#[derive(Debug, Default)]
+struct ShardIndex {
+    /// distinct shard paths, in first-seen order (the caller sorts them)
+    shards: Vec<String>,
+    /// number of `weight_map` entries seen; an upper bound on the tensor count
+    entries: usize,
+    /// `Some(true)` when the file held a `weight_map` object, `Some(false)`
+    /// when it held a `weight_map` of some other shape, `None` when absent
+    weight_map: Option<bool>,
+}
+
+impl<'de> Deserialize<'de> for ShardIndex {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        struct IndexVisitor;
+        impl<'de> Visitor<'de> for IndexVisitor {
+            type Value = ShardIndex;
+
+            fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+                f.write_str("a safetensors index object")
+            }
+
+            fn visit_map<A>(self, mut map: A) -> Result<Self::Value, A::Error>
+            where
+                A: MapAccess<'de>,
+            {
+                let mut index = ShardIndex::default();
+                while let Some(key) = map.next_key::<String>()? {
+                    if key == "weight_map" {
+                        let mut weight_map = WeightMapSeed {
+                            index: &mut index,
+                        };
+                        map.next_value_seed(&mut weight_map)?;
+                    } else {
+                        map.next_value::<de::IgnoredAny>()?;
+                    }
+                }
+                Ok(index)
+            }
+        }
+        deserializer.deserialize_map(IndexVisitor)
+    }
+}
+
+/// Deserializer seed for the `weight_map` value: walks it entry by entry.
+struct WeightMapSeed<'a> {
+    /// index the shard names and the entry count are recorded into
+    index: &'a mut ShardIndex,
+}
+
+impl<'de> DeserializeSeed<'de> for &mut WeightMapSeed<'_> {
+    type Value = ();
+
+    fn deserialize<D>(self, deserializer: D) -> Result<(), D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        deserializer.deserialize_any(self)
+    }
+}
+
+impl<'de> Visitor<'de> for &mut WeightMapSeed<'_> {
+    type Value = ();
+
+    fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        f.write_str("an object mapping tensor names to shard file names")
+    }
+
+    fn visit_map<A>(self, mut map: A) -> Result<(), A::Error>
+    where
+        A: MapAccess<'de>,
+    {
+        self.index.weight_map = Some(true);
+        while map.next_key::<de::IgnoredAny>()?.is_some() {
+            let mut shard = ShardNameSeed {
+                shards: &mut self.index.shards,
+            };
+            map.next_value_seed(&mut shard)?;
+            self.index.entries += 1;
+        }
+        Ok(())
+    }
+
+    // `weight_map` present but not an object: the caller reports it as
+    // malformed rather than as an empty index.
+    fn visit_unit<E: de::Error>(self) -> Result<(), E> {
+        self.index.weight_map = Some(false);
+        Ok(())
+    }
+
+    fn visit_str<E: de::Error>(self, _v: &str) -> Result<(), E> {
+        self.index.weight_map = Some(false);
+        Ok(())
+    }
+
+    fn visit_string<E: de::Error>(self, _v: String) -> Result<(), E> {
+        self.index.weight_map = Some(false);
+        Ok(())
+    }
+
+    fn visit_seq<A>(self, mut seq: A) -> Result<(), A::Error>
+    where
+        A: SeqAccess<'de>,
+    {
+        self.index.weight_map = Some(false);
+        while seq.next_element::<de::IgnoredAny>()?.is_some() {}
+        Ok(())
+    }
+
+    fn visit_bool<E: de::Error>(self, _v: bool) -> Result<(), E> {
+        self.index.weight_map = Some(false);
+        Ok(())
+    }
+
+    fn visit_i64<E: de::Error>(self, _v: i64) -> Result<(), E> {
+        self.index.weight_map = Some(false);
+        Ok(())
+    }
+
+    fn visit_u64<E: de::Error>(self, _v: u64) -> Result<(), E> {
+        self.index.weight_map = Some(false);
+        Ok(())
+    }
+
+    fn visit_f64<E: de::Error>(self, _v: f64) -> Result<(), E> {
+        self.index.weight_map = Some(false);
+        Ok(())
+    }
+}
+
+/// Deserializer seed for one `weight_map` value: records a shard name on its
+/// first sighting and ignores every other JSON type.
+struct ShardNameSeed<'a> {
+    /// distinct shard names seen so far
+    shards: &'a mut Vec<String>,
+}
+
+impl<'de> DeserializeSeed<'de> for &mut ShardNameSeed<'_> {
+    type Value = ();
+
+    fn deserialize<D>(self, deserializer: D) -> Result<(), D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        deserializer.deserialize_any(self)
+    }
+}
+
+impl<'de> Visitor<'de> for &mut ShardNameSeed<'_> {
+    type Value = ();
+
+    fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        f.write_str("a shard file name")
+    }
+
+    fn visit_str<E: de::Error>(self, v: &str) -> Result<(), E> {
+        if !self.shards.iter().any(|s| s == v) {
+            self.shards.push(v.to_owned());
+        }
+        Ok(())
+    }
+
+    fn visit_string<E: de::Error>(self, v: String) -> Result<(), E> {
+        if !self.shards.iter().any(|s| s == &v) {
+            self.shards.push(v);
+        }
+        Ok(())
+    }
+
+    // A non-string shard name names nothing; the index still has to name at
+    // least one shard, which the caller checks.
+    fn visit_bool<E: de::Error>(self, _v: bool) -> Result<(), E> {
+        Ok(())
+    }
+
+    fn visit_i64<E: de::Error>(self, _v: i64) -> Result<(), E> {
+        Ok(())
+    }
+
+    fn visit_u64<E: de::Error>(self, _v: u64) -> Result<(), E> {
+        Ok(())
+    }
+
+    fn visit_f64<E: de::Error>(self, _v: f64) -> Result<(), E> {
+        Ok(())
+    }
+
+    fn visit_unit<E: de::Error>(self) -> Result<(), E> {
+        Ok(())
+    }
+
+    fn visit_seq<A>(self, mut seq: A) -> Result<(), A::Error>
+    where
+        A: SeqAccess<'de>,
+    {
+        while seq.next_element::<de::IgnoredAny>()?.is_some() {}
+        Ok(())
+    }
+
+    fn visit_map<A>(self, mut map: A) -> Result<(), A::Error>
+    where
+        A: MapAccess<'de>,
+    {
+        while map.next_key::<de::IgnoredAny>()?.is_some() {
+            map.next_value::<de::IgnoredAny>()?;
+        }
+        Ok(())
     }
 }
 
@@ -279,25 +507,20 @@ impl StRepo {
             });
         }
         let idx_p = path.join("model.safetensors.index.json");
-        let idx: Value = serde_json::from_slice(&std::fs::read(&idx_p)?)?;
-        let wm = idx
-            .get("weight_map")
-            .and_then(Value::as_object)
-            .ok_or_else(|| StError::Malformed("weight_map".into()))?;
-        let mut shards: Vec<String> = wm
-            .values()
-            .filter_map(Value::as_str)
-            .map(str::to_owned)
-            .collect();
+        // Stream the 3.5 MB index: only the distinct shard names are kept.
+        let idx: ShardIndex = serde_json::from_slice(&std::fs::read(&idx_p)?)?;
+        if idx.weight_map != Some(true) {
+            return Err(StError::Malformed("weight_map".into()));
+        }
+        let mut shards = idx.shards;
         shards.sort();
-        shards.dedup();
         if shards.is_empty() {
             // An index with no shards names no tensors: returning an empty repo
             // here would surface much later as a missing-weight failure.
             return Err(StError::NoShards(path.display().to_string()));
         }
         let mut files = Vec::with_capacity(shards.len());
-        let mut tensors = HashMap::with_capacity(wm.len());
+        let mut tensors = HashMap::with_capacity(idx.entries);
         for (i, s) in shards.iter().enumerate() {
             let rel = Path::new(s);
             if rel.is_absolute()
@@ -315,9 +538,13 @@ impl StRepo {
             let f = StFile::open(path.join(rel))?;
             for (n, t) in &f.tensors {
                 // A name that lives in two shards would silently resolve to the
-                // last file opened, so a broken index must fail loudly.
-                if tensors.insert(n.clone(), (i, t.clone())).is_some() {
-                    return Err(StError::DuplicateTensor(n.clone()));
+                // last file opened, so a broken index must fail loudly. One
+                // lookup: `insert` + `is_some` would hash the name twice.
+                match tensors.entry(n.clone()) {
+                    Entry::Occupied(_) => return Err(StError::DuplicateTensor(n.clone())),
+                    Entry::Vacant(slot) => {
+                        slot.insert((i, t.clone()));
+                    }
                 }
             }
             files.push(f);
@@ -546,5 +773,112 @@ mod tests {
             "{err:?}"
         );
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// Fresh temp dir for an index test, wiped first so reruns are clean.
+    fn index_dir(name: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "inkwell-st-index-{name}-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create index test dir");
+        dir
+    }
+
+    #[test]
+    fn index_shards_are_deduplicated_while_streaming() {
+        let dir = index_dir("dedup");
+        std::fs::write(dir.join("a.safetensors"), st_bytes(&[2], [0, 2], b"ab"))
+            .expect("write shard");
+        // Two tensor entries naming one shard; `\u002e` makes the second value a
+        // JSON-escaped string, so both visitor paths are exercised.
+        std::fs::write(
+            dir.join("model.safetensors.index.json"),
+            concat!(
+                r#"{"__metadata__":{"format":"pt"},"#,
+                r#""weight_map":{"x":"a.safetensors","y":"a\u002esafetensors"}}"#
+            ),
+        )
+        .expect("write index");
+        let repo = StRepo::open(&dir).expect("an index naming one shard opens");
+        assert_eq!(repo.files.len(), 1, "both entries name the same shard");
+        assert_eq!(repo.data("x"), Some(&b"ab"[..]));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn rejects_index_without_a_usable_weight_map() {
+        for (name, index) in [
+            ("absent", r#"{"metadata":{"format":"pt"}}"#),
+            ("null", r#"{"weight_map":null}"#),
+            ("string", r#"{"weight_map":"a.safetensors"}"#),
+            ("array", r#"{"weight_map":["a.safetensors"]}"#),
+            ("number", r#"{"weight_map":3}"#),
+        ] {
+            let dir = index_dir(name);
+            std::fs::write(dir.join("a.safetensors"), st_bytes(&[2], [0, 2], b"ab"))
+                .expect("write shard");
+            std::fs::write(dir.join("model.safetensors.index.json"), index)
+                .expect("write index");
+            let err = StRepo::open(&dir).expect_err("index without weight_map must fail");
+            assert!(
+                matches!(err, StError::Malformed(ref m) if m == "weight_map"),
+                "{name}: {err:?}"
+            );
+            let _ = std::fs::remove_dir_all(dir);
+        }
+    }
+
+    #[test]
+    fn rejects_malformed_index_json() {
+        let dir = index_dir("bad-json");
+        std::fs::write(dir.join("a.safetensors"), st_bytes(&[2], [0, 2], b"ab"))
+            .expect("write shard");
+        std::fs::write(
+            dir.join("model.safetensors.index.json"),
+            r#"{"weight_map":{"x":"#,
+        )
+        .expect("write index");
+        let err = StRepo::open(&dir).expect_err("truncated index json must be rejected");
+        assert!(matches!(err, StError::Json(_)), "{err:?}");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn index_with_only_non_string_shards_names_no_shard() {
+        let dir = index_dir("non-string");
+        std::fs::write(dir.join("a.safetensors"), st_bytes(&[2], [0, 2], b"ab"))
+            .expect("write shard");
+        // every value type that is not a string names no shard
+        std::fs::write(
+            dir.join("model.safetensors.index.json"),
+            concat!(
+                r#"{"weight_map":{"a":1,"b":[1,2],"c":{"k":"v"},"#,
+                r#""d":null,"e":true,"f":1.5}}"#
+            ),
+        )
+        .expect("write index");
+        let err = StRepo::open(&dir).expect_err("an index with no shard name must be rejected");
+        assert!(matches!(err, StError::NoShards(_)), "{err:?}");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// Set `INKWELL_ST_REPO` to a sharded checkpoint directory: the streamed
+    /// index must resolve every shard and every tensor of the real file.
+    #[test]
+    #[ignore = "needs a sharded checkpoint; set INKWELL_ST_REPO"]
+    fn real_repo_index_opens() {
+        let Some(dir) = std::env::var_os("INKWELL_ST_REPO") else {
+            return;
+        };
+        let repo = StRepo::open(&dir).expect("open INKWELL_ST_REPO");
+        println!(
+            "repo: {} shards, {} tensors",
+            repo.files.len(),
+            repo.tensors.len()
+        );
+        assert_eq!(repo.files.len(), 2);
+        assert!(repo.tensors.len() > 30_000);
     }
 }

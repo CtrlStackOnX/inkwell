@@ -122,20 +122,37 @@ fn meta_f32(m: &MetaMap, k: &str) -> Result<f32, ConfigError> {
     f32v(get(m, k)?, k)
 }
 
-fn arr(m: &MetaMap, k: &str, i: usize) -> Result<u32, ConfigError> {
-    match get(m, k)? {
-        MetaValue::Arr(items) => {
-            if items.is_empty() {
-                return Err(ConfigError::EmptyArray(k.to_owned()));
+/// Element `idx` of an integer metadata array.
+///
+/// Arrays are read through the GGUF reader's lazy [`inkwell_gguf::NumArr`]
+/// span, so a 24-entry per-layer array costs no allocation at open time.
+fn arr(file: &GgufFile, key: &str, idx: usize) -> Result<u32, ConfigError> {
+    match get(&file.meta, key)? {
+        MetaValue::NumArr(span) => {
+            let count = file.num_arr_len(*span);
+            if count == 0 {
+                return Err(ConfigError::EmptyArray(key.to_owned()));
             }
-            let elem = items.get(i).ok_or_else(|| {
-                ConfigError::ArrayTooShort(k.to_owned(), items.len(), i)
-            })?;
-            u32v(elem, k)
+            let elem = file
+                .num_arr_scalar(*span, idx)
+                .ok_or_else(|| ConfigError::ArrayTooShort(key.to_owned(), count, idx))?;
+            u32v(&elem, key)
         }
-        _ => Err(ConfigError::WrongType(k.to_owned(), "array")),
+        _ => Err(ConfigError::WrongType(key.to_owned(), "integer array")),
     }
 }
+
+/// `inkling2_loop.attention.sliding_window_pattern`, if the checkpoint has it.
+const SLIDING_WINDOW_PATTERN: &str = "inkling2_loop.attention.sliding_window_pattern";
+
+/// Passes the loop region may repeat. `n_loop` multiplies the layer count, so
+/// an unbounded value makes [`InklingConfig::n_visits`] saturate and
+/// `inkwell_graph::build_schedule` reserve hundreds of gigabytes.
+const MAX_LOOP_PASSES: u32 = 64;
+
+/// Layer visits per token the scheduler accepts (a 24-layer model with 3
+/// passes needs 48; a 128-layer model with 8 passes needs 1080).
+const MAX_VISITS: u32 = 1024;
 
 impl InklingConfig {
     /// Read `inkling2_loop` config from GGUF metadata.
@@ -156,8 +173,8 @@ impl InklingConfig {
             loop_end: meta_u32(m, "inkling2_loop.loop.end")?,
             loop_gate_rank: meta_u32(m, "inkling2_loop.loop.gate_rank")?,
             n_embd: meta_u32(m, "inkling2_loop.embedding_length")?,
-            n_head: arr(m, "inkling2_loop.attention.head_count", 0)?,
-            n_head_kv: arr(m, "inkling2_loop.attention.head_count_kv", 0)?,
+            n_head: arr(g, "inkling2_loop.attention.head_count", 0)?,
+            n_head_kv: arr(g, "inkling2_loop.attention.head_count_kv", 0)?,
             head_dim: meta_u32(m, "inkling2_loop.attention.key_length")?,
             n_rel: meta_u32(m, "inkling2_loop.attention.relative_length")?,
             rel_extent: meta_u32(m, "inkling2_loop.attention.relative_extent")?,
@@ -181,6 +198,13 @@ impl InklingConfig {
             rms_eps: meta_f32(m, "inkling2_loop.attention.layer_norm_rms_epsilon")?,
         };
         cfg.validate()?;
+        // The per-layer sliding-window pattern must agree with the layer layout
+        // `is_conv_layer` derives from `attn_res_block_size`; a mismatch means
+        // the checkpoint disagrees with its own config, so refuse it instead of
+        // running full attention on layers the weights were not trained for.
+        if m.contains_key(SLIDING_WINDOW_PATTERN) {
+            check_sliding_window_pattern(g, &cfg)?;
+        }
         Ok(cfg)
     }
 
@@ -201,6 +225,7 @@ impl InklingConfig {
             ("head_dim", self.head_dim),
             ("n_embd", self.n_embd),
             ("n_expert", self.n_expert),
+            ("n_expert_used", self.n_expert_used),
             ("expert_ff", self.expert_ff),
             ("n_rel", self.n_rel),
             ("loop_gate_rank", self.loop_gate_rank),
@@ -209,6 +234,8 @@ impl InklingConfig {
             ("swa", self.swa),
             ("rel_extent", self.rel_extent),
             ("vocab", self.vocab),
+            // The head writes `vocab_unpadded` logits; a zero would emit none.
+            ("vocab_unpadded", self.vocab_unpadded),
             ("ctx_train", self.ctx_train),
             ("log_scale_floor", self.log_scale_floor),
             ("sconv_l_cache", self.sconv_l_cache),
@@ -216,6 +243,14 @@ impl InklingConfig {
             if v == 0 {
                 return Err(ConfigError::Invalid(format!("{name} must be > 0")));
             }
+        }
+        // `n_loop` repeats the loop region: unbounded it saturates `n_visits`
+        // and sizes a multi-hundred-GB visit vector downstream.
+        if self.n_loop > MAX_LOOP_PASSES {
+            return Err(ConfigError::Invalid(format!(
+                "n_loop {} exceeds {MAX_LOOP_PASSES} passes",
+                self.n_loop
+            )));
         }
         // A NaN/inf scale or clip would propagate into every kernel that
         // multiplies by it.
@@ -240,16 +275,7 @@ impl InklingConfig {
                 self.rms_eps
             )));
         }
-        // Attention width is `n_head * head_dim`; reject a product that cannot
-        // be represented before it reaches the kernels. (No equality with
-        // `n_embd`: `attn_q` is [n_embd, n_head*head_dim] — 3072 vs 2304 on
-        // the shipped checkpoint.)
-        if self.n_head.checked_mul(self.head_dim).is_none() {
-            return Err(ConfigError::Invalid(format!(
-                "n_head {} * head_dim {} overflows u32",
-                self.n_head, self.head_dim
-            )));
-        }
+        self.check_attention_width()?;
         if self.vocab_unpadded > self.vocab {
             return Err(ConfigError::Invalid(format!(
                 "vocab_unpadded {} > vocab {}",
@@ -272,6 +298,51 @@ impl InklingConfig {
             return Err(ConfigError::Invalid(format!(
                 "n_expert_used {} > n_expert {}",
                 self.n_expert_used, self.n_expert
+            )));
+        }
+        // Bounded once the loop bounds are legal, so `n_visits` cannot saturate.
+        let visits = self.n_visits();
+        if visits > MAX_VISITS {
+            return Err(ConfigError::Invalid(format!(
+                "n_visits {visits} exceeds {MAX_VISITS} layer visits"
+            )));
+        }
+        Ok(())
+    }
+
+    /// Reject attention widths that cannot be represented as `u32`.
+    ///
+    /// `inkwell-graph` computes `n_head_kv * head_dim` and `2 * kv_dim + n_embd`
+    /// to lay the K/V/post-conv blocks out in one buffer, so both products must
+    /// fit before the schedule is built.
+    ///
+    /// # Errors
+    /// `ConfigError::Invalid` naming the field whose product overflows.
+    fn check_attention_width(&self) -> Result<(), ConfigError> {
+        // Attention width is `n_head * head_dim`; reject a product that cannot
+        // be represented before it reaches the kernels. (No equality with
+        // `n_embd`: `attn_q` is [n_embd, n_head*head_dim] — 3072 vs 2304 on
+        // the shipped checkpoint.)
+        if self.n_head.checked_mul(self.head_dim).is_none() {
+            return Err(ConfigError::Invalid(format!(
+                "n_head {} * head_dim {} overflows u32",
+                self.n_head, self.head_dim
+            )));
+        }
+        let Some(kv_dim) = self.n_head_kv.checked_mul(self.head_dim) else {
+            return Err(ConfigError::Invalid(format!(
+                "n_head_kv {} * head_dim {} overflows u32",
+                self.n_head_kv, self.head_dim
+            )));
+        };
+        if kv_dim
+            .checked_mul(2)
+            .and_then(|v| v.checked_add(self.n_embd))
+            .is_none()
+        {
+            return Err(ConfigError::Invalid(format!(
+                "2 * n_head_kv * head_dim ({kv_dim}) + n_embd {} overflows u32",
+                self.n_embd
             )));
         }
         Ok(())
@@ -348,6 +419,42 @@ impl InklingConfig {
     }
 }
 
+/// Verify `inkling2_loop.attention.sliding_window_pattern` against the layer
+/// layout.
+///
+/// The array holds one `bool` per layer, `true` for a sliding-window layer and
+/// `false` for a conv-gated full-attention layer — the shipped checkpoint has
+/// `false` at layers `5, 11, 17, 23`, exactly the `l % 6 == 5` conv layers. A
+/// length or polarity mismatch means the checkpoint and `attn_res_block_size`
+/// disagree about which layers run full attention, so the whole config is
+/// untrustworthy.
+fn check_sliding_window_pattern(g: &GgufFile, cfg: &InklingConfig) -> Result<(), ConfigError> {
+    let key = SLIDING_WINDOW_PATTERN;
+    let Some(pattern) = g.meta_num_arr(key) else {
+        return Err(ConfigError::WrongType(key.to_owned(), "bool array"));
+    };
+    let n = g.num_arr_len(pattern);
+    if n != cfg.n_layer as usize {
+        return Err(ConfigError::Invalid(format!(
+            "{key} has {n} entries but n_layer is {}",
+            cfg.n_layer
+        )));
+    }
+    for layer in 0..cfg.n_layer {
+        let Some(sliding) = g.num_arr_get_bool(pattern, layer as usize) else {
+            return Err(ConfigError::WrongType(key.to_owned(), "bool array"));
+        };
+        let want = !cfg.is_conv_layer(layer);
+        if sliding != want {
+            return Err(ConfigError::Invalid(format!(
+                "{key}[{layer}] is {sliding}, expected {want}: layer {layer} is {}",
+                if want { "sliding-window" } else { "conv-gated full attention" }
+            )));
+        }
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -356,6 +463,7 @@ mod tests {
         U32(u32),
         F32(f32),
         U32Arr(Vec<u32>),
+        BoolArr(Vec<bool>),
     }
 
     fn push_str(out: &mut Vec<u8>, s: &str) {
@@ -380,6 +488,14 @@ mod tests {
                 out.extend_from_slice(&(xs.len() as u64).to_le_bytes());
                 for x in xs {
                     out.extend_from_slice(&x.to_le_bytes());
+                }
+            }
+            TestMeta::BoolArr(xs) => {
+                out.extend_from_slice(&9u32.to_le_bytes());
+                out.extend_from_slice(&7u32.to_le_bytes());
+                out.extend_from_slice(&(xs.len() as u64).to_le_bytes());
+                for b in xs {
+                    out.push(u8::from(*b));
                 }
             }
         }
@@ -454,21 +570,39 @@ mod tests {
         InklingConfig::from_gguf(&gguf).expect_err("config must be rejected")
     }
 
+    /// Replace one entry of `valid_entries`.
+    fn set_entry(entries: &mut [(&'static str, TestMeta)], key: &str, value: TestMeta) {
+        for (k, v) in entries.iter_mut() {
+            if *k == key {
+                *v = value;
+                return;
+            }
+        }
+        panic!("fixture key {key} is missing");
+    }
+
     /// Replace one entry of `valid_entries` and expect `ConfigError::Invalid`.
     fn invalid(key: &str, value: TestMeta) -> ConfigError {
         let mut entries = valid_entries();
-        let mut found = false;
-        for (k, v) in &mut entries {
-            if *k == key {
-                *v = value;
-                found = true;
-                break;
-            }
-        }
-        assert!(found, "fixture key {key} is missing");
+        set_entry(&mut entries, key, value);
         let err = config_error(&entries);
         assert!(matches!(err, ConfigError::Invalid(_)), "got {err:?}");
         err
+    }
+
+    /// `valid_entries` reshaped into a 6-layer model with block size 6 (only
+    /// layer 5 is conv-gated), plus the given sliding-window pattern.
+    fn pattern_entries(pattern: Vec<bool>) -> Vec<(&'static str, TestMeta)> {
+        let mut entries = valid_entries();
+        set_entry(&mut entries, "inkling2_loop.block_count", TestMeta::U32(6));
+        set_entry(&mut entries, "inkling2_loop.loop.start", TestMeta::U32(1));
+        set_entry(&mut entries, "inkling2_loop.loop.end", TestMeta::U32(6));
+        set_entry(&mut entries, "inkling2_loop.attn_res.block_size", TestMeta::U32(6));
+        entries.push((
+            SLIDING_WINDOW_PATTERN,
+            TestMeta::BoolArr(pattern),
+        ));
+        entries
     }
 
     #[test]
@@ -773,6 +907,110 @@ mod tests {
         // padding the vocab (unpadded < vocab) stays legal
         cfg.vocab_unpadded = cfg.vocab - 1;
         cfg.validate().expect("padded vocab is valid");
+    }
+
+    #[test]
+    fn huge_loop_count_is_rejected() {
+        let err = invalid("inkling2_loop.loop.count", TestMeta::U32(4_000_000_000));
+        assert!(err.to_string().contains("n_loop"), "{err}");
+        let mut cfg = InklingConfig::rexl3();
+        cfg.n_loop = MAX_LOOP_PASSES + 1;
+        assert!(cfg.validate().unwrap_err().to_string().contains("n_loop"));
+        // the cap itself is still legal (6 + 12 * 64 + 6 = 780 visits)
+        cfg.n_loop = MAX_LOOP_PASSES;
+        assert_eq!(cfg.n_visits(), 780);
+        cfg.validate().expect("the pass cap is allowed");
+    }
+
+    #[test]
+    fn visit_count_is_bounded() {
+        // A forged header with a million layers would reserve a million visits.
+        let mut entries = valid_entries();
+        set_entry(&mut entries, "inkling2_loop.block_count", TestMeta::U32(1_000_000));
+        let err = config_error(&entries);
+        assert!(matches!(err, ConfigError::Invalid(_)), "{err:?}");
+        assert!(err.to_string().contains("n_visits"), "{err}");
+
+        let mut cfg = InklingConfig::rexl3();
+        cfg.n_layer = 300;
+        cfg.loop_end = 300;
+        cfg.n_loop = 4;
+        assert!(cfg.n_visits() > MAX_VISITS);
+        assert!(cfg.validate().unwrap_err().to_string().contains("n_visits"));
+        // under the bound the same shape validates
+        cfg.n_loop = 3;
+        assert_eq!(cfg.n_visits(), 6 + 294 * 3);
+        cfg.validate().expect("888 visits is allowed");
+    }
+
+    #[test]
+    fn kv_width_overflow_is_rejected() {
+        let mut cfg = InklingConfig::rexl3();
+        // n_head_kv * head_dim overflows u32
+        cfg.n_head_kv = u32::MAX / 64;
+        let err = cfg.validate().unwrap_err().to_string();
+        assert!(err.contains("n_head_kv"), "{err}");
+        assert!(err.contains("overflows"), "{err}");
+        // kv_dim fits u32 but 2 * kv_dim + n_embd does not (2.56e9 * 2)
+        cfg.n_head_kv = 20_000_000;
+        let err = cfg.validate().unwrap_err().to_string();
+        assert!(err.contains("n_head_kv"), "{err}");
+        assert!(err.contains("overflows"), "{err}");
+        // a legal width still passes
+        cfg.n_head_kv = 8;
+        cfg.validate().expect("restored config is valid");
+    }
+
+    #[test]
+    fn zero_expert_used_and_unpadded_vocab_are_rejected() {
+        let err = invalid("inkling2_loop.expert_used_count", TestMeta::U32(0));
+        assert!(err.to_string().contains("n_expert_used"), "{err}");
+        let err = invalid("inkling2_loop.vocab_size_unpadded", TestMeta::U32(0));
+        assert!(err.to_string().contains("vocab_unpadded"), "{err}");
+    }
+
+    #[test]
+    fn sliding_window_pattern_must_match_the_layer_layout() {
+        // 6 layers, block size 6: only layer 5 is conv-gated, so only index 5
+        // disables the sliding window.
+        let good = vec![true, true, true, true, true, false];
+        let cfg = InklingConfig::from_gguf(&fixture(&pattern_entries(good.clone())))
+            .expect("matching pattern is accepted");
+        assert_eq!(cfg.n_layer, 6);
+        let conv: Vec<u32> = (0..cfg.n_layer).filter(|&l| cfg.is_conv_layer(l)).collect();
+        assert_eq!(conv, vec![5]);
+
+        // wrong polarity on the conv layer
+        let mut flipped = good.clone();
+        flipped[5] = true;
+        let err = config_error(&pattern_entries(flipped));
+        assert!(matches!(err, ConfigError::Invalid(_)), "{err:?}");
+        assert!(err.to_string().contains("sliding_window_pattern[5]"), "{err}");
+
+        // wrong polarity on a sliding-window layer
+        let mut flipped = good.clone();
+        flipped[0] = false;
+        let err = config_error(&pattern_entries(flipped));
+        assert!(err.to_string().contains("sliding_window_pattern[0]"), "{err}");
+
+        // length mismatch, short and long
+        for pattern in [vec![true; 5], vec![true; 7]] {
+            let err = config_error(&pattern_entries(pattern));
+            assert!(err.to_string().contains("entries but n_layer is 6"), "{err}");
+        }
+
+        // an integer array is not a bool pattern
+        let mut entries = pattern_entries(good);
+        set_entry(
+            &mut entries,
+            SLIDING_WINDOW_PATTERN,
+            TestMeta::U32Arr(vec![1, 1, 1, 1, 1, 0]),
+        );
+        let err = config_error(&entries);
+        assert!(
+            matches!(err, ConfigError::WrongType(ref k, _) if k == SLIDING_WINDOW_PATTERN),
+            "{err:?}"
+        );
     }
 
     #[test]

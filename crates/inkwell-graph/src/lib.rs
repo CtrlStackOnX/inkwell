@@ -60,8 +60,6 @@ pub enum Op {
     Proj {
         /// weight tensor
         w: W,
-        /// semantic tag for the backend kernel picker
-        tag: ProjTag,
     },
     /// L2 clip to `threshold` with optional per-channel scale
     Clip {
@@ -110,27 +108,6 @@ pub enum Op {
     Head,
 }
 
-/// Projection tags so the backend can pick fused kernels.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ProjTag {
-    /// Q projection
-    Q,
-    /// K projection
-    K,
-    /// V projection
-    V,
-    /// relative-position head
-    Rel,
-    /// attention sink projection
-    Sink,
-    /// dynamic conv tap projections
-    ConvTap,
-    /// attention output
-    AttnOut,
-    /// the other LoRA/misc projection
-    Other,
-}
-
 /// One visit of the 48-visit schedule.
 #[derive(Debug)]
 pub struct Visit {
@@ -177,11 +154,11 @@ fn layer_ops(cfg: &InklingConfig, layer: u32, pass: u32) -> Vec<Op> {
     }
 
     // 4. projections
-    ops.push(Op::Proj { w: W("attn_q"), tag: ProjTag::Q });
-    ops.push(Op::Proj { w: W("attn_k"), tag: ProjTag::K });
-    ops.push(Op::Proj { w: W("attn_v"), tag: ProjTag::V });
-    ops.push(Op::Proj { w: W("attn_rel"), tag: ProjTag::Rel });
-    ops.push(Op::Proj { w: W("attn_sink_proj"), tag: ProjTag::Sink });
+    ops.push(Op::Proj { w: W("attn_q") });
+    ops.push(Op::Proj { w: W("attn_k") });
+    ops.push(Op::Proj { w: W("attn_v") });
+    ops.push(Op::Proj { w: W("attn_rel") });
+    ops.push(Op::Proj { w: W("attn_sink_proj") });
 
     // 5. clips + conv
     ops.push(Op::Clip { scale: Some(W("attn_q_clip")), threshold: cfg.qk_clip });
@@ -206,7 +183,7 @@ fn layer_ops(cfg: &InklingConfig, layer: u32, pass: u32) -> Vec<Op> {
     ops.push(Op::RelBiasTable);
     ops.push(Op::Attn { full: conv });
     ops.push(Op::GateMul { w: W("attn_gate") });
-    ops.push(Op::Proj { w: W("attn_output"), tag: ProjTag::AttnOut });
+    ops.push(Op::Proj { w: W("attn_output") });
     ops.push(Op::ShortConv {
         w: W("attn_post_conv"),
         dynamic: None,

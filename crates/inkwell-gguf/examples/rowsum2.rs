@@ -1,3 +1,4 @@
+//! Sum the `f32` contents of the per-layer norm and conv weights.
 use inkwell_gguf::GgufFile;
 fn main() {
     let g = GgufFile::open(std::env::args().nth(1).unwrap()).unwrap();

@@ -1,3 +1,4 @@
+//! Dump the raw `blk.0.attn_q.weight` bytes to `/tmp/attn_q_q6k.bin`.
 use inkwell_gguf::GgufFile;
 fn main() {
     let g = GgufFile::open(std::env::args().nth(1).unwrap()).unwrap();

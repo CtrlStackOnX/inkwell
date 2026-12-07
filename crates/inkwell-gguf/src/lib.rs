@@ -3,17 +3,36 @@
 //! Metadata strings are kept as `GgufStr` spans `(start, len)` into the backing
 //! bytes. Homogeneous string arrays (`tokenizer.ggml.tokens` = 200k entries,
 //! `tokenizer.ggml.merges` = 424k entries) become a [`StrArr`]: start offset
-//! plus count, resolved by [`GgufStrIter`] on demand. Opening a file allocates
-//! nothing per metadata string, and a low-cost scan still rejects a truncated
-//! or forged array before [`GgufFile::open`] returns.
+//! plus count, resolved by [`GgufStrIter`] on demand. Homogeneous fixed-width
+//! scalar arrays (`tokenizer.ggml.token_type` = 200k entries, the per-layer
+//! head counts) become a [`NumArr`]: start offset, count and element tag, read
+//! through [`GgufFile::num_arr_scalar`] and friends. Opening a file allocates
+//! nothing per metadata string or array element, and a low-cost validation pass
+//! still rejects a truncated or forged array before [`GgufFile::open`] returns.
+//!
+//! Header counts and dimensions are attacker-controlled, so they are bounded
+//! ([`MAX_TENSORS`], [`MAX_KV`], [`MAX_DIMS`]) and every preallocation is capped
+//! by the bytes the file actually holds: a forged header returns [`GgufError`]
+//! instead of aborting the process on a multi-gigabyte `Vec::with_capacity`.
 
 use memmap2::Mmap;
 use std::borrow::Cow;
+use std::collections::hash_map::Entry;
 use std::collections::HashMap;
 use std::fs::File;
 use std::ops::Deref;
 use std::path::Path;
 use thiserror::Error;
+
+/// Most dimensions one tensor may declare. ggml uses at most 4; 8 is generous
+/// and keeps a forged `n_dims` from sizing a multi-gigabyte `Vec<u64>`.
+const MAX_DIMS: usize = 8;
+
+/// Most tensors one file may declare (`1 << 20`).
+const MAX_TENSORS: usize = 1 << 20;
+
+/// Most metadata entries one file may declare (`1 << 20`).
+const MAX_KV: usize = 1 << 20;
 
 /// Errors from opening or parsing a GGUF file.
 #[derive(Error, Debug)]
@@ -43,9 +62,12 @@ pub enum GgufError {
     /// tensor data range extends outside the file
     #[error("tensor {0} data range extends outside the file")]
     TensorOutOfBounds(String),
-    /// `general.alignment` is not a usable power of two
-    #[error("invalid general.alignment {0}: must be a power of two below 1 MiB")]
-    InvalidAlignment(u64),
+    /// `general.alignment` is not an integer, or not a usable power of two
+    #[error("invalid general.alignment: {0}")]
+    InvalidAlignment(String),
+    /// a header count or shape is outside the range the reader accepts
+    #[error("invalid value: {0}")]
+    InvalidValue(String),
     /// metadata value type tag with no known layout
     #[error("unknown metadata value type {0}")]
     UnknownMetaType(u32),
@@ -98,6 +120,46 @@ impl StrArr {
     #[must_use]
     pub fn is_empty(&self) -> bool {
         self.count == 0
+    }
+}
+
+/// A homogeneous fixed-width array stored in the file, unresolved.
+///
+/// Elements are packed back to back starting at `start`, with no padding:
+/// the array occupies `count * elem_size` bytes. Opening a file validates the
+/// span once and stores these 24 bytes in the metadata map, so a 200,058-entry
+/// `tokenizer.ggml.token_type` costs nothing at open time instead of 800 KB of
+/// element storage plus a `MetaValue` per element.
+///
+/// Read elements with [`GgufFile::num_arr_len`], [`GgufFile::num_arr_scalar`],
+/// [`GgufFile::num_arr_get_u64`] and [`GgufFile::num_arr_get_bool`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+pub struct NumArr {
+    /// byte offset from the start of the file of the first element
+    pub start: u64,
+    /// number of elements
+    pub count: u64,
+    /// GGUF scalar tag of the element type (`0..=7`, `10..=12`)
+    pub elem_type: u32,
+}
+
+impl NumArr {
+    /// Number of elements in the array.
+    #[must_use]
+    pub fn len(&self) -> usize {
+        usize::try_from(self.count).unwrap_or(usize::MAX)
+    }
+
+    /// Whether the array holds no elements.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.count == 0
+    }
+
+    /// Byte width of one element, `None` for a tag with no fixed width.
+    #[must_use]
+    pub fn elem_size(&self) -> Option<usize> {
+        elem_size(self.elem_type)
     }
 }
 
@@ -170,7 +232,7 @@ impl Iterator for GgufStrIter<'_> {
 }
 
 /// A GGUF metadata value (single scalar or homogeneous array).
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 #[non_exhaustive]
 pub enum MetaValue {
     /// `uint8`
@@ -197,8 +259,8 @@ pub enum MetaValue {
     Bool(bool),
     /// UTF-8 string, stored as a span into the backing bytes
     Str(GgufStr),
-    /// homogeneous array of scalars
-    Arr(Vec<MetaValue>),
+    /// homogeneous fixed-width array, stored as a byte span
+    NumArr(NumArr),
     /// homogeneous array of strings, stored as a start offset plus a count
     StrArr(StrArr),
 }
@@ -364,6 +426,26 @@ impl<'a> Reader<'a> {
             count,
         })
     }
+
+    /// Validate a fixed-width scalar array and record where it starts.
+    ///
+    /// The whole payload is one bounds check, so this is O(1) and allocates
+    /// nothing: a forged count either overflows the byte size or runs past the
+    /// end of the file.
+    fn num_arr(&mut self, elem_type: u32, count: u64) -> Result<NumArr, GgufError> {
+        let size = elem_size(elem_type).ok_or(GgufError::UnknownArrayElemType(elem_type))?;
+        let bytes = usize::try_from(count)
+            .ok()
+            .and_then(|n| n.checked_mul(size))
+            .ok_or(GgufError::Truncated(self.pos))?;
+        let start = self.pos;
+        self.take(bytes)?;
+        Ok(NumArr {
+            start: start as u64,
+            count,
+            elem_type,
+        })
+    }
 }
 
 impl GgufFile {
@@ -407,27 +489,84 @@ impl GgufFile {
         }
         let n_tensors = usize::try_from(r.u64()?).map_err(|_| GgufError::Truncated(r.pos))?;
         let n_kv = usize::try_from(r.u64()?).map_err(|_| GgufError::Truncated(r.pos))?;
+        // Both counts are attacker-controlled and size the maps built next.
+        // Reject absurd ones outright so a forged header returns an error
+        // instead of asking the allocator for gigabytes.
+        if n_tensors > MAX_TENSORS {
+            return Err(GgufError::InvalidValue(format!(
+                "header claims {n_tensors} tensors, max {MAX_TENSORS}"
+            )));
+        }
+        if n_kv > MAX_KV {
+            return Err(GgufError::InvalidValue(format!(
+                "header claims {n_kv} metadata entries, max {MAX_KV}"
+            )));
+        }
+        let meta = Self::read_meta(&mut r, n_kv)?;
+        let tensor_list = Self::read_tensors(&mut r, n_tensors)?;
 
-        // Count fields are attacker-controlled when opening an untrusted
-        // checkpoint. Do not preallocate their full claimed count: every KV
-        // entry needs at least a string length, type tag, and scalar payload,
-        // so a truncated small file cannot legitimately contain many entries.
-        let mut meta = HashMap::with_capacity(sane_cap(n_kv, r.b.len().saturating_sub(r.pos), 12));
+        let align = alignment(&meta)?;
+        let data_start = (r.pos as u64)
+            .checked_add(align - 1)
+            .ok_or_else(|| GgufError::SizeOverflow("tensor data alignment".to_owned()))?
+            / align
+            * align;
+        if data_start > file_len as u64 {
+            return Err(GgufError::Truncated(r.pos));
+        }
+        let tensors = Self::index_tensors(tensor_list, data_start, file_len)?;
+        Ok(GgufFile {
+            mmap: backing,
+            meta,
+            tensors,
+            data_start,
+        })
+    }
+
+    /// Read `n_kv` metadata entries into a map.
+    fn read_meta(r: &mut Reader, n_kv: usize) -> Result<HashMap<String, MetaValue>, GgufError> {
+        // Do not preallocate the claimed count: every KV entry needs at least a
+        // string length, type tag, and scalar payload, and one map slot is
+        // `size_of::<(String, MetaValue)>()` bytes, so a truncated small file
+        // cannot legitimately contain many entries.
+        let mut meta = HashMap::with_capacity(sane_cap(
+            n_kv,
+            r.b.len().saturating_sub(r.pos),
+            std::mem::size_of::<(String, MetaValue)>(),
+        ));
         for _ in 0..n_kv {
             let key = r.str()?;
-            let value = Self::value(&mut r)?;
-            if meta.contains_key(&key) {
-                return Err(GgufError::DuplicateKey(key));
+            let value = Self::value(r)?;
+            // Single lookup: `entry` reaches the slot once instead of hashing the
+            // key twice with `contains_key` + `insert`.
+            match meta.entry(key) {
+                Entry::Occupied(e) => return Err(GgufError::DuplicateKey(e.key().clone())),
+                Entry::Vacant(slot) => {
+                    slot.insert(value);
+                }
             }
-            meta.insert(key, value);
         }
+        Ok(meta)
+    }
 
-        let mut tensor_list =
-            Vec::with_capacity(sane_cap(n_tensors, r.b.len().saturating_sub(r.pos), 32));
+    /// Read `n_tensors` tensor table entries.
+    fn read_tensors(r: &mut Reader, n_tensors: usize) -> Result<Vec<TensorInfo>, GgufError> {
+        let mut tensor_list = Vec::with_capacity(sane_cap(
+            n_tensors,
+            r.b.len().saturating_sub(r.pos),
+            std::mem::size_of::<TensorInfo>(),
+        ));
         for _ in 0..n_tensors {
             let name = r.str()?;
             let n_dims = r.u32()? as usize;
-            let mut dims = Vec::with_capacity(sane_cap(n_dims, r.b.len().saturating_sub(r.pos), 8));
+            // ggml tensors are 1..=4-D; a forged 2^31-dim tensor would size a
+            // 17 GB `dims` vector before its first element was even read.
+            if n_dims > MAX_DIMS {
+                return Err(GgufError::InvalidValue(format!(
+                    "tensor {name} claims {n_dims} dims, max {MAX_DIMS}"
+                )));
+            }
+            let mut dims = Vec::with_capacity(n_dims);
             for _ in 0..n_dims {
                 dims.push(r.u64()?);
             }
@@ -454,16 +593,16 @@ impl GgufFile {
                 nbytes,
             });
         }
-        let align = alignment(&meta)?;
-        let pos = r.pos as u64;
-        let data_start = pos
-            .checked_add(align - 1)
-            .ok_or_else(|| GgufError::SizeOverflow("tensor data alignment".to_owned()))?
-            / align
-            * align;
-        if data_start > file_len as u64 {
-            return Err(GgufError::Truncated(r.pos));
-        }
+        Ok(tensor_list)
+    }
+
+    /// Build the name index, rejecting duplicate names and data ranges that
+    /// run past the end of the file.
+    fn index_tensors(
+        tensor_list: Vec<TensorInfo>,
+        data_start: u64,
+        file_len: usize,
+    ) -> Result<HashMap<String, TensorInfo>, GgufError> {
         let mut tensors = HashMap::with_capacity(tensor_list.len());
         for t in tensor_list {
             let rel_end = t
@@ -477,17 +616,14 @@ impl GgufFile {
                 return Err(GgufError::TensorOutOfBounds(t.name));
             }
             // One clone: the map key and the struct field are separate owners.
-            if tensors.contains_key(&t.name) {
-                return Err(GgufError::DuplicateTensor(t.name));
+            match tensors.entry(t.name.clone()) {
+                Entry::Occupied(e) => return Err(GgufError::DuplicateTensor(e.key().clone())),
+                Entry::Vacant(slot) => {
+                    slot.insert(t);
+                }
             }
-            tensors.insert(t.name.clone(), t);
         }
-        Ok(GgufFile {
-            mmap: backing,
-            meta,
-            tensors,
-            data_start,
-        })
+        Ok(tensors)
     }
 
     /// The whole file's bytes (`&g.mmap[..]` without going through `mmap`).
@@ -542,6 +678,85 @@ impl GgufFile {
         Some(self.str_arr_iter(self.meta_str_arr(key)?))
     }
 
+    /// A homogeneous fixed-width array metadata value, unresolved.
+    ///
+    /// Nothing is decoded here: the span was validated by the parser, so the
+    /// call is free. Read elements with [`Self::num_arr_scalar`],
+    /// [`Self::num_arr_get_u64`] or [`Self::num_arr_get_bool`].
+    #[must_use]
+    pub fn meta_num_arr(&self, key: &str) -> Option<NumArr> {
+        match self.meta.get(key)? {
+            MetaValue::NumArr(a) => Some(*a),
+            _ => None,
+        }
+    }
+
+    /// Number of elements in a [`NumArr`], zero for a span outside the map.
+    #[must_use]
+    pub fn num_arr_len(&self, arr: NumArr) -> usize {
+        match arr.elem_size() {
+            Some(size) if size != 0 => {
+                let bytes = usize::try_from(arr.start)
+                    .ok()
+                    .and_then(|s| self.mmap.len().checked_sub(s))
+                    .unwrap_or(0);
+                arr.len().min(bytes / size)
+            }
+            _ => 0,
+        }
+    }
+
+    /// Element `i` of a [`NumArr`] as the scalar [`MetaValue`] it encodes.
+    ///
+    /// Returns `None` when `i` is past the end, when the element type has no
+    /// fixed width, or when the span falls outside the backing bytes (the
+    /// parser rejects such files, so this only guards hand-built `NumArr`s).
+    #[must_use]
+    pub fn num_arr_scalar(&self, arr: NumArr, i: usize) -> Option<MetaValue> {
+        let elem = arr_elem(&self.mmap, arr, i)?;
+        Some(match arr.elem_type {
+            0 => MetaValue::U8(elem[0]),
+            1 => MetaValue::I8(i8::from_ne_bytes([elem[0]])),
+            2 => MetaValue::U16(u16::from_le_bytes(fixed(elem))),
+            3 => MetaValue::I16(i16::from_le_bytes(fixed(elem))),
+            4 => MetaValue::U32(u32::from_le_bytes(fixed(elem))),
+            5 => MetaValue::I32(i32::from_le_bytes(fixed(elem))),
+            6 => MetaValue::F32(f32::from_le_bytes(fixed(elem))),
+            7 => MetaValue::Bool(elem[0] != 0),
+            10 => MetaValue::U64(u64::from_le_bytes(fixed(elem))),
+            11 => MetaValue::I64(i64::from_le_bytes(fixed(elem))),
+            12 => MetaValue::F64(f64::from_le_bytes(fixed(elem))),
+            _ => return None,
+        })
+    }
+
+    /// Element `i` of a [`NumArr`] as a `u64`.
+    ///
+    /// Integer element types only; a negative signed element yields `None`.
+    #[must_use]
+    pub fn num_arr_get_u64(&self, arr: NumArr, i: usize) -> Option<u64> {
+        match self.num_arr_scalar(arr, i)? {
+            MetaValue::U8(x) => Some(u64::from(x)),
+            MetaValue::U16(x) => Some(u64::from(x)),
+            MetaValue::U32(x) => Some(u64::from(x)),
+            MetaValue::U64(x) => Some(x),
+            MetaValue::I8(x) => u64::try_from(x).ok(),
+            MetaValue::I16(x) => u64::try_from(x).ok(),
+            MetaValue::I32(x) => u64::try_from(x).ok(),
+            MetaValue::I64(x) => u64::try_from(x).ok(),
+            _ => None,
+        }
+    }
+
+    /// Element `i` of a [`NumArr`] as a `bool` (a `bool` array only).
+    #[must_use]
+    pub fn num_arr_get_bool(&self, arr: NumArr, i: usize) -> Option<bool> {
+        match self.num_arr_scalar(arr, i)? {
+            MetaValue::Bool(b) => Some(b),
+            _ => None,
+        }
+    }
+
     fn bytes_of(&self, s: GgufStr) -> &[u8] {
         span_bytes(&self.mmap, s)
     }
@@ -552,25 +767,14 @@ impl GgufFile {
             return Self::scalar(r, tag);
         }
         let elem_ty = r.u32()?;
-        if !is_scalar_tag(elem_ty) {
-            return Err(GgufError::UnknownArrayElemType(elem_ty));
-        }
-        let n = usize::try_from(r.u64()?).map_err(|_| GgufError::Truncated(r.pos))?;
-        // Every scalar is at least one byte, every string at least its 8-byte
-        // length prefix. Capping the reserve at the remaining file size keeps a
-        // forged length from causing a huge allocation before the first bounds
-        // check.
-        let remaining = r.b.len().saturating_sub(r.pos);
+        let count = r.u64()?;
         if elem_ty == 8 {
             // Validated in place: no per-element span is stored.
-            let count = u64::try_from(n).map_err(|_| GgufError::Truncated(r.pos))?;
             return Ok(MetaValue::StrArr(r.str_arr(count)?));
         }
-        let mut items = Vec::with_capacity(sane_cap(n, remaining, 1));
-        for _ in 0..n {
-            items.push(Self::scalar(r, elem_ty)?);
-        }
-        Ok(MetaValue::Arr(items))
+        // Fixed-width elements are validated as one span: O(1), no allocation,
+        // however many entries the array claims.
+        Ok(MetaValue::NumArr(r.num_arr(elem_ty, count)?))
     }
 
     fn scalar(r: &mut Reader, ty: u32) -> Result<MetaValue, GgufError> {
@@ -616,9 +820,31 @@ fn span_bytes(b: &[u8], s: GgufStr) -> &[u8] {
     b.get(start..end).unwrap_or_default()
 }
 
-/// Whether `ty` is a GGUF scalar metadata tag (arrays tag `9` excluded).
-fn is_scalar_tag(ty: u32) -> bool {
-    matches!(ty, 0..=8 | 10..=12)
+/// Byte width of a fixed-width GGUF scalar tag, `None` for strings and arrays.
+fn elem_size(ty: u32) -> Option<usize> {
+    Some(match ty {
+        0 | 1 | 7 => 1,    // u8, i8, bool
+        2 | 3 => 2,        // u16, i16
+        4..=6 => 4,        // u32, i32, f32
+        10..=12 => 8,      // u64, i64, f64
+        _ => return None,
+    })
+}
+
+/// The `elem_size`-byte element `i` of `arr` inside `b`, if it is in range.
+fn arr_elem(b: &[u8], arr: NumArr, i: usize) -> Option<&[u8]> {
+    let size = arr.elem_size()?;
+    if i >= arr.len() {
+        return None;
+    }
+    let off = i.checked_mul(size)?;
+    let start = usize::try_from(arr.start).ok()?.checked_add(off)?;
+    b.get(start..start.checked_add(size)?)
+}
+
+/// A fixed-width slice as an array for `from_le_bytes`.
+fn fixed<const N: usize>(b: &[u8]) -> [u8; N] {
+    b.try_into().expect("element span is elem_size wide")
 }
 
 /// Clamp an attacker-supplied element count to what the remaining bytes could
@@ -627,26 +853,63 @@ fn sane_cap(claimed: usize, remaining: usize, min_entry: usize) -> usize {
     claimed.min(remaining / min_entry.max(1) + 1)
 }
 
-/// `general.alignment` from metadata (default 32). GGUF requires a power of
-/// two up to 1 MiB; anything else is rejected rather than silently padded.
+/// Human-readable type name for an alignment error message.
+fn meta_type_name(v: &MetaValue) -> &'static str {
+    match v {
+        MetaValue::U8(_) => "u8",
+        MetaValue::I8(_) => "i8",
+        MetaValue::U16(_) => "u16",
+        MetaValue::I16(_) => "i16",
+        MetaValue::U32(_) => "u32",
+        MetaValue::I32(_) => "i32",
+        MetaValue::F32(_) => "f32",
+        MetaValue::U64(_) => "u64",
+        MetaValue::I64(_) => "i64",
+        MetaValue::F64(_) => "f64",
+        MetaValue::Bool(_) => "bool",
+        MetaValue::Str(_) => "string",
+        MetaValue::NumArr(_) => "numeric array",
+        MetaValue::StrArr(_) => "string array",
+    }
+}
+
+/// `general.alignment` from metadata (default 32). GGUF requires an integer
+/// power of two up to 1 MiB; anything else is rejected rather than silently
+/// padded, because a guessed alignment silently corrupts every tensor offset.
 fn alignment(meta: &HashMap<String, MetaValue>) -> Result<u64, GgufError> {
     let Some(v) = meta.get("general.alignment") else {
         return Ok(32);
     };
     let align = match v {
         MetaValue::U8(x) => u64::from(*x),
-        MetaValue::I8(x) => u64::try_from(*x).map_err(|_| GgufError::InvalidAlignment(0))?,
+        MetaValue::I8(x) => u64::try_from(*x).map_err(|_| {
+            GgufError::InvalidAlignment(format!("i8 {x} is negative"))
+        })?,
         MetaValue::U16(x) => u64::from(*x),
-        MetaValue::I16(x) => u64::try_from(*x).map_err(|_| GgufError::InvalidAlignment(0))?,
+        MetaValue::I16(x) => u64::try_from(*x).map_err(|_| {
+            GgufError::InvalidAlignment(format!("i16 {x} is negative"))
+        })?,
         MetaValue::U32(x) => u64::from(*x),
-        MetaValue::I32(x) => u64::try_from(*x).map_err(|_| GgufError::InvalidAlignment(0))?,
+        MetaValue::I32(x) => u64::try_from(*x).map_err(|_| {
+            GgufError::InvalidAlignment(format!("i32 {x} is negative"))
+        })?,
         MetaValue::U64(x) => *x,
-        MetaValue::I64(x) => u64::try_from(*x).map_err(|_| GgufError::InvalidAlignment(0))?,
-        // Non-integer alignment: keep the spec default.
-        _ => return Ok(32),
+        MetaValue::I64(x) => u64::try_from(*x).map_err(|_| {
+            GgufError::InvalidAlignment(format!("i64 {x} is negative"))
+        })?,
+        // A float/bool/string alignment is unusable: the data start would be a
+        // guess, so fail loudly instead of falling back to 32.
+        other => {
+            return Err(GgufError::InvalidAlignment(format!(
+                "{} is not an integer",
+                meta_type_name(other)
+            )))
+        }
     };
     if align == 0 || !align.is_power_of_two() || align > (1 << 20) {
-        return Err(GgufError::InvalidAlignment(align));
+        return Err(GgufError::InvalidAlignment(format!(
+            "{align}: must be a power of two below 1 MiB"
+        )));
     }
     Ok(align)
 }
@@ -755,6 +1018,30 @@ mod tests {
                         push_str(&mut out, s);
                     }
                 }
+                TestMeta::F32(x) => {
+                    out.extend_from_slice(&6u32.to_le_bytes());
+                    out.extend_from_slice(&x.to_le_bytes());
+                }
+                TestMeta::Bool(b) => {
+                    out.extend_from_slice(&7u32.to_le_bytes());
+                    out.push(u8::from(*b));
+                }
+                TestMeta::I32Arr(xs) => {
+                    out.extend_from_slice(&9u32.to_le_bytes());
+                    out.extend_from_slice(&5u32.to_le_bytes());
+                    out.extend_from_slice(&(xs.len() as u64).to_le_bytes());
+                    for x in xs {
+                        out.extend_from_slice(&x.to_le_bytes());
+                    }
+                }
+                TestMeta::BoolArr(xs) => {
+                    out.extend_from_slice(&9u32.to_le_bytes());
+                    out.extend_from_slice(&7u32.to_le_bytes());
+                    out.extend_from_slice(&(xs.len() as u64).to_le_bytes());
+                    for b in xs {
+                        out.push(u8::from(*b));
+                    }
+                }
             }
         }
         while !out.len().is_multiple_of(32) {
@@ -766,10 +1053,44 @@ mod tests {
     enum TestMeta {
         Str(&'static str),
         StrArr(&'static [&'static str]),
+        F32(f32),
+        Bool(bool),
+        I32Arr(Vec<i32>),
+        BoolArr(Vec<bool>),
     }
 
     fn from_bytes(bytes: &[u8]) -> Result<GgufFile, GgufError> {
         GgufFile::from_bytes(bytes.to_vec())
+    }
+
+    /// GGUF header claiming `n_tensors` tensors and `n_kv` metadata entries,
+    /// with no payload at all.
+    fn gguf_forged_counts(n_tensors: u64, n_kv: u64) -> Vec<u8> {
+        let mut out = b"GGUF".to_vec();
+        out.extend_from_slice(&3u32.to_le_bytes());
+        out.extend_from_slice(&n_tensors.to_le_bytes());
+        out.extend_from_slice(&n_kv.to_le_bytes());
+        out
+    }
+
+    /// GGUF with one tensor named `x` declaring `n_dims` dimensions.
+    fn gguf_with_ndims(n_dims: u32, dims: &[u64]) -> Vec<u8> {
+        let mut out = b"GGUF".to_vec();
+        out.extend_from_slice(&3u32.to_le_bytes());
+        out.extend_from_slice(&1u64.to_le_bytes());
+        out.extend_from_slice(&0u64.to_le_bytes());
+        push_str(&mut out, "x");
+        out.extend_from_slice(&n_dims.to_le_bytes());
+        for &d in dims {
+            out.extend_from_slice(&d.to_le_bytes());
+        }
+        out.extend_from_slice(&0u32.to_le_bytes()); // F32
+        out.extend_from_slice(&0u64.to_le_bytes()); // offset
+        while !out.len().is_multiple_of(32) {
+            out.push(0);
+        }
+        out.extend_from_slice(&0f32.to_le_bytes());
+        out
     }
 
     #[test]
@@ -794,6 +1115,184 @@ mod tests {
                 "alignment {align}: {err:?}"
             );
         }
+    }
+
+    #[test]
+    fn rejects_non_integer_alignment() {
+        // A float/bool/string alignment carries no usable byte count: falling
+        // back to 32 would silently misplace every tensor.
+        for meta in [
+            TestMeta::F32(32.0),
+            TestMeta::Bool(true),
+            TestMeta::Str("32"),
+            TestMeta::I32Arr(vec![32]),
+        ] {
+            let bytes = gguf_with_meta(&[("general.alignment", meta)]);
+            let err = from_bytes(&bytes).expect_err("non-integer alignment must be rejected");
+            assert!(matches!(err, GgufError::InvalidAlignment(_)), "{err:?}");
+            assert!(err.to_string().contains("general.alignment"), "{err}");
+        }
+        // An integer alignment in any integer tag is still accepted.
+        for align in [16u32, 32, 4096] {
+            let g = from_bytes(&gguf_aligned(Some(align), &["x"])).expect("integer alignment");
+            assert!(g.data_start.is_multiple_of(u64::from(align)));
+        }
+    }
+
+    #[test]
+    fn rejects_forged_header_counts() {
+        // Counts past the hard cap fail on the header check, not on the
+        // allocator: 2^40 tensors would otherwise reserve terabytes.
+        for (n_tensors, n_kv) in [
+            (1u64 << 40, 0),
+            (1u64 << 21, 0),
+            (u64::MAX, 0),
+            (0, 1u64 << 40),
+            (0, 1u64 << 21),
+            (0, u64::MAX),
+        ] {
+            let err = from_bytes(&gguf_forged_counts(n_tensors, n_kv))
+                .expect_err("forged header counts must be rejected");
+            assert!(
+                matches!(err, GgufError::InvalidValue(_)),
+                "{n_tensors}/{n_kv}: {err:?}"
+            );
+        }
+        // Counts under the cap but larger than the file: the preallocation is
+        // capped by the remaining bytes, so the parse fails on truncation.
+        for (n_tensors, n_kv) in [(1_000_000u64, 0), (0, 1_000_000u64)] {
+            let err = from_bytes(&gguf_forged_counts(n_tensors, n_kv))
+                .expect_err("counts with no payload must be rejected");
+            assert!(
+                matches!(err, GgufError::Truncated(_)),
+                "{n_tensors}/{n_kv}: {err:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn rejects_forged_dimension_count() {
+        // `n_dims` is a u32 the tensor table can claim freely; unbounded it
+        // sizes a 34 GB `Vec<u64>` before the first dimension is read.
+        for n_dims in [9u32, 64, 1_000_000, u32::MAX] {
+            let err = from_bytes(&gguf_with_ndims(n_dims, &[1, 1]))
+                .expect_err("forged n_dims must be rejected");
+            assert!(
+                matches!(err, GgufError::InvalidValue(_)),
+                "n_dims {n_dims}: {err:?}"
+            );
+        }
+        // The cap itself is still accepted.
+        let g = from_bytes(&gguf_with_ndims(8, &[1; 8])).expect("8 dims is legal");
+        assert_eq!(g.tensors["x"].dims.len(), 8);
+    }
+
+    #[test]
+    fn num_arr_is_zero_copy_and_reads_in_place() {
+        let types: Vec<i32> = vec![1, -2, 3, 0];
+        let pattern = [true, false, true, true];
+        let bytes = gguf_with_meta(&[
+            ("tokenizer.ggml.token_type", TestMeta::I32Arr(types.clone())),
+            (
+                "inkling2_loop.attention.sliding_window_pattern",
+                TestMeta::BoolArr(pattern.to_vec()),
+            ),
+        ]);
+        let g = from_bytes(&bytes).expect("valid gguf");
+
+        let arr = g.meta_num_arr("tokenizer.ggml.token_type").expect("i32 arr");
+        assert_eq!(arr.len(), types.len());
+        assert!(!arr.is_empty());
+        assert_eq!(arr.elem_type, 5, "i32 tag");
+        assert_eq!(arr.elem_size(), Some(4));
+        assert_eq!(g.num_arr_len(arr), types.len());
+        for (i, want) in types.iter().enumerate() {
+            assert_eq!(g.num_arr_scalar(arr, i), Some(MetaValue::I32(*want)));
+        }
+        assert_eq!(g.num_arr_get_u64(arr, 0), Some(1));
+        assert_eq!(g.num_arr_get_u64(arr, 1), None, "negative i32 is not a u64");
+        assert_eq!(g.num_arr_get_u64(arr, 2), Some(3));
+        assert_eq!(g.num_arr_scalar(arr, types.len()), None, "past the end");
+        assert_eq!(g.num_arr_get_bool(arr, 0), None, "i32 is not bool");
+        // the elements are read straight out of the backing buffer: no copy
+        let off = usize::try_from(arr.start).expect("offset fits usize");
+        assert_eq!(&g.bytes()[off..off + 4], &1i32.to_le_bytes());
+
+        let bools = g
+            .meta_num_arr("inkling2_loop.attention.sliding_window_pattern")
+            .expect("bool arr");
+        assert_eq!(bools.elem_type, 7);
+        assert_eq!(bools.elem_size(), Some(1));
+        for (i, want) in pattern.iter().enumerate() {
+            assert_eq!(g.num_arr_get_bool(bools, i), Some(*want));
+        }
+        assert_eq!(g.num_arr_get_bool(bools, pattern.len()), None);
+        assert_eq!(g.num_arr_get_u64(bools, 0), None, "bool is not an integer");
+        // arrays are not scalars and not string arrays
+        assert!(g.meta_str("tokenizer.ggml.token_type").is_none());
+        assert!(g.meta_str_arr("tokenizer.ggml.token_type").is_none());
+        assert!(g.meta_num_arr("general.absent").is_none());
+    }
+
+    #[test]
+    fn num_arr_len_clamps_to_the_backing_bytes() {
+        let g = from_bytes(&gguf_with_meta(&[("k", TestMeta::I32Arr(vec![1, 2]))]))
+            .expect("valid gguf");
+        let arr = g.meta_num_arr("k").expect("i32 arr");
+        assert_eq!(g.num_arr_len(arr), 2);
+        // a hand-built array whose span runs past the file reports only the
+        // elements it can actually address
+        let past = NumArr {
+            start: u64::try_from(g.bytes().len() - 4).expect("fits u64"),
+            count: 4,
+            elem_type: 5,
+        };
+        assert_eq!(g.num_arr_len(past), 1);
+        assert_eq!(g.num_arr_scalar(past, 1), None);
+        let outside = NumArr {
+            start: u64::MAX,
+            count: 4,
+            elem_type: 5,
+        };
+        assert_eq!(g.num_arr_len(outside), 0);
+        assert_eq!(g.num_arr_scalar(outside, 0), None);
+        // an element type with no fixed width never yields an element
+        let strish = NumArr {
+            start: 0,
+            count: 4,
+            elem_type: 8,
+        };
+        assert_eq!(g.num_arr_len(strish), 0);
+        assert_eq!(g.num_arr_scalar(strish, 0), None);
+    }
+
+    #[test]
+    fn rejects_truncated_scalar_array() {
+        // count 3 of u32 but only two elements follow the header
+        let mut bytes = b"GGUF".to_vec();
+        bytes.extend_from_slice(&3u32.to_le_bytes());
+        bytes.extend_from_slice(&0u64.to_le_bytes());
+        bytes.extend_from_slice(&1u64.to_le_bytes());
+        push_str(&mut bytes, "k");
+        bytes.extend_from_slice(&9u32.to_le_bytes()); // array
+        bytes.extend_from_slice(&4u32.to_le_bytes()); // of u32
+        bytes.extend_from_slice(&3u64.to_le_bytes()); // count
+        bytes.extend_from_slice(&1u32.to_le_bytes());
+        bytes.extend_from_slice(&2u32.to_le_bytes());
+        let err = from_bytes(&bytes).expect_err("truncated scalar array must be rejected");
+        assert!(matches!(err, GgufError::Truncated(_)), "{err:?}");
+
+        // a forged count whose byte size overflows `usize`
+        let mut bytes = b"GGUF".to_vec();
+        bytes.extend_from_slice(&3u32.to_le_bytes());
+        bytes.extend_from_slice(&0u64.to_le_bytes());
+        bytes.extend_from_slice(&1u64.to_le_bytes());
+        push_str(&mut bytes, "k");
+        bytes.extend_from_slice(&9u32.to_le_bytes());
+        bytes.extend_from_slice(&12u32.to_le_bytes()); // f64: 8 bytes each
+        bytes.extend_from_slice(&u64::MAX.to_le_bytes());
+        let err = from_bytes(&bytes).expect_err("overflowing array size must be rejected");
+        assert!(matches!(err, GgufError::Truncated(_)), "{err:?}");
     }
 
     #[test]
@@ -1047,10 +1546,12 @@ mod alloc_bench {
         let bytes = BYTES.load(Ordering::Relaxed);
         let n_tokens = g.meta_str_arr("tokenizer.ggml.tokens").unwrap_or_default().len();
         let n_merges = g.meta_str_arr("tokenizer.ggml.merges").unwrap_or_default().len();
+        let token_type = g.meta_num_arr("tokenizer.ggml.token_type");
         println!(
             "BENCH alloc: open = {allocs} allocations / {} KiB requested \
-             ({n_tokens} tokens + {n_merges} merges in metadata, {} tensors)",
+             ({n_tokens} tokens + {n_merges} merges + {} token types in metadata, {} tensors)",
             bytes >> 10,
+            token_type.map_or(0, |a| g.num_arr_len(a)),
             g.tensors.len()
         );
         assert!(g.data_start > 0);
