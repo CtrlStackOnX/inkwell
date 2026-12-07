@@ -1,6 +1,9 @@
 //! High-level inference engine wrapping `Runner`, `Tokenizer`, and `Sampler`.
 
-use crate::chat_template::{InklingSpecialIds, InklingStreamParser, StreamChannel, TokenAction};
+use crate::chat_template::{
+    parse_tool_invocation, InklingSpecialIds, InklingStreamParser, StreamChannel, TokenAction,
+    ToolCall,
+};
 use inkwell_core::InklingConfig;
 use inkwell_gguf::GgufFile;
 use inkwell_run::runner::Runner;
@@ -66,6 +69,8 @@ pub enum GenChunk {
     Content(String),
     /// Reasoning text (`<|content_thinking|>`).
     Reasoning(String),
+    /// Structured tool invocation (`<|content_invoke_tool_json|>` / `<|content_invoke_tool_text|>`).
+    ToolCall(ToolCall),
 }
 
 /// Completed generation summary.
@@ -405,6 +410,11 @@ impl Engine {
 
         let mut content_dec = Utf8StreamDecoder::default();
         let mut reasoning_dec = Utf8StreamDecoder::default();
+        let mut header_dec = Utf8StreamDecoder::default();
+        let mut tool_dec = Utf8StreamDecoder::default();
+        let mut header_buf = String::new();
+        let mut tool_buf = String::new();
+        let mut active_tool_channel: Option<StreamChannel> = None;
         let mut recent: Vec<u32> = Vec::with_capacity(max_gen.min(256));
         let mut tok_bytes: Vec<u8> = Vec::with_capacity(32);
         let mut content_tail = String::new();
@@ -453,46 +463,85 @@ impl Engine {
                     break;
                 }
                 TokenAction::Skip => {}
-                TokenAction::Emit(channel) => {
-                    self.tokenizer
-                        .decode_bytes_into(next_id, &mut tok_bytes)
-                        .map_err(|e| format!("decode error: {e}"))?;
-                    let text = match channel {
-                        StreamChannel::Content => content_dec.push(&tok_bytes),
-                        StreamChannel::Reasoning => reasoning_dec.push(&tok_bytes),
-                    };
-                    if text.is_empty() {
-                        continue;
-                    }
-                    if channel == StreamChannel::Content && !params.stop.is_empty() {
-                        content_tail.push_str(&text);
-                        if let Some(keep) = stop_prefix_len(&content_tail, &text, &params.stop) {
-                            if keep > 0 && !on_chunk(GenChunk::Content(text[..keep].to_owned())) {
-                                finish_reason = "stop";
-                                cut_mid_stream = true;
-                                break;
-                            }
+                TokenAction::EndMessage(channel) => {
+                    if matches!(channel, StreamChannel::ToolJson | StreamChannel::ToolText) {
+                        header_buf.push_str(&header_dec.flush());
+                        tool_buf.push_str(&tool_dec.flush());
+                        let keep_going =
+                            if let Some(tc) = parse_tool_invocation(channel, &header_buf, &tool_buf) {
+                                on_chunk(GenChunk::ToolCall(tc))
+                            } else if !tool_buf.is_empty() {
+                                on_chunk(GenChunk::Content(std::mem::take(&mut tool_buf)))
+                            } else {
+                                true
+                            };
+                        if !keep_going {
                             finish_reason = "stop";
                             cut_mid_stream = true;
                             break;
                         }
-                        if content_tail.len() > max_stop_len + 64 {
-                            let trim = content_tail.len() - (max_stop_len + 32);
-                            let idx = content_tail
-                                .char_indices()
-                                .find(|(i, _)| *i >= trim)
-                                .map_or(0, |(i, _)| i);
-                            content_tail.drain(..idx);
-                        }
+                        tool_buf.clear();
+                        active_tool_channel = None;
                     }
-                    let keep_going = match channel {
-                        StreamChannel::Content => on_chunk(GenChunk::Content(text)),
-                        StreamChannel::Reasoning => on_chunk(GenChunk::Reasoning(text)),
-                    };
-                    if !keep_going {
-                        finish_reason = "stop";
-                        cut_mid_stream = true;
-                        break;
+                    let _ = header_dec.flush();
+                    header_buf.clear();
+                }
+                TokenAction::Emit(channel) => {
+                    tok_bytes.clear();
+                    self.tokenizer
+                        .decode_bytes_into(next_id, &mut tok_bytes)
+                        .map_err(|e| format!("decode error: {e}"))?;
+                    match channel {
+                        StreamChannel::Header => {
+                            header_buf.push_str(&header_dec.push(&tok_bytes));
+                        }
+                        StreamChannel::ToolJson | StreamChannel::ToolText => {
+                            active_tool_channel = Some(channel);
+                            tool_buf.push_str(&tool_dec.push(&tok_bytes));
+                        }
+                        StreamChannel::Content | StreamChannel::Reasoning => {
+                            let text = match channel {
+                                StreamChannel::Content => content_dec.push(&tok_bytes),
+                                StreamChannel::Reasoning => reasoning_dec.push(&tok_bytes),
+                                _ => unreachable!(),
+                            };
+                            if text.is_empty() {
+                                continue;
+                            }
+                            if channel == StreamChannel::Content && !params.stop.is_empty() {
+                                content_tail.push_str(&text);
+                                if let Some(keep) = stop_prefix_len(&content_tail, &text, &params.stop) {
+                                    if keep > 0
+                                        && !on_chunk(GenChunk::Content(text[..keep].to_owned()))
+                                    {
+                                        finish_reason = "stop";
+                                        cut_mid_stream = true;
+                                        break;
+                                    }
+                                    finish_reason = "stop";
+                                    cut_mid_stream = true;
+                                    break;
+                                }
+                                if content_tail.len() > max_stop_len + 64 {
+                                    let trim = content_tail.len() - (max_stop_len + 32);
+                                    let idx = content_tail
+                                        .char_indices()
+                                        .find(|(i, _)| *i >= trim)
+                                        .map_or(0, |(i, _)| i);
+                                    content_tail.drain(..idx);
+                                }
+                            }
+                            let keep_going = match channel {
+                                StreamChannel::Content => on_chunk(GenChunk::Content(text)),
+                                StreamChannel::Reasoning => on_chunk(GenChunk::Reasoning(text)),
+                                _ => unreachable!(),
+                            };
+                            if !keep_going {
+                                finish_reason = "stop";
+                                cut_mid_stream = true;
+                                break;
+                            }
+                        }
                     }
                 }
             }
@@ -506,6 +555,15 @@ impl Engine {
             let rem_c = content_dec.flush();
             if !rem_c.is_empty() {
                 let _ = on_chunk(GenChunk::Content(rem_c));
+            }
+            if let Some(ch) = active_tool_channel {
+                header_buf.push_str(&header_dec.flush());
+                tool_buf.push_str(&tool_dec.flush());
+                if !tool_buf.is_empty() {
+                    if let Some(tc) = parse_tool_invocation(ch, &header_buf, &tool_buf) {
+                        let _ = on_chunk(GenChunk::ToolCall(tc));
+                    }
+                }
             }
         }
 

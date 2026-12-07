@@ -1,6 +1,8 @@
 //! OpenAI-compatible HTTP/1.1 + SSE inference server (`inkwell serve`).
 
-use crate::chat_template::{encode_chat_prompt, parse_effort, ChatMessage};
+use crate::chat_template::{
+    encode_chat_prompt_with_tools, parse_effort, ChatMessage, ToolCall, ToolSpec,
+};
 use crate::engine::{Engine, GenChunk, GenParams, GenStats};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -71,12 +73,18 @@ fn next_id(prefix: &str) -> String {
 }
 
 enum PromptInput {
-    Chat { messages: Vec<ChatMessage>, effort: f32 },
+    Chat {
+        messages: Vec<ChatMessage>,
+        tools: Vec<ToolSpec>,
+        effort: f32,
+    },
     Raw(String),
+    Tokenize(String),
 }
 
 enum JobEvent {
     Chunk(GenChunk),
+    Tokens(Vec<u32>),
     Done(GenStats),
     /// Terminal engine failure plus the HTTP status it must surface as:
     /// 400 for client input errors, 500 for internal decode/engine errors,
@@ -219,8 +227,17 @@ pub fn run_server_with_engine(engine: &mut Engine, opts: &ServeOpts) -> Result<(
         match job_rx.recv_timeout(Duration::from_millis(10)) {
             Ok(job) => {
                 let ids = match &job.prompt {
-                    PromptInput::Chat { messages, effort } => {
-                        match encode_chat_prompt(engine.tokenizer(), messages, *effort) {
+                    PromptInput::Chat {
+                        messages,
+                        tools,
+                        effort,
+                    } => {
+                        match encode_chat_prompt_with_tools(
+                            engine.tokenizer(),
+                            messages,
+                            tools,
+                            *effort,
+                        ) {
                             Ok(ids) => ids,
                             Err(e) => {
                                 let _ = job.reply.send(JobEvent::Err {
@@ -233,6 +250,11 @@ pub fn run_server_with_engine(engine: &mut Engine, opts: &ServeOpts) -> Result<(
                         }
                     }
                     PromptInput::Raw(s) => engine.tokenizer().encode(s),
+                    PromptInput::Tokenize(s) => {
+                        let ids = engine.tokenizer().encode(s);
+                        let _ = job.reply.send(JobEvent::Tokens(ids));
+                        continue;
+                    }
                 };
                 let reply = job.reply;
                 let cancel = Arc::clone(&job.cancel);
@@ -643,7 +665,7 @@ impl SseStream {
 fn allowed_methods(path: &str) -> Option<&'static str> {
     match path {
         "/health" | "/v1/models" => Some("GET"),
-        "/v1/chat/completions" | "/v1/completions" => Some("POST"),
+        "/v1/chat/completions" | "/v1/completions" | "/tokenize" | "/v1/tokenize" => Some("POST"),
         p if model_id_from_path(p).is_some() => Some("GET"),
         _ => None,
     }
@@ -730,6 +752,7 @@ fn handle_request(
         }
         ("POST", "/v1/chat/completions") => handle_chat(stream, &req.body, state),
         ("POST", "/v1/completions") => handle_completions(stream, &req.body, state),
+        ("POST", "/tokenize" | "/v1/tokenize") => handle_tokenize(stream, &req.body, state),
         _ => match allowed_methods(&req.path) {
             Some(allow) => write_error_with_headers(
                 stream,
@@ -752,12 +775,32 @@ fn handle_request(
 }
 
 #[derive(Deserialize)]
+struct ApiToolCallFunction {
+    name: String,
+    #[serde(default)]
+    arguments: Value,
+}
+
+#[derive(Deserialize)]
+struct ApiToolCall {
+    #[serde(default)]
+    id: String,
+    function: ApiToolCallFunction,
+}
+
+#[derive(Deserialize)]
 struct ApiMessage {
     role: String,
     #[serde(default)]
     content: Value,
     #[serde(default)]
     reasoning_content: Option<String>,
+    #[serde(default)]
+    name: Option<String>,
+    #[serde(default)]
+    tool_call_id: Option<String>,
+    #[serde(default)]
+    tool_calls: Option<Vec<ApiToolCall>>,
 }
 
 #[derive(Deserialize)]
@@ -801,8 +844,6 @@ struct SamplingParams {
     seed: Option<u64>,
     #[serde(default)]
     n: Option<usize>,
-    #[serde(default)]
-    tools: Option<Value>,
 }
 
 impl SamplingParams {
@@ -814,16 +855,6 @@ impl SamplingParams {
                 return Err(format!(
                     "n={n} is not supported: this server returns exactly one choice per request"
                 ));
-            }
-        }
-        if let Some(tools) = &self.tools {
-            let unsupported = match tools {
-                Value::Null => false,
-                Value::Array(defs) => !defs.is_empty(),
-                _ => true,
-            };
-            if unsupported {
-                return Err("tools / function calling is not supported by this server".to_owned());
             }
         }
         Ok(())
@@ -853,13 +884,17 @@ struct ChatRequest {
     model: Option<String>,
     messages: Vec<ApiMessage>,
     #[serde(default)]
+    tools: Option<Value>,
+    #[serde(default)]
+    tool_choice: Option<Value>,
+    #[serde(default)]
     max_completion_tokens: Option<usize>,
     #[serde(default)]
     stream: bool,
     #[serde(default)]
     stream_options: Option<StreamOptions>,
     #[serde(default)]
-    reasoning_effort: Option<String>,
+    reasoning_effort: Option<Value>,
     #[serde(flatten)]
     sampling: SamplingParams,
 }
@@ -882,7 +917,22 @@ struct UsageObj {
     total_tokens: usize,
 }
 
-/// `max_tokens` used when a request omits both fields, on every endpoint.
+fn parse_effort_value(raw: Option<&Value>, default_effort: &str) -> Result<f32, String> {
+    match raw {
+        None | Some(Value::Null) => parse_effort(Some(default_effort)),
+        Some(Value::String(s)) => parse_effort(Some(s)),
+        Some(Value::Number(n)) => {
+            let s = n.to_string();
+            parse_effort(Some(&s))
+        }
+        Some(other) => Err(format!(
+            "reasoning_effort must be a string or number, got {}",
+            json_type_name(other)
+        )),
+    }
+}
+
+/// `max_tokens` used when a raw completion request omits `max_tokens`.
 const DEFAULT_MAX_TOKENS: usize = 2048;
 
 /// Flatten a chat message `content` value into plain text.
@@ -964,16 +1014,34 @@ fn usage_obj(stats: &GenStats) -> UsageObj {
 ///
 /// A closed channel without a `Done` event means the engine stopped early
 /// (shutdown or abort); that is reported as 503 rather than an empty body.
+#[derive(Debug)]
+struct CollectedReply {
+    content: String,
+    reasoning: String,
+    tool_calls: Vec<ToolCall>,
+    stats: GenStats,
+}
+
 fn collect_reply(
     rx: mpsc::Receiver<JobEvent>,
-) -> Result<(String, String, GenStats), (u16, &'static str, String)> {
+) -> Result<CollectedReply, (u16, &'static str, String)> {
     let mut content = String::new();
     let mut reasoning = String::new();
+    let mut tool_calls = Vec::new();
     for ev in rx {
         match ev {
             JobEvent::Chunk(GenChunk::Content(s)) => content.push_str(&s),
             JobEvent::Chunk(GenChunk::Reasoning(s)) => reasoning.push_str(&s),
-            JobEvent::Done(stats) => return Ok((content, reasoning, stats)),
+            JobEvent::Chunk(GenChunk::ToolCall(tc)) => tool_calls.push(tc),
+            JobEvent::Tokens(_) => {}
+            JobEvent::Done(stats) => {
+                return Ok(CollectedReply {
+                    content,
+                    reasoning,
+                    tool_calls,
+                    stats,
+                });
+            }
             JobEvent::Err {
                 status,
                 code,
@@ -986,6 +1054,144 @@ fn collect_reply(
         "service_unavailable",
         "engine stopped before completion".to_owned(),
     ))
+}
+
+/// Parse `OpenAI` `tools` definitions for `/v1/chat/completions`.
+fn parse_chat_tools(
+    tools: Option<&Value>,
+    tool_choice: Option<&Value>,
+) -> Result<Vec<ToolSpec>, String> {
+    if let Some(choice) = tool_choice {
+        match choice {
+            Value::Null => {}
+            Value::String(s) if s == "none" => return Ok(Vec::new()),
+            Value::String(s) if s == "auto" || s == "required" => {}
+            other => {
+                return Err(format!(
+                    "unsupported tool_choice: {other}; supported values are \"auto\", \"none\", or \"required\""
+                ));
+            }
+        }
+    }
+    let Some(tools) = tools else {
+        return Ok(Vec::new());
+    };
+    let defs = match tools {
+        Value::Null => return Ok(Vec::new()),
+        Value::Array(arr) => arr,
+        other => {
+            return Err(format!(
+                "tools must be an array, got {}",
+                json_type_name(other)
+            ));
+        }
+    };
+    let mut out = Vec::with_capacity(defs.len());
+    for (i, item) in defs.iter().enumerate() {
+        let Some(obj) = item.as_object() else {
+            return Err(format!("tools[{i}] must be an object"));
+        };
+        let tool_type = obj
+            .get("type")
+            .and_then(Value::as_str)
+            .unwrap_or("function")
+            .to_owned();
+        if tool_type != "function" {
+            return Err(format!(
+                "tools[{i}]: unsupported tool type '{tool_type}' (only 'function' is supported)"
+            ));
+        }
+        let fn_obj = obj
+            .get("function")
+            .and_then(Value::as_object)
+            .unwrap_or(obj);
+        let name = fn_obj
+            .get("name")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| format!("tools[{i}].function.name must be a non-empty string"))?
+            .to_owned();
+        let description = fn_obj
+            .get("description")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_owned();
+        let parameters = fn_obj
+            .get("parameters")
+            .cloned()
+            .unwrap_or_else(|| json!({}));
+        out.push(ToolSpec {
+            tool_type,
+            name,
+            description,
+            parameters,
+        });
+    }
+    Ok(out)
+}
+
+fn parse_api_tool_calls(raw: Option<&[ApiToolCall]>) -> Result<Vec<ToolCall>, String> {
+    let Some(calls) = raw else {
+        return Ok(Vec::new());
+    };
+    let mut out = Vec::with_capacity(calls.len());
+    for (i, tc) in calls.iter().enumerate() {
+        let name = tc.function.name.trim();
+        if name.is_empty() {
+            return Err(format!(
+                "tool_calls[{i}].function.name must be a non-empty string"
+            ));
+        }
+        let arguments = match &tc.function.arguments {
+            Value::Null => "{}".to_owned(),
+            Value::String(s) => {
+                if s.trim().is_empty() {
+                    "{}".to_owned()
+                } else {
+                    let parsed: Value = serde_json::from_str(s).map_err(|e| {
+                        format!("tool_calls[{i}].function.arguments is not valid JSON: {e}")
+                    })?;
+                    if !parsed.is_object() {
+                        return Err(format!(
+                            "tool_calls[{i}].function.arguments must decode to a JSON object"
+                        ));
+                    }
+                    s.clone()
+                }
+            }
+            Value::Object(_) => serde_json::to_string(&tc.function.arguments)
+                .map_err(|e| format!("tool_calls[{i}].function.arguments serialization failed: {e}"))?,
+            other => {
+                return Err(format!(
+                    "tool_calls[{i}].function.arguments must be a JSON string or object, got {}",
+                    json_type_name(other)
+                ));
+            }
+        };
+        out.push(ToolCall {
+            id: tc.id.clone(),
+            name: name.to_owned(),
+            arguments,
+        });
+    }
+    Ok(out)
+}
+
+fn format_tool_call_json(id: &str, idx: usize, tc: &ToolCall) -> Value {
+    let call_id = if tc.id.is_empty() {
+        format!("call_{id}_{idx}")
+    } else {
+        tc.id.clone()
+    };
+    json!({
+        "id": call_id,
+        "type": "function",
+        "function": {
+            "name": tc.name,
+            "arguments": tc.arguments,
+        },
+    })
 }
 
 /// The API caps `stop` at four sequences.
@@ -1063,11 +1269,7 @@ fn handle_chat(stream: &mut TcpStream, body: &[u8], state: &ServerInfo) -> Resul
         return write_error(stream, 404, "model_not_found", &e);
     }
 
-    let effort_str = req
-        .reasoning_effort
-        .as_deref()
-        .unwrap_or(&state.default_effort);
-    let effort = match parse_effort(Some(effort_str)) {
+    let effort = match parse_effort_value(req.reasoning_effort.as_ref(), &state.default_effort) {
         Ok(v) => v,
         Err(e) => return write_error(stream, 400, "invalid_request", &e),
     };
@@ -1080,23 +1282,34 @@ fn handle_chat(stream: &mut TcpStream, body: &[u8], state: &ServerInfo) -> Resul
     if let Err(e) = req.sampling.validate() {
         return write_error(stream, 400, "invalid_request", &e);
     }
+    let tools = match parse_chat_tools(req.tools.as_ref(), req.tool_choice.as_ref()) {
+        Ok(t) => t,
+        Err(e) => return write_error(stream, 400, "invalid_request", &e),
+    };
     let mut msgs = Vec::with_capacity(req.messages.len());
     for m in &req.messages {
         let content = match extract_content_text(&m.content) {
             Ok(c) => c,
             Err(e) => return write_error(stream, 400, "invalid_request", &e),
         };
+        let tool_calls = match parse_api_tool_calls(m.tool_calls.as_deref()) {
+            Ok(tc) => tc,
+            Err(e) => return write_error(stream, 400, "invalid_request", &e),
+        };
         msgs.push(ChatMessage {
             role: m.role.clone(),
             content,
             reasoning_content: m.reasoning_content.clone(),
+            name: m.name.clone(),
+            tool_call_id: m.tool_call_id.clone(),
+            tool_calls,
         });
     }
 
     let max_tokens = req
         .max_completion_tokens
         .or(req.sampling.max_tokens)
-        .unwrap_or(DEFAULT_MAX_TOKENS);
+        .unwrap_or(state.max_ctx);
     let params = match req.sampling.to_gen(PromptKind::Chat, max_tokens) {
         Ok(p) => p,
         Err(e) => return write_error(stream, 400, "invalid_request", &e),
@@ -1115,6 +1328,7 @@ fn handle_chat(stream: &mut TcpStream, body: &[u8], state: &ServerInfo) -> Resul
         .try_send(InferJob {
             prompt: PromptInput::Chat {
                 messages: msgs,
+                tools,
                 effort,
             },
             params,
@@ -1148,20 +1362,34 @@ fn handle_chat(stream: &mut TcpStream, body: &[u8], state: &ServerInfo) -> Resul
             return Ok(());
         }
 
+        let mut streamed_tool_calls = 0usize;
         for ev in ev_rx {
             match ev {
                 JobEvent::Chunk(chunk) => {
                     let delta = match chunk {
                         GenChunk::Content(s) => json!({"content": s}),
                         GenChunk::Reasoning(s) => json!({"reasoning_content": s}),
+                        GenChunk::ToolCall(tc) => {
+                            let idx = streamed_tool_calls;
+                            streamed_tool_calls += 1;
+                            let mut entry = format_tool_call_json(&id, idx, &tc);
+                            entry["index"] = json!(idx);
+                            json!({"tool_calls": [entry]})
+                        }
                     };
                     let msg = chat_chunk(&id, created, &model_name, &delta, &Value::Null);
                     if !sse.event(stream, &msg) {
                         return Ok(());
                     }
                 }
+                JobEvent::Tokens(_) => {}
                 JobEvent::Done(stats) => {
-                    let finish_reason = json!(stats.finish_reason);
+                    let finish_str = if streamed_tool_calls > 0 && stats.finish_reason == "stop" {
+                        "tool_calls"
+                    } else {
+                        stats.finish_reason
+                    };
+                    let finish_reason = json!(finish_str);
                     let final_ev =
                         chat_chunk(&id, created, &model_name, &json!({}), &finish_reason);
                     if !sse.event(stream, &final_ev) {
@@ -1199,20 +1427,40 @@ fn handle_chat(stream: &mut TcpStream, body: &[u8], state: &ServerInfo) -> Resul
         return Ok(());
     }
 
-    let (content, reasoning, stats) = match collect_reply(ev_rx) {
+    let reply = match collect_reply(ev_rx) {
         Ok(reply) => reply,
         Err((status, code, message)) => return write_error(stream, status, code, &message),
     };
 
+    let has_tool_calls = !reply.tool_calls.is_empty();
+    let content_val = if has_tool_calls && reply.content.is_empty() {
+        Value::Null
+    } else {
+        Value::String(reply.content)
+    };
     let mut message = json!({
         "role": "assistant",
-        "content": content,
+        "content": content_val,
     });
-    if !reasoning.is_empty() {
-        message["reasoning_content"] = Value::String(reasoning);
+    if !reply.reasoning.is_empty() {
+        message["reasoning_content"] = Value::String(reply.reasoning);
     }
+    if has_tool_calls {
+        let calls: Vec<Value> = reply
+            .tool_calls
+            .iter()
+            .enumerate()
+            .map(|(i, tc)| format_tool_call_json(&id, i, tc))
+            .collect();
+        message["tool_calls"] = Value::Array(calls);
+    }
+    let finish_reason = if has_tool_calls && reply.stats.finish_reason == "stop" {
+        "tool_calls"
+    } else {
+        reply.stats.finish_reason
+    };
 
-    log_stats("POST /v1/chat/completions stream=false", &stats);
+    log_stats("POST /v1/chat/completions stream=false", &reply.stats);
 
     write_json(
         stream,
@@ -1226,11 +1474,87 @@ fn handle_chat(stream: &mut TcpStream, body: &[u8], state: &ServerInfo) -> Resul
             "choices": [{
                 "index": 0,
                 "message": message,
-                "finish_reason": stats.finish_reason,
+                "finish_reason": finish_reason,
             }],
-            "usage": usage_obj(&stats),
+            "usage": usage_obj(&reply.stats),
         }),
     )
+}
+
+#[derive(Deserialize)]
+struct TokenizeRequest {
+    #[serde(default)]
+    prompt: Option<String>,
+    #[serde(default)]
+    content: Option<String>,
+    #[serde(default)]
+    text: Option<String>,
+}
+
+fn handle_tokenize(
+    stream: &mut TcpStream,
+    body: &[u8],
+    state: &ServerInfo,
+) -> Result<(), String> {
+    let req: TokenizeRequest = match serde_json::from_slice(body) {
+        Ok(r) => r,
+        Err(e) => {
+            return write_error(stream, 400, "invalid_request", &format!("invalid JSON: {e}"))
+        }
+    };
+    let Some(text) = req.prompt.or(req.content).or(req.text) else {
+        return write_error(
+            stream,
+            400,
+            "invalid_request",
+            "tokenize requires one of 'prompt', 'content', or 'text'",
+        );
+    };
+    let cancel = Arc::new(AtomicBool::new(false));
+    let (ev_tx, ev_rx) = mpsc::channel();
+    if state
+        .jobs
+        .try_send(InferJob {
+            prompt: PromptInput::Tokenize(text),
+            params: GenParams::default(),
+            cancel,
+            reply: ev_tx,
+        })
+        .is_err()
+    {
+        return write_error(
+            stream,
+            503,
+            "service_unavailable",
+            "inference queue is full",
+        );
+    }
+    match ev_rx.recv() {
+        Ok(JobEvent::Tokens(tokens)) => {
+            let count = tokens.len();
+            write_json(
+                stream,
+                200,
+                "OK",
+                &json!({
+                    "tokens": tokens,
+                    "count": count,
+                    "length": count,
+                }),
+            )
+        }
+        Ok(JobEvent::Err {
+            status,
+            code,
+            message,
+        }) => write_error(stream, status, code, &message),
+        _ => write_error(
+            stream,
+            503,
+            "service_unavailable",
+            "engine stopped before tokenize completed",
+        ),
+    }
 }
 
 fn handle_completions(
@@ -1316,7 +1640,8 @@ fn handle_completions(
                         return Ok(());
                     }
                 }
-                JobEvent::Chunk(GenChunk::Reasoning(_)) => {}
+                JobEvent::Chunk(GenChunk::Reasoning(_) | GenChunk::ToolCall(_))
+                | JobEvent::Tokens(_) => {}
                 JobEvent::Done(stats) => {
                     let payload = json!({
                         "id": id,
@@ -1347,7 +1672,11 @@ fn handle_completions(
         return Ok(());
     }
 
-    let (text, _reasoning, stats) = match collect_reply(ev_rx) {
+    let CollectedReply {
+        content: text,
+        stats,
+        ..
+    } = match collect_reply(ev_rx) {
         Ok(reply) => reply,
         Err((status, code, message)) => return write_error(stream, status, code, &message),
     };
@@ -1553,6 +1882,9 @@ mod tests {
             role: role.to_owned(),
             content: Value::Null,
             reasoning_content: None,
+            name: None,
+            tool_call_id: None,
+            tool_calls: None,
         }
     }
 
@@ -1727,21 +2059,129 @@ mod tests {
     }
 
     #[test]
-    fn handle_chat_rejects_tool_definitions_instead_of_ignoring_them() {
+    fn handle_chat_validates_and_serves_tool_calls() {
+        // Malformed tool definition (missing function.name) is rejected with 400.
         let (state, _jobs) = test_state();
-        let body = br#"{"messages":[{"role":"user","content":"hi"}],"tools":[{"type":"function"}]}"#;
-        let (status, json) = capture_response(|s| handle_chat(s, body, &state));
+        let bad = br#"{"messages":[{"role":"user","content":"hi"}],"tools":[{"type":"function"}]}"#;
+        let (status, json) = capture_response(|s| handle_chat(s, bad, &state));
         assert_eq!(status, 400);
         assert_eq!(json["error"]["code"], json!("invalid_request"));
         let message = json["error"]["message"].as_str().expect("message text");
-        assert!(message.contains("tools"), "unexpected message: {message}");
+        assert!(message.contains("tools[0]"), "unexpected message: {message}");
 
-        // A client that sends an empty tool list must not be rejected.
-        let req: ChatRequest = serde_json::from_str(
-            r#"{"messages":[{"role":"user","content":"hi"}],"tools":[]}"#,
-        )
-        .expect("valid chat request");
-        assert!(req.sampling.validate().is_ok());
+        // Valid tools request returns tool_calls and finish_reason="tool_calls".
+        let (state, jobs) = test_state();
+        let body = br#"{
+            "messages":[{"role":"user","content":"Weather in Paris?"}],
+            "tools":[{"type":"function","function":{"name":"get_weather","description":"Weather","parameters":{"type":"object","properties":{"city":{"type":"string"}}}}}]
+        }"#;
+        let worker = std::thread::spawn(move || {
+            let job = jobs.recv().expect("queued job");
+            match &job.prompt {
+                PromptInput::Chat { tools, .. } => {
+                    assert_eq!(tools.len(), 1);
+                    assert_eq!(tools[0].name, "get_weather");
+                }
+                PromptInput::Raw(_) | PromptInput::Tokenize(_) => panic!("expected chat prompt"),
+            }
+            let _ = job.reply.send(JobEvent::Chunk(GenChunk::Reasoning("Need weather.".to_owned())));
+            let _ = job.reply.send(JobEvent::Chunk(GenChunk::ToolCall(ToolCall {
+                id: String::new(),
+                name: "get_weather".to_owned(),
+                arguments: r#"{"city":"Paris"}"#.to_owned(),
+            })));
+            let _ = job.reply.send(JobEvent::Done(GenStats {
+                prompt_tokens: 42,
+                prefilled_tokens: 42,
+                completion_tokens: 12,
+                prefill_ms: 10.0,
+                decode_ms: 100.0,
+                finish_reason: "stop",
+            }));
+        });
+        let (status, json) = capture_response(|s| handle_chat(s, body, &state));
+        worker.join().expect("worker thread");
+        assert_eq!(status, 200);
+        assert_eq!(json["choices"][0]["finish_reason"], json!("tool_calls"));
+        assert_eq!(json["choices"][0]["message"]["content"], Value::Null);
+        assert_eq!(
+            json["choices"][0]["message"]["reasoning_content"],
+            json!("Need weather.")
+        );
+        let calls = json["choices"][0]["message"]["tool_calls"]
+            .as_array()
+            .expect("tool_calls array");
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0]["type"], json!("function"));
+        assert_eq!(calls[0]["function"]["name"], json!("get_weather"));
+        assert_eq!(calls[0]["function"]["arguments"], json!(r#"{"city":"Paris"}"#));
+    }
+
+    #[test]
+    fn handle_chat_streams_tool_calls_over_sse() {
+        let (state, jobs) = test_state();
+        let body = br#"{
+            "stream": true,
+            "messages":[
+                {"role":"user","content":"Weather in Paris?"},
+                {"role":"assistant","content":"","tool_calls":[{"id":"call_0","type":"function","function":{"name":"get_weather","arguments":"{\"city\":\"Paris\"}"}}]},
+                {"role":"tool","tool_call_id":"call_0","content":"{\"temp_c\":17}"}
+            ],
+            "tools":[{"type":"function","function":{"name":"get_weather","parameters":{"type":"object"}}}]
+        }"#;
+        let worker = std::thread::spawn(move || {
+            let job = jobs.recv().expect("queued job");
+            match &job.prompt {
+                PromptInput::Chat { messages, tools, .. } => {
+                    assert_eq!(tools.len(), 1);
+                    assert_eq!(messages.len(), 3);
+                    assert_eq!(messages[1].tool_calls.len(), 1);
+                    assert_eq!(messages[2].tool_call_id.as_deref(), Some("call_0"));
+                }
+                PromptInput::Raw(_) | PromptInput::Tokenize(_) => panic!("expected chat prompt"),
+            }
+            let _ = job.reply.send(JobEvent::Chunk(GenChunk::ToolCall(ToolCall {
+                id: String::new(),
+                name: "get_weather".to_owned(),
+                arguments: r#"{"city":"Lyon"}"#.to_owned(),
+            })));
+            let _ = job.reply.send(JobEvent::Done(GenStats {
+                prompt_tokens: 50,
+                prefilled_tokens: 10,
+                completion_tokens: 8,
+                prefill_ms: 5.0,
+                decode_ms: 80.0,
+                finish_reason: "stop",
+            }));
+        });
+        let raw = capture(|s| handle_chat(s, body, &state));
+        worker.join().expect("worker thread");
+        assert_eq!(raw.status, 200);
+        assert!(raw.body.contains(r#""tool_calls":[{"function":{"arguments":"{\"city\":\"Lyon\"}","name":"get_weather"}"#), "missing tool_calls delta in SSE: {}", raw.body);
+        assert!(raw.body.contains(r#""finish_reason":"tool_calls""#), "missing tool_calls finish_reason in SSE: {}", raw.body);
+    }
+
+    #[test]
+    fn handle_tokenize_accepts_prompt_content_or_text() {
+        let (state, jobs) = test_state();
+        let worker = std::thread::spawn(move || {
+            let job = jobs.recv().expect("queued job");
+            match job.prompt {
+                PromptInput::Tokenize(ref s) => assert_eq!(s, "hello world"),
+                _ => panic!("expected tokenize job"),
+            }
+            let _ = job.reply.send(JobEvent::Tokens(vec![10, 20, 30]));
+        });
+        let resp = route(
+            &request("POST", "/tokenize", br#"{"prompt":"hello world"}"#),
+            &state,
+        );
+        worker.join().expect("worker");
+        assert_eq!(resp.status, 200);
+        let body: Value = serde_json::from_str(&resp.body).expect("json");
+        assert_eq!(body["count"], json!(3));
+        assert_eq!(body["length"], json!(3));
+        assert_eq!(body["tokens"], json!([10, 20, 30]));
     }
 
     #[test]

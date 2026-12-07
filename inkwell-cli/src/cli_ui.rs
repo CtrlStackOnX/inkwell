@@ -401,6 +401,7 @@ impl StreamPrinter {
                 }
                 let _ = write!(out, "{s}");
             }
+            GenChunk::ToolCall(_) => {}
         }
         let _ = out.flush();
     }
@@ -489,13 +490,13 @@ pub fn run_oneshot(opts: &CliRunOpts) -> Result<(), String> {
             msgs.push(ChatMessage {
                 role: "system".to_owned(),
                 content: sys.clone(),
-                reasoning_content: None,
+                ..ChatMessage::default()
             });
         }
         msgs.push(ChatMessage {
             role: "user".to_owned(),
             content: prompt.to_owned(),
-            reasoning_content: None,
+            ..ChatMessage::default()
         });
         encode_chat_prompt(engine.tokenizer(), &msgs, effort)?
     };
@@ -546,7 +547,7 @@ pub fn run_chat_with_engine(engine: &mut Engine, opts: &CliRunOpts) -> Result<()
         history.push(ChatMessage {
             role: "system".to_owned(),
             content: sys.clone(),
-            reasoning_content: None,
+            ..ChatMessage::default()
         });
     }
 
@@ -623,7 +624,7 @@ pub fn run_chat_with_engine(engine: &mut Engine, opts: &CliRunOpts) -> Result<()
                             ChatMessage {
                                 role: "system".to_owned(),
                                 content: arg.to_owned(),
-                                reasoning_content: None,
+                                ..ChatMessage::default()
                             },
                         );
                     }
@@ -644,7 +645,7 @@ pub fn run_chat_with_engine(engine: &mut Engine, opts: &CliRunOpts) -> Result<()
         history.push(ChatMessage {
             role: "user".to_owned(),
             content: input.to_owned(),
-            reasoning_content: None,
+            ..ChatMessage::default()
         });
 
         let ids = encode_chat_prompt(engine.tokenizer(), &history, effort)?;
@@ -674,6 +675,7 @@ pub fn run_chat_with_engine(engine: &mut Engine, opts: &CliRunOpts) -> Result<()
             match &chunk {
                 GenChunk::Reasoning(s) => reasoning.push_str(s),
                 GenChunk::Content(s) => reply.push_str(s),
+                GenChunk::ToolCall(_) => {}
             }
             printer.chunk(&mut out, &chunk);
             true
@@ -696,6 +698,7 @@ pub fn run_chat_with_engine(engine: &mut Engine, opts: &CliRunOpts) -> Result<()
                     } else {
                         Some(reasoning)
                     },
+                    ..ChatMessage::default()
                 });
             }
             Err(e) => {
