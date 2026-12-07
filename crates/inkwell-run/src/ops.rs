@@ -14,6 +14,38 @@ impl Ptr {
     }
 }
 
+/// Cache a boolean env switch so hot paths never call `getenv` again.
+///
+/// Shared by every module of this crate: one process-lifetime [`OnceLock`]
+/// per call site, keyed by the `&'static` cell the caller owns.
+pub(crate) fn env_flag(cell: &'static std::sync::OnceLock<bool>, name: &'static str) -> bool {
+    *cell.get_or_init(|| std::env::var_os(name).is_some())
+}
+
+/// Custom op with an `F32` output, `ne = [ne0, ne1, ne2, ne3]`, over `args`.
+///
+/// A custom op takes at most [`MAX_CUSTOM_ARGS`] source tensors (`GGML_MAX_SRC`)
+/// and every host call site is a graph-build-time op, so the argument array
+/// stays on the stack: a `Vec` per op was one heap allocation per rebuild.
+///
+/// # Panics
+/// If `args.len() > MAX_CUSTOM_ARGS`.
+#[must_use]
+#[expect(clippy::not_unsafe_ptr_arg_deref, reason = "`ud` is handed to ggml verbatim; the callback owns its validity")]
+pub fn custom(c: Ptr, ne: [i64; 4], args: &[Ptr], cb: usize, ud: *mut c_void) -> Ptr {
+    assert!(args.len() <= MAX_CUSTOM_ARGS,
+        "custom op passed {} source tensors; ggml allows {MAX_CUSTOM_ARGS}", args.len());
+    let mut argv = [std::ptr::null_mut(); MAX_CUSTOM_ARGS];
+    for (dst, src) in argv.iter_mut().zip(args) {
+        *dst = src.0;
+    }
+    let n_args = i32::try_from(args.len()).expect("custom op arg count fits i32");
+    Ptr(unsafe { inkwell_ggml::ink_custom_4d(c.0, 0 /* F32 */, ne[0], ne[1], ne[2], ne[3],
+        argv.as_mut_ptr(), n_args, cb, ud) })
+}
+
+/// Source-tensor limit of one custom op (`GGML_MAX_SRC` in ggml).
+pub const MAX_CUSTOM_ARGS: usize = 10;
 
 
 /// The whole compute context: ggml context + cuda backend.
@@ -64,7 +96,7 @@ impl Rt {
     pub fn buf(&self, buft: Ptr, bytes: usize) -> Buf {
         let b = unsafe { inkwell_ggml::ink_buf_alloc(buft.0, bytes) };
         assert!(!b.is_null(), "buf alloc {bytes}");
-        Buf(Ptr(b))
+        Buf { ptr: Ptr(b), len: bytes }
     }
 
     /// The ggml context.
@@ -83,25 +115,49 @@ impl Drop for Rt {
     }
 }
 
-/// A ggml buffer (device or host-pinned).
-#[derive(Debug)]
-#[derive(Clone, Copy)]
-pub struct Buf(pub Ptr);
+/// A ggml buffer (device or host-pinned) together with the byte length the
+/// allocator handed out, so [`Buf::assign`] can reject an out-of-bounds view.
+#[derive(Debug, Clone, Copy)]
+pub struct Buf {
+    ptr: Ptr,
+    len: usize,
+}
 
 impl Buf {
-    /// Point `t`'s data at `self[offset..]`.
-    pub fn assign(&self, t: Ptr, offset: usize) {
-        unsafe { inkwell_ggml::ink_tensor_assign(t.0, self.0 .0, offset) };
+    /// The underlying ggml buffer pointer.
+    #[must_use]
+    pub fn ptr(&self) -> Ptr {
+        self.ptr
     }
+
+    /// Point `t`'s data at `self[offset..]`.
+    ///
+    /// # Panics
+    /// If `t` does not fit in the buffer at `offset`. Assigning past the end
+    /// used to place the tensor's bytes in whatever memory followed the
+    /// allocation, which silently corrupted the neighbouring buffers.
+    pub fn assign(&self, t: Ptr, offset: usize) {
+        assert!(span_fits(self.len, offset, t::nbytes(t)),
+            "tensor at offset {offset} with {} B does not fit in the {}-byte buf",
+            t::nbytes(t), self.len);
+        unsafe { inkwell_ggml::ink_tensor_assign(t.0, self.ptr.0, offset) };
+    }
+}
+
+/// Whether a `nbytes`-sized tensor at `offset` fits in a `len`-byte buffer.
+///
+/// Split out so the bounds arithmetic (including the `offset + nbytes` wrap
+/// that a `usize::MAX` offset would cause) is testable without a device.
+fn span_fits(len: usize, offset: usize, nbytes: usize) -> bool {
+    offset.checked_add(nbytes).is_some_and(|end| end <= len)
 }
 
 /// Tensor creation + ops, all taking `rt`.
 ///
 /// `c` = the ggml context pointer.
 #[expect(clippy::too_many_arguments)]
-#[expect(clippy::many_single_char_names, reason = "ggml arg names are short by convention")]
 pub mod t {
-    use super::Ptr;
+    use super::{custom, Ptr};
 
     /// Create tensor `ne[..]` of ggml `ty` (use ggml type ids).
     ///
@@ -125,52 +181,36 @@ pub mod t {
     /// everything else falls back to the ggml kernel.
     #[must_use]
     pub fn mmq(c: Ptr, w: Ptr, x: Ptr) -> Ptr {
-        unsafe {
-            let wt = inkwell_ggml::ink_tensor_type(w.0);
-            if wt == 8 || wt == 14 || wt == 13 {
-                let nrows = inkwell_ggml::ink_tensor_ne(w.0, 1);
-                let mut args = [w.0, x.0];
-                Ptr(inkwell_ggml::ink_custom_4d(c.0, 0, nrows, 1, 1, 1,
-                    args.as_mut_ptr(), 2, crate::runner::dense_cb_addr(), std::ptr::null_mut()))
-            } else {
-                mul_mat(c, w, x)
-            }
+        let wt = unsafe { inkwell_ggml::ink_tensor_type(w.0) };
+        if wt == 8 || wt == 14 || wt == 13 {
+            let nrows = unsafe { inkwell_ggml::ink_tensor_ne(w.0, 1) };
+            custom(c, [nrows, 1, 1, 1], &[w, x], crate::runner::dense_cb_addr(), std::ptr::null_mut())
+        } else {
+            mul_mat(c, w, x)
         }
     }
     /// Fused decode attention custom op: returns [hd*nh, 1].
     #[must_use]
     pub fn attn_fused(c: Ptr, k_view: Ptr, v_view: Ptr, q3: Ptr, kq_b: Ptr, mask: Ptr, hd: i64, nh: i64) -> Ptr {
-        unsafe {
-            let mut args = [k_view.0, v_view.0, q3.0, kq_b.0, mask.0];
-            Ptr(inkwell_ggml::ink_custom_4d(c.0, 0, hd * nh, 1, 1, 1,
-                args.as_mut_ptr(), 5, crate::runner::attn_cb_addr(), std::ptr::null_mut()))
-        }
+        custom(c, [hd * nh, 1, 1, 1], &[k_view, v_view, q3, kq_b, mask],
+            crate::runner::attn_cb_addr(), std::ptr::null_mut())
     }
     /// Shape-invariant decode attention custom op; src[5] is the device n_kv scalar.
     #[must_use]
     pub fn attn_fused_dyn(c: Ptr, k_view: Ptr, v_view: Ptr, q3: Ptr, kq_b: Ptr, mask: Ptr, n_kv_dev: Ptr, hd: i64, nh: i64, userdata: *mut std::ffi::c_void) -> Ptr {
-        unsafe {
-            let mut args = [k_view.0, v_view.0, q3.0, kq_b.0, mask.0, n_kv_dev.0];
-            Ptr(inkwell_ggml::ink_custom_4d(c.0, 0, hd * nh, 1, 1, 1,
-                args.as_mut_ptr(), 6, crate::runner::attn_dyn_cb_addr(), userdata))
-        }
+        custom(c, [hd * nh, 1, 1, 1], &[k_view, v_view, q3, kq_b, mask, n_kv_dev],
+            crate::runner::attn_dyn_cb_addr(), userdata)
     }
     op2!(mul, ink_mul);
     op2!(add, ink_add);
     op2!(sub, ink_sub);
     op2!(div, ink_div);
-    op2!(ssm_conv, ink_ssm_conv);
     op2!(get_rows, ink_get_rows);
     op2!(repeat, ink_repeat);
     /// concat on `dim`.
     #[must_use]
     pub fn concat(c: Ptr, a: Ptr, b: Ptr, dim: i32) -> Ptr {
         Ptr(unsafe { inkwell_ggml::ink_concat(c.0, a.0, b.0, dim) })
-    }
-    /// `mul_mat_id` expert gather.
-    #[must_use]
-    pub fn mul_mat_id(c: Ptr, as_: Ptr, b: Ptr, ids: Ptr) -> Ptr {
-        Ptr(unsafe { inkwell_ggml::ink_mul_mat_id(c.0, as_.0, b.0, ids.0) })
     }
     /// `set_rows` (dst, src, idx).
     #[must_use]
@@ -196,7 +236,6 @@ pub mod t {
     op1!(sqr, ink_sqr);
     op1!(sqrt, ink_sqrt);
     op1!(log, ink_log);
-    op1!(silu, ink_silu);
     /// `sum_rows`.
     #[must_use]
     pub fn sum_rows(c: Ptr, a: Ptr) -> Ptr {
@@ -312,5 +351,36 @@ pub mod t {
     #[must_use]
     pub fn nb(t: Ptr, i: i32) -> i64 {
         unsafe { inkwell_ggml::ink_nb(t.0, i) }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{span_fits, MAX_CUSTOM_ARGS};
+
+    #[test]
+    fn span_fits_accepts_a_tensor_that_ends_exactly_at_the_limit() {
+        assert!(span_fits(1024, 0, 1024));
+        assert!(span_fits(1024, 512, 512));
+        assert!(span_fits(1024, 1024, 0), "an empty tensor fits at the end");
+    }
+
+    #[test]
+    fn span_fits_rejects_an_overrun() {
+        assert!(!span_fits(1024, 512, 513));
+        assert!(!span_fits(1024, 1025, 0));
+        // the 8 MiB `in_buf` at 128k ctx: 8 inputs of ~2.1 MiB each ran 16 MiB past it
+        assert!(!span_fits(8 << 20, 8 << 20, 4));
+    }
+
+    #[test]
+    fn span_fits_rejects_a_wrapping_offset() {
+        assert!(!span_fits(8 << 20, usize::MAX, 4), "offset + nbytes must not wrap");
+    }
+
+    /// `custom` keeps its argument array on the stack, so the limit is ggml's.
+    #[test]
+    fn custom_op_arg_limit_matches_ggml_max_src() {
+        assert_eq!(MAX_CUSTOM_ARGS, 10);
     }
 }

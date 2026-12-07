@@ -5,6 +5,7 @@
 //! GEMVs → wsum into `dst`. Zero host syncs, zero backend splits, and the
 //! whole thing is CUDA-graph capturable.
 
+use crate::ops::env_flag;
 use inkwell_cuda as cu;
 use std::ffi::c_void;
 use std::sync::{Mutex, OnceLock};
@@ -154,17 +155,11 @@ fn staging() -> &'static Staging {
     })
 }
 
-/// Cache a boolean env switch so hot MoE visits never call `getenv`.
-fn env_flag(cell: &'static OnceLock<bool>, name: &'static str) -> bool {
-    *cell.get_or_init(|| std::env::var_os(name).is_some())
-}
-
 /// `ggml_custom_op_t` — runs on the CUDA backend inside `sched_compute`.
 /// Everything enqueued on the default stream; returns immediately.
 ///
 /// # Safety
 /// Called by ggml with `dst->src[]` = the op's args and `userdata = &MoeArgs`.
-#[expect(clippy::cast_ptr_alignment, reason = "ggml tensors are f32/i32 aligned")]
 unsafe extern "C" fn moe_cb(dst: *mut c_void, _ith: i32, _nth: i32, ud: *mut c_void) {
     // Hot-path debug switches, read once per process instead of per visit:
     // MOE_PTRS, MOE_CHECK, MOE_STATS, MOE_NOCACHE, MOE_SKIP, and the three
@@ -533,7 +528,6 @@ pub const EXL3_STAGE_PROJ: usize = 1334016;
 ///
 /// # Safety
 /// Called by ggml with `dst->src[]` = `[x, ids, w]` and `userdata = &MoeArgsExl3`.
-#[expect(clippy::cast_ptr_alignment, reason = "ggml tensors are f32/i32 aligned")]
 unsafe extern "C" fn moe_cb_exl3(dst: *mut c_void, _ith: i32, _nth: i32, ud: *mut c_void) {
     let call = unsafe { &*ud.cast::<MoeExl3Call>() };
     let a = unsafe { &*call.args };
@@ -689,7 +683,6 @@ fn spec_nslots() -> i32 {
 
 /// Union-batched MoE callback for the 8-token verify block.
 /// src = [x8 (n_embd×8 f32), ids8 (8×8 i32), w8 (8×8 f32)]; dst = [n_embd, 8].
-#[expect(clippy::cast_ptr_alignment, clippy::too_many_lines, reason = "custom op")]
 unsafe extern "C" fn moe_cb_exl3_ntok(dst: *mut c_void, _ith: i32, _nth: i32, ud: *mut c_void) {
     let a = unsafe { &*ud.cast::<MoeArgsExl3>() };
     let st = staging();

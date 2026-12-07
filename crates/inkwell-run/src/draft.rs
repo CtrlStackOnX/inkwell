@@ -210,6 +210,45 @@ fn anchor_row_offset(embd_rows: usize, row_bytes: usize, stride: usize, anchor: 
     (a < embd_rows && stride >= row_bytes).then(|| a * stride)
 }
 
+/// The drafter reinterprets `model.llm.embed.weight` rows as BF16 straight out
+/// of the mmap ([`Mtp::propose`]); any other dtype would be silently decoded as
+/// garbage, so reject it up front.
+fn bf16_embed_ok(et: &inkwell_st::StTensor) -> Result<(), String> {
+    if et.dtype == "BF16" {
+        Ok(())
+    } else {
+        Err(format!("model.llm.embed.weight has dtype {}, not BF16", et.dtype))
+    }
+}
+
+/// `INKWELL_MTP_ORACLE`: dump every drafter stage for the reference
+/// cross-check. Read once — the dump checks run inside the per-layer loop.
+fn mtp_oracle() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| mtp_oracle())
+}
+
+/// `MK_CUM_TH` — confidence below which the adaptive draft length stops.
+fn cum_threshold() -> f64 {
+    static THETA: std::sync::OnceLock<f64> = std::sync::OnceLock::new();
+    *THETA.get_or_init(|| {
+        std::env::var("MK_CUM_TH").ok().and_then(|v| v.parse().ok()).unwrap_or(0.4)
+    })
+}
+
+/// First draft-KV slot the layer-`l` attention window reads at base position
+/// `c`: the whole appended draft context for the mid loop layer (`l == 1`), the
+/// last [`WINDOW`] slots otherwise.
+///
+/// `lo` is `Mtp::lo`, which is `-1` until the first `ctx_append`. Clamping it to
+/// 0 keeps `propose`-before-`ctx_append` from casting `-1` to `usize::MAX` and
+/// handing the kernel a window that starts below the draft cache.
+fn win_lo(l: usize, c: i64, lo: i64) -> usize {
+    let lo = lo.max(0);
+    let first = if l == 1 { lo } else { (c - WINDOW).max(lo) };
+    usize::try_from(first).expect("draft attention window start is non-negative")
+}
+
 impl Mtp {
     /// `un_desc`: `(trel, suh, svh, k, n, ka, halfk, scratch)` of the target's
     /// `model.llm.unembed` (device ptrs, borrowed — runner must outlive Mtp).
@@ -223,6 +262,9 @@ impl Mtp {
         let mrepo_owned = inkwell_st::StRepo::open(model_dir).expect("model repo");
         let (repo, mrepo) = (&repo_owned, &mrepo_owned);
         let et = mrepo.tensor("model.llm.embed.weight").expect("embed.weight");
+        if let Err(why) = bf16_embed_ok(et) {
+            panic!("DSpark drafter: {why}");
+        }
         let embd = mrepo.data("model.llm.embed.weight").unwrap().as_ptr();
         let embd_row_bytes = et.nbytes() as usize / et.shape[0] as usize;
         let embd_rows = et.shape[0] as usize;
@@ -317,7 +359,7 @@ impl Mtp {
             lo: -1,
             maxctx: maxctx as i64,
         };
-        if std::env::var_os("INKWELL_MTP_ORACLE").is_some() {
+        if mtp_oracle() {
             unsafe {
                 std::fs::create_dir_all("/tmp/mtp_dense").unwrap();
                 for (l, w) in slf.w.iter().enumerate() {
@@ -350,7 +392,7 @@ impl Mtp {
         if std::env::var_os("INKWELL_MTP_DUMP").is_some() {
             unsafe {
                 inkwell_cuda::DevBuf::sync();
-                let mut h = vec![0f32; 8];
+                let mut h = [0f32; 8];
                 let mut b = vec![0u8; 4 * NB * H * 4];
                 inkwell_cuda::memcpy_d2h_sync(b.as_mut_ptr().cast(), self.feats.cast(), b.len());
                 for tap in 0..4 {
@@ -415,7 +457,7 @@ impl Mtp {
             }
             let posh: Vec<i32> = (0..NB).map(|i| (c + i as i64) as i32).collect();
             self.posd.write_bytes(bytemuck_cast_i32(&posh));
-            if std::env::var_os("INKWELL_MTP_ORACLE").is_some()
+            if mtp_oracle()
                 && !std::path::Path::new("/tmp/mtp_in/feats.bin").exists() {
                 std::fs::create_dir_all("/tmp/mtp_in").unwrap();
                 dev_dump_ptr(self.feats, 4 * NB * H, "/tmp/mtp_in/feats.bin");
@@ -439,14 +481,14 @@ impl Mtp {
                     inkwell_cuda::draft_rms_async(self.d(&self.x), self.d(&self.res),
                         self.d(&w.in_ln).cast_const(), self.d(&self.h), self.d(&self.res), NB, H, EPS);
                 }
-                if std::env::var_os("INKWELL_MTP_ORACLE").is_some()
+                if mtp_oracle()
                     && !std::path::Path::new(&format!("/tmp/mtp_in/lhin{l}.bin")).exists() {
                     dev_dump(&self.h, NB * H, &format!("/tmp/mtp_in/lhin{l}.bin"));
                 }
                 w.q.gemv8(self.d(&self.h), self.d(&self.qb));
                 w.k.gemv8(self.d(&self.h), self.d(&self.kb));
                 w.v.gemv8(self.d(&self.h), self.d(&self.vb));
-                if std::env::var_os("INKWELL_MTP_ORACLE").is_some()
+                if mtp_oracle()
                     && !std::path::Path::new(&format!("/tmp/mtp_in/lqraw{l}.bin")).exists() {
                     dev_dump(&self.qb, NB * NH * HD, &format!("/tmp/mtp_in/lqraw{l}.bin"));
                     dev_dump(&self.kb, NB * NKV * HD, &format!("/tmp/mtp_in/lkraw{l}.bin"));
@@ -460,12 +502,12 @@ impl Mtp {
                     NB, NH, HD, THETA);
                 inkwell_cuda::draft_rope_async(self.d(&self.kb), self.d(&self.posd).cast_const().cast::<i32>(),
                     NB, NKV, HD, THETA);
-                let win_lo = if l == 1 { self.lo } else { (c - WINDOW).max(self.lo) };
+                let wlo = win_lo(l, c, self.lo);
                 inkwell_cuda::draft_attn_async(self.d(&self.qb), self.d(&self.kc[l]), self.d(&self.vc[l]),
                     self.d(&self.kb), self.d(&self.vb), self.d(&self.att),
-                    c as usize, win_lo as usize, NB, NKV, NH / NKV, HD);
+                    c as usize, wlo, NB, NKV, NH / NKV, HD);
                 w.o.gemv8(self.d(&self.att), self.d(&self.ob));
-                if std::env::var_os("INKWELL_MTP_ORACLE").is_some()
+                if mtp_oracle()
                     && !std::path::Path::new(&format!("/tmp/mtp_in/lob{l}.bin")).exists() {
                     dev_dump(&self.ob, NB * H, &format!("/tmp/mtp_in/lob{l}.bin"));
                 }
@@ -475,7 +517,7 @@ impl Mtp {
                 w.up.gemv8(self.d(&self.h), self.d(&self.ub));
                 inkwell_cuda::draft_silu_async(self.d(&self.gb), self.d(&self.ub), self.d(&self.act), NB, FF);
                 w.down.gemv8(self.d(&self.act), self.d(&self.x));
-                if std::env::var_os("INKWELL_MTP_ORACLE").is_some()
+                if mtp_oracle()
                     && std::path::Path::new("/tmp/mtp_in/meta.json").exists()
                     && !std::path::Path::new(&format!("/tmp/mtp_in/lx{l}.bin")).exists() {
                     dev_dump(&self.h, NB * H, &format!("/tmp/mtp_in/lh{l}.bin"));
@@ -492,14 +534,14 @@ impl Mtp {
             // hid = addrms(x, res, norm); markov uses rows 1..7
             inkwell_cuda::draft_rms_async(self.d(&self.x), self.d(&self.res),
                 self.d(&self.norm).cast_const(), self.d(&self.h), std::ptr::null_mut(), NB, H, EPS);
-            if std::env::var_os("INKWELL_MTP_ORACLE").is_some()
+            if mtp_oracle()
                 && !std::path::Path::new("/tmp/mtp_in/hid.bin").exists() {
                 dev_dump(&self.h, NB * H, "/tmp/mtp_in/hid.bin");
             }
             // f = mix(feats[frow], alpha[3], m_norm) -> [2304]
             inkwell_cuda::draft_mix_async(self.feats.add(frow * H), self.d(&self.alpha).add(3 * 4),
                 self.d(&self.m_norm).cast_const(), self.d(&self.f), 1, NB, H, EPS);
-            if std::env::var_os("INKWELL_MTP_ORACLE").is_some()
+            if mtp_oracle()
                 && !std::path::Path::new("/tmp/mtp_in/f2.bin").exists() {
                 dev_dump(&self.f, H, "/tmp/mtp_in/f2.bin");
             }
@@ -526,7 +568,7 @@ impl Mtp {
                 inkwell_cuda::exl3_gemv_async(t_, s_, v_, self.d(&self.u2), self.d(&self.z),
                     k_, n_, ka_, hk_, scr_);
                 inkwell_cuda::draft_argmax_async(self.d(&self.z), VOCAB, CAP, self.d(&self.amax).cast::<i32>());
-                if std::env::var_os("INKWELL_MTP_ORACLE").is_some() {
+                if mtp_oracle() {
                     dev_dump(&self.u2, H, &format!("/tmp/mtp_in/u2_{i}.bin"));
                     dev_dump(&self.raw, 3 * RANK, &format!("/tmp/mtp_in/raw_{i}.bin"));
                     dev_dump(&self.state, RANK, &format!("/tmp/mtp_in/state_{i}.bin"));
@@ -555,8 +597,7 @@ impl Mtp {
             inkwell_cuda::DevBuf::sync();
             // adaptive draft length (reference): kd = leading drafts whose
             // confidence cumprod stays >= theta; verify gets kp = kd+1 rows.
-            let theta: f64 = std::env::var("MK_CUM_TH").ok()
-                .and_then(|v| v.parse().ok()).unwrap_or(0.4);
+            let theta = cum_threshold();
             let mut cum = 1.0f64;
             let mut kd = 0usize;
             for i in 1..NB {
@@ -585,7 +626,24 @@ fn bytemuck_cast_i32(v: &[i32]) -> &[u8] {
 
 #[cfg(test)]
 mod tests {
-    use super::anchor_row_offset;
+    use super::{anchor_row_offset, bf16_embed_ok, win_lo, WINDOW};
+
+    fn tensor(dtype: &str) -> inkwell_st::StTensor {
+        inkwell_st::StTensor {
+            name: "model.llm.embed.weight".into(),
+            dtype: dtype.into(),
+            shape: vec![200_058, 2304],
+            begin: 0,
+            end: 0,
+        }
+    }
+
+    #[test]
+    fn bf16_embed_accepts_only_bf16() {
+        assert!(bf16_embed_ok(&tensor("BF16")).is_ok());
+        let err = bf16_embed_ok(&tensor("F16")).expect_err("F16 has a different exponent width");
+        assert!(err.contains("F16"), "error names the offending dtype: {err}");
+    }
 
     const STRIDE: usize = 2304 * 2; // bf16 row of the 2304-wide embedding table
 
@@ -609,5 +667,24 @@ mod tests {
     fn anchor_row_offset_rejects_short_rows() {
         assert_eq!(anchor_row_offset(8, STRIDE, STRIDE - 2, 7), None);
         assert_eq!(anchor_row_offset(8, STRIDE, STRIDE, 7), Some(7 * STRIDE));
+    }
+
+    /// `propose` before `ctx_append` leaves `lo = -1`; the window must clamp to
+    /// the start of the draft cache instead of wrapping to `usize::MAX`.
+    #[test]
+    fn win_lo_clamps_the_unset_context_start() {
+        for l in 0..3 {
+            assert_eq!(win_lo(l, 7, -1), 0, "layer {l} before ctx_append");
+        }
+        assert_eq!(win_lo(1, 5000, -1), 0, "layer 1 reads the whole context");
+    }
+
+    #[test]
+    fn win_lo_windows_older_layers_from_the_base_position() {
+        assert_eq!(win_lo(0, 5000, -1), 5000 - WINDOW as usize);
+        assert_eq!(win_lo(2, 5000, -1), 5000 - WINDOW as usize);
+        assert_eq!(win_lo(0, 100, -1), 0, "younger than one window: start at 0");
+        assert_eq!(win_lo(0, 5000, 4200), 4200, "never before the appended context");
+        assert_eq!(win_lo(1, 5000, 4200), 4200);
     }
 }
