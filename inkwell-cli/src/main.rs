@@ -51,8 +51,43 @@ CHAT / RUN OPTIONS:\n\
   --top-k <n>             Top-k sampling cap (default: 40; 0 = off)\n\
   --effort <level>        Reasoning effort: none|minimal|low|medium|high|xhigh|max (default: none)\n\
   --raw                   Skip chat template (`run` only, rejected by `chat`)\n\
+\n\
+ENVIRONMENT:\n\
+  INKWELL_MODELS_DIR      Directory scanned for local EXL3 models (default: ~/models)\n\
+  INKWELL_DEV             Developer diagnostics: 1/0, true/false (same as --dev)\n\
+  INKWELL_VERBOSE         Alias for INKWELL_DEV\n\
+\n\
+CONFIG:\n\
+  $XDG_CONFIG_HOME/inkwell/config.toml\n\
+                          Optional profile defaults; only top-level `dev = true`\n\
+                          and `verbose = true` are read ([serve] and other\n\
+                          sections are ignored)\n\
+\n\
+EXIT CODES:\n\
+  0  Success, including a cancelled model picker\n\
+  1  Runtime error (the invocation was valid but the run failed)\n\
+  2  Usage error (unknown/missing/bad arguments); nothing was run\n\
 "
 );
+
+/// `inkwell models --help`.
+const MODELS_HELP: &str = "\
+Usage: inkwell models\n\
+\n\
+List the EXL3 models installed under INKWELL_MODELS_DIR (default: ~/models)\n\
+together with the curated Hugging Face presets that are not downloaded yet.\n\
+A directory is listed only when model.safetensors.index.json is present and\n\
+every weight shard the index names is on disk and non-empty.\n\
+\n\
+Options:\n\
+  -h, --help             Show this help and exit\n\
+\n\
+Environment:\n\
+  INKWELL_MODELS_DIR     Model root directory (default: ~/models)\n\
+  INKWELL_VISION         Soft vision-tower flag: 1/0, true/false (default: off)\n\
+\n\
+Interactively (stdin + stdout are terminals) `inkwell serve` / `inkwell chat`\n\
+without a model argument show the same catalog as a numbered picker.\n";
 
 /// Smallest accepted context window (one short chat prompt + its reply).
 const MIN_CTX: usize = 256;
@@ -271,19 +306,75 @@ fn config_path() -> Option<std::path::PathBuf> {
         })
 }
 
+/// Drop a trailing `#` comment, keeping `#` inside a quoted value.
+///
+/// `note = "a # b"` is a value, not a comment, so a plain `split('#')` would
+/// corrupt it and (for a key that follows on the same line) hide a real setting.
+fn strip_comment(line: &str) -> &str {
+    let mut quote: Option<char> = None;
+    let mut escaped = false;
+    for (i, ch) in line.char_indices() {
+        match quote {
+            Some(q) => {
+                if escaped {
+                    escaped = false;
+                } else if ch == '\\' {
+                    escaped = true;
+                } else if ch == q {
+                    quote = None;
+                }
+            }
+            None => match ch {
+                '"' | '\'' => quote = Some(ch),
+                '#' => return &line[..i],
+                _ => {}
+            },
+        }
+    }
+    line
+}
+
+/// Unquote a TOML scalar so `dev = "true"` reads like `dev = true`.
+fn unquote(value: &str) -> &str {
+    let value = value.trim();
+    for quote in ['"', '\''] {
+        if let Some(inner) = value.strip_prefix(quote).and_then(|r| r.strip_suffix(quote)) {
+            return inner;
+        }
+    }
+    value
+}
+
 /// Profile-level developer switch, resolved in order: `INKWELL_DEV`,
-/// `INKWELL_VERBOSE`, then `dev = true` / `verbose = true` in the config file.
+/// `INKWELL_VERBOSE`, then a *top-level* `dev = true` / `verbose = true` in the
+/// config file.
+///
+/// Keys inside a `[section]` configure that command, not the CLI: `[serve]` with
+/// `dev = true` must not turn on `inkwell run` diagnostics.
 fn dev_enabled_from(dev: Option<&str>, verbose: Option<&str>, config: &str) -> bool {
     for raw in [dev, verbose].into_iter().flatten() {
         if let Some(on) = truthy_flag(raw) {
             return on;
         }
     }
+    // A section runs until the next header, so everything after the first one is
+    // command-scoped; only keys seen before it are profile-level.
+    let mut in_section = false;
     for raw in config.lines() {
-        let line = raw.split('#').next().unwrap_or("").trim();
+        let line = strip_comment(raw).trim();
+        if line.is_empty() {
+            continue;
+        }
+        if line.starts_with('[') {
+            in_section = true;
+            continue;
+        }
+        if in_section {
+            continue;
+        }
         if let Some((key, val)) = line.split_once('=') {
             let key = key.trim();
-            if (key == "dev" || key == "verbose") && truthy_flag(val) == Some(true) {
+            if (key == "dev" || key == "verbose") && truthy_flag(unquote(val)) == Some(true) {
                 return true;
             }
         }
@@ -291,13 +382,21 @@ fn dev_enabled_from(dev: Option<&str>, verbose: Option<&str>, config: &str) -> b
     false
 }
 
+/// Resolve `INKWELL_DEV` / `INKWELL_VERBOSE` / `config.toml` once per process.
+///
+/// The interactive menu asks on every action, so an uncached lookup re-read the
+/// config file in a loop. Environment and config are fixed for a run, so the
+/// first answer stands.
 fn env_dev_enabled() -> bool {
-    let dev = std::env::var("INKWELL_DEV").ok();
-    let verbose = std::env::var("INKWELL_VERBOSE").ok();
-    let config = config_path()
-        .and_then(|p| std::fs::read_to_string(p).ok())
-        .unwrap_or_default();
-    dev_enabled_from(dev.as_deref(), verbose.as_deref(), &config)
+    static CACHED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *CACHED.get_or_init(|| {
+        let dev = std::env::var("INKWELL_DEV").ok();
+        let verbose = std::env::var("INKWELL_VERBOSE").ok();
+        let config = config_path()
+            .and_then(|p| std::fs::read_to_string(p).ok())
+            .unwrap_or_default();
+        dev_enabled_from(dev.as_deref(), verbose.as_deref(), &config)
+    })
 }
 
 /// The global developer-diagnostics switch.
@@ -434,7 +533,7 @@ fn interactive_launcher_inner(dev_mode: DevMode) -> Result<(), String> {
     use std::time::Duration;
 
     let tty = io::stdout().is_terminal();
-    let (b, c, d, r) = (
+    let (bold, cyan, dim, reset) = (
         cli_ui::ansi::color(tty, cli_ui::ansi::BOLD),
         cli_ui::ansi::color(tty, cli_ui::ansi::CYAN),
         cli_ui::ansi::color(tty, cli_ui::ansi::DIM),
@@ -444,13 +543,16 @@ fn interactive_launcher_inner(dev_mode: DevMode) -> Result<(), String> {
     let mut warm: Option<(String, engine::Engine)> = None;
 
     loop {
-        println!("\n{b}{c}inkwell {}{r}  {d}EXL3 inference engine{r}\n", env!("CARGO_PKG_VERSION"));
-        println!("  {c}[1]{r} {b}serve{r}    {d}OpenAI-compatible HTTP/SSE server (http://127.0.0.1:8080/v1){r}");
-        println!("  {c}[2]{r} {b}chat{r}     {d}Interactive multi-turn terminal chat{r}");
-        println!("  {c}[3]{r} {b}models{r}   {d}List local EXL3 models & Hugging Face presets{r}");
-        println!("  {d}[q] quit{r}\n");
+        println!(
+            "\n{bold}{cyan}inkwell {}{reset}  {dim}EXL3 inference engine{reset}\n",
+            env!("CARGO_PKG_VERSION")
+        );
+        println!("  {cyan}[1]{reset} {bold}serve{reset}    {dim}OpenAI-compatible HTTP/SSE server (http://127.0.0.1:8080/v1){reset}");
+        println!("  {cyan}[2]{reset} {bold}chat{reset}     {dim}Interactive multi-turn terminal chat{reset}");
+        println!("  {cyan}[3]{reset} {bold}models{reset}   {dim}List local EXL3 models & Hugging Face presets{reset}");
+        println!("  {dim}[q] quit{reset}\n");
 
-        print!("{b}Choose an action [1-3] (default 1, q=quit):{r} ");
+        print!("{bold}Choose an action [1-3] (default 1, q=quit):{reset} ");
         let _ = io::stdout().flush();
 
         let Some(line) = read_menu_line_with_idle_unload(&mut warm, Duration::from_secs(4))? else {
@@ -468,7 +570,12 @@ fn interactive_launcher_inner(dev_mode: DevMode) -> Result<(), String> {
                     ctx: 4096,
                     default_effort: "none".to_owned(),
                 };
-                server::run_server_with_engine(&mut eng, &serve_opts)?;
+                // A busy port or a dropped client is not a reason to quit the
+                // menu: report it and keep the loaded engine warm.
+                match server::run_server_with_engine(&mut eng, &serve_opts) {
+                    Ok(()) => eprintln!("serve stopped."),
+                    Err(e) => eprintln!("serve failed: {e}\nBack at the menu."),
+                }
                 warm = Some((model_path, eng));
             }
             "2" | "chat" => {
@@ -490,12 +597,307 @@ fn interactive_launcher_inner(dev_mode: DevMode) -> Result<(), String> {
     }
 }
 
+/// Split `--flag=value` into its parts, leaving anything else whole.
+///
+/// `--ctx=4096` and `--ctx 4096` then take the same path, and a positional model
+/// path that happens to contain `=` is never split.
+fn split_inline_value(raw: String) -> (String, Option<String>) {
+    if raw.starts_with("--") {
+        if let Some((name, value)) = raw.split_once('=') {
+            return (name.to_owned(), Some(value.to_owned()));
+        }
+    }
+    (raw, None)
+}
+
+/// The argv cursor shared by every option parser.
+///
+/// It remembers the value attached with `=` to the flag it just yielded, so a
+/// value-taking flag accepts `--flag=value` and `--flag value` alike without
+/// each parser handling both spellings.
+pub(crate) struct Argv {
+    args: std::vec::IntoIter<String>,
+    inline: Option<String>,
+}
+
+impl Argv {
+    pub(crate) fn new(args: std::vec::IntoIter<String>) -> Self {
+        Self { args, inline: None }
+    }
+
+    /// The next flag name, with any `=value` split off into `self.inline`.
+    pub(crate) fn advance(&mut self) -> Option<String> {
+        let raw = self.args.next()?;
+        let (name, inline) = split_inline_value(raw);
+        self.inline = inline;
+        Some(name)
+    }
+
+    /// The value for `flag`: attached with `=`, or the following argv entry.
+    pub(crate) fn value(&mut self, flag: &str) -> Result<String, CliError> {
+        match self.inline.take() {
+            Some(value) => Ok(value),
+            None => next_val(&mut self.args, flag),
+        }
+    }
+
+    /// Refuse `--flag=value` on a switch, which never takes a value.
+    pub(crate) fn no_value(&mut self, flag: &str) -> Result<(), CliError> {
+        if self.inline.take().is_some() {
+            return Err(CliError::usage(format!(
+                "option {flag} does not take a value"
+            )));
+        }
+        Ok(())
+    }
+}
+
+/// A flag accepted by every subcommand that runs a model.
+///
+/// `serve`, `chat`, and `run` share `-h`/`--help`, `-v`/`--verbose`, `--ctx`,
+/// and `--effort`; parsing them once keeps the four in step across commands.
+enum SharedFlag {
+    /// `-h` / `--help`.
+    Help,
+    /// `-v` / `--verbose`.
+    Verbose,
+    /// `--ctx <tokens>`, already bounds-checked.
+    Ctx(usize),
+    /// `--effort <level>`, already validated.
+    Effort(String),
+}
+
+impl SharedFlag {
+    /// Parse one shared flag, or `None` when `arg` belongs to the caller.
+    fn parse(arg: &str, argv: &mut Argv) -> Result<Option<Self>, CliError> {
+        let flag = match arg {
+            "-h" | "--help" => Self::Help,
+            // `--dev` was already split out globally by `strip_dev_flag`.
+            "-v" | "--verbose" => Self::Verbose,
+            "--ctx" => Self::Ctx(parse_ctx(&argv.value("--ctx")?)?),
+            "--effort" => {
+                let v = argv.value("--effort")?;
+                chat_template::parse_effort(Some(&v)).map_err(CliError::usage)?;
+                Self::Effort(v)
+            }
+            _ => return Ok(None),
+        };
+        // A shared flag consumed its own value above; anything still attached
+        // means the user wrote `--help=1` and meant something else.
+        argv.no_value(arg)?;
+        Ok(Some(flag))
+    }
+}
+
+/// Values set by the flags every model-running subcommand shares.
+#[derive(Debug, Default)]
+struct Shared {
+    /// `-v` / `--verbose` / `--dev`.
+    verbose: bool,
+    /// `--ctx <tokens>`, when given.
+    ctx: Option<usize>,
+    /// `--effort <level>`, when given.
+    effort: Option<String>,
+}
+
+/// The first positional argument names the model; a second one is a usage error.
+fn set_model_positional(model: &mut Option<String>, arg: &str) -> Result<(), CliError> {
+    if model.is_some() {
+        return Err(CliError::usage(format!(
+            "unexpected extra positional argument: {arg}"
+        )));
+    }
+    *model = Some(arg.to_owned());
+    Ok(())
+}
+
+fn unknown_option(cmd: &str, arg: &str) -> CliError {
+    CliError::usage(format!("unknown option for {cmd}: {arg}"))
+}
+
+/// Every subcommand, so a typo can be answered with "did you mean ...?".
+const SUBCOMMANDS: &[&str] = &["serve", "chat", "run", "models", "update", "help"];
+
+/// Levenshtein distance: how many single-character edits turn `a` into `b`.
+///
+/// The typo hint only needs short strings, so the quadratic table is fine.
+fn edit_distance(a: &str, b: &str) -> usize {
+    let b_chars: Vec<char> = b.chars().collect();
+    // `row[j]` is the distance between the prefix of `a` seen so far and `b[..j]`.
+    let mut row: Vec<usize> = (0..=b_chars.len()).collect();
+    for (i, a_ch) in a.chars().enumerate() {
+        let mut diagonal = row[0];
+        row[0] = i + 1;
+        for (j, b_ch) in b_chars.iter().enumerate() {
+            let above = row[j + 1];
+            row[j + 1] = if a_ch == *b_ch {
+                diagonal
+            } else {
+                1 + diagonal.min(above).min(row[j])
+            };
+            diagonal = above;
+        }
+    }
+    row[b_chars.len()]
+}
+
+/// The subcommand closest to `arg` within a small edit budget.
+///
+/// Two edits is enough for the usual transposition typo (`caht`, `modles`) while
+/// staying short of matching an unrelated model name.
+fn suggest_subcommand(arg: &str) -> Option<&'static str> {
+    let budget = if arg.chars().count() <= 2 { 1 } else { 2 };
+    SUBCOMMANDS
+        .iter()
+        .map(|cmd| (*cmd, edit_distance(arg, cmd)))
+        .filter(|(_, distance)| *distance <= budget)
+        .min_by_key(|(_, distance)| *distance)
+        .map(|(cmd, _)| cmd)
+}
+
+/// Whether a first argument was meant as a model file or directory.
+fn looks_like_model_path(arg: &str) -> bool {
+    // The host filesystem may be case-insensitive, so a `.GGUF` file is still a
+    // model; compare against a lowercased copy rather than the raw bytes.
+    let lower = arg.to_ascii_lowercase();
+    arg.contains('/')
+        || lower.contains(".safetensors.index.json")
+        || std::path::Path::new(&lower)
+            .extension()
+            .is_some_and(|ext| ext == "gguf" || ext == "safetensors")
+}
+
+/// Error for a first argument that is neither a subcommand nor a file on disk.
+///
+/// A path-shaped argument gets "model path not found" rather than "unknown
+/// command", and a near miss of a subcommand gets a spelling hint.
+fn unknown_command(arg: &str) -> CliError {
+    if looks_like_model_path(arg) {
+        return CliError::usage(format!("model path not found: {arg}"));
+    }
+    match suggest_subcommand(arg) {
+        Some(cmd) => CliError::usage(format!("unknown command '{arg}'; did you mean '{cmd}'?")),
+        None => CliError::usage(format!("unknown command '{arg}'")),
+    }
+}
+
+/// Print the version line, refusing extra arguments the way `models` does.
+fn print_version(args: &mut std::vec::IntoIter<String>) -> Result<(), CliError> {
+    if let Some(extra) = args.next() {
+        return Err(CliError::usage(format!(
+            "unexpected argument for 'inkwell --version': {extra}"
+        )));
+    }
+    println!("inkwell {}", env!("CARGO_PKG_VERSION"));
+    Ok(())
+}
+
+/// `-v` / `--verbose` on its own is an option without a command to apply to.
+fn bare_verbose_error() -> CliError {
+    CliError::usage(
+        "-v/--verbose is an option, not a command; try 'inkwell serve -v', 'inkwell chat -v', or 'inkwell --help'",
+    )
+}
+
+/// What `inkwell models` was asked to do.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ModelsRequest {
+    /// List installed models and downloadable presets.
+    Catalog,
+    /// `-h` / `--help`: print usage instead of scanning the model directory.
+    Help,
+}
+
+/// Parse `inkwell models` arguments (it takes no options besides `--help`).
+fn parse_models_args(mut args: std::vec::IntoIter<String>) -> Result<ModelsRequest, CliError> {
+    match args.next().as_deref() {
+        None => Ok(ModelsRequest::Catalog),
+        Some("-h" | "--help") => match args.next() {
+            Some(extra) => Err(CliError::usage(format!(
+                "unexpected argument after 'inkwell models --help': {extra}"
+            ))),
+            None => Ok(ModelsRequest::Help),
+        },
+        Some(extra) => Err(CliError::usage(format!(
+            "unexpected argument for 'inkwell models': {extra}"
+        ))),
+    }
+}
+
+/// Walk the argv of a subcommand that takes a model.
+///
+/// The shared flags, the single model positional, and the unknown-option error
+/// live here once; `own` sees only the command's remaining arguments and returns
+/// `false` for anything it does not recognise. `Ok(None)` means `--help` ran.
+fn parse_model_argv(
+    mut argv: Argv,
+    cmd: &str,
+    dev_flag: DevMode,
+    own: &mut impl FnMut(&str, &mut Argv) -> Result<bool, CliError>,
+) -> Result<Option<(Option<String>, Shared)>, CliError> {
+    let mut model: Option<String> = None;
+    let mut shared = Shared {
+        verbose: dev_flag.or_env().is_on(),
+        ..Shared::default()
+    };
+    while let Some(arg) = argv.advance() {
+        if let Some(flag) = SharedFlag::parse(&arg, &mut argv)? {
+            match flag {
+                SharedFlag::Help => {
+                    print!("{HELP_TEXT}");
+                    return Ok(None);
+                }
+                SharedFlag::Verbose => shared.verbose = true,
+                SharedFlag::Ctx(ctx) => shared.ctx = Some(ctx),
+                SharedFlag::Effort(effort) => shared.effort = Some(effort),
+            }
+            continue;
+        }
+        if own(&arg, &mut argv)? {
+            continue;
+        }
+        match arg.as_str() {
+            other if other.starts_with('-') => return Err(unknown_option(cmd, other)),
+            other => set_model_positional(&mut model, other)?,
+        }
+    }
+    Ok(Some((model, shared)))
+}
+
+/// Parse `--port`: a bind port must fit in `u16`.
+fn parse_port(v: &str) -> Result<u16, CliError> {
+    v.parse()
+        .map_err(|_| CliError::usage(format!("invalid port: {v}")))
+}
+
+/// Parse `--host`: a non-empty bind address with no whitespace in it.
+///
+/// A host with a space cannot resolve, so it is a typo (a quoted option value
+/// swallowed the next argument) and must fail before a socket is created.
+fn parse_host(v: &str) -> Result<String, CliError> {
+    if v.is_empty() || v.chars().any(char::is_whitespace) {
+        return Err(CliError::usage(format!(
+            "invalid host: {v:?} (must be a non-empty address with no whitespace)"
+        )));
+    }
+    Ok(v.to_owned())
+}
+
+/// The model named on the command line, or the interactive picker (which may
+/// download gigabytes).
+fn resolve_model(model: Option<String>) -> Result<String, CliError> {
+    if let Some(m) = model {
+        return Ok(m);
+    }
+    let chosen = models::select_or_download_model().map_err(CliError::model)?;
+    note_vision(&chosen);
+    Ok(chosen.path)
+}
+
 fn parse_serve_and_run(
-    mut args: std::vec::IntoIter<String>,
+    args: std::vec::IntoIter<String>,
     dev_flag: DevMode,
 ) -> Result<(), CliError> {
-    let mut model: Option<String> = None;
-    let mut verbose = dev_flag.or_env().is_on();
     let mut opts = server::ServeOpts {
         model: String::new(),
         host: "127.0.0.1".to_owned(),
@@ -503,51 +905,28 @@ fn parse_serve_and_run(
         ctx: 4096,
         default_effort: "none".to_owned(),
     };
-    while let Some(arg) = args.next() {
-        match arg.as_str() {
-            "--host" => opts.host = next_val(&mut args, "--host")?,
-            "--port" => {
-                let v = next_val(&mut args, "--port")?;
-                opts.port = v
-                    .parse()
-                    .map_err(|_| CliError::usage(format!("invalid port: {v}")))?;
-            }
-            "--ctx" => {
-                let v = next_val(&mut args, "--ctx")?;
-                opts.ctx = parse_ctx(&v)?;
-            }
-            "--effort" => {
-                let v = next_val(&mut args, "--effort")?;
-                chat_template::parse_effort(Some(&v)).map_err(CliError::usage)?;
-                opts.default_effort = v;
-            }
-            // `--dev` was already split out globally by `strip_dev_flag`.
-            "-v" | "--verbose" => verbose = true,
-            "-h" | "--help" => {
-                print!("{HELP_TEXT}");
-                return Ok(());
-            }
-            other if other.starts_with('-') => {
-                return Err(CliError::usage(format!("unknown option for serve: {other}")));
-            }
-            other if model.is_none() => model = Some(other.to_owned()),
-            other => {
-                return Err(CliError::usage(format!(
-                    "unexpected extra positional argument: {other}"
-                )));
-            }
+    let parsed = parse_model_argv(Argv::new(args), "serve", dev_flag, &mut |arg, argv| {
+        match arg {
+            "--host" => opts.host = parse_host(&argv.value("--host")?)?,
+            "--port" => opts.port = parse_port(&argv.value("--port")?)?,
+            _ => return Ok(false),
         }
-    }
-    inkwell_run::runner::set_verbose(verbose);
-    opts.model = if let Some(m) = model {
-        m
-    } else {
-        let chosen = models::select_or_download_model().map_err(CliError::model)?;
-        note_vision(&chosen);
-        chosen.path
+        Ok(true)
+    })?;
+    let Some((model, shared)) = parsed else {
+        return Ok(());
     };
+    if let Some(ctx) = shared.ctx {
+        opts.ctx = ctx;
+    }
+    if let Some(effort) = shared.effort {
+        opts.default_effort = effort;
+    }
+    inkwell_run::runner::set_verbose(shared.verbose);
+    opts.model = resolve_model(model)?;
     run_on_big_stack(move || server::run_server(&opts).map(|_| ())).map_err(CliError::runtime)
 }
+
 
 /// `inkwell run` needs a prompt: refuse before a multi-GB model download starts.
 fn check_run_prompt(cmd: &str, opts: &cli_ui::CliRunOpts) -> Result<(), CliError> {
@@ -562,52 +941,33 @@ fn check_run_prompt(cmd: &str, opts: &cli_ui::CliRunOpts) -> Result<(), CliError
 /// Parse `chat` / `run` options. `Ok(None)` means `--help` was printed and the
 /// caller should exit successfully.
 fn parse_cli_opts(
-    mut args: std::vec::IntoIter<String>,
+    args: std::vec::IntoIter<String>,
     cmd: &str,
     dev_flag: DevMode,
 ) -> Result<Option<cli_ui::CliRunOpts>, CliError> {
-    let mut model: Option<String> = None;
-    let mut verbose = dev_flag.or_env().is_on();
     let mut opts = cli_ui::CliRunOpts::default();
-    while let Some(arg) = args.next() {
-        match arg.as_str() {
+    let parsed = parse_model_argv(Argv::new(args), cmd, dev_flag, &mut |arg, argv| {
+        match arg {
             "-p" | "--prompt" => {
                 if cmd == "chat" {
                     return Err(CliError::usage(format!(
                         "option {arg} is only valid for 'inkwell run', not 'inkwell chat'"
                     )));
                 }
-                opts.prompt = Some(next_val(&mut args, &arg)?);
+                opts.prompt = Some(argv.value(arg)?);
             }
-            "--system" => opts.system = Some(next_val(&mut args, "--system")?),
-            "--ctx" => {
-                let v = next_val(&mut args, "--ctx")?;
-                opts.ctx = parse_ctx(&v)?;
-            }
-            "--max-tokens" => {
-                let v = next_val(&mut args, "--max-tokens")?;
-                opts.max_tokens = parse_max_tokens(&v)?;
-            }
-            "--temp" | "--temperature" => {
-                let v = next_val(&mut args, &arg)?;
-                opts.temperature = parse_temp(&v)?;
-            }
-            "--top-p" => {
-                let v = next_val(&mut args, "--top-p")?;
-                opts.top_p = parse_top_p(&v)?;
-            }
+            "--system" => opts.system = Some(argv.value("--system")?),
+            "--max-tokens" => opts.max_tokens = parse_max_tokens(&argv.value("--max-tokens")?)?,
+            "--temp" | "--temperature" => opts.temperature = parse_temp(&argv.value(arg)?)?,
+            "--top-p" => opts.top_p = parse_top_p(&argv.value("--top-p")?)?,
             "--top-k" => {
-                let v = next_val(&mut args, "--top-k")?;
+                let v = argv.value("--top-k")?;
                 opts.top_k = v
                     .parse()
                     .map_err(|_| CliError::usage(format!("invalid top-k: {v}")))?;
             }
-            "--effort" => {
-                let v = next_val(&mut args, "--effort")?;
-                chat_template::parse_effort(Some(&v)).map_err(CliError::usage)?;
-                opts.effort = v;
-            }
             "--raw" => {
+                argv.no_value("--raw")?;
                 if cmd == "chat" {
                     return Err(CliError::usage(
                         "option --raw is only valid for 'inkwell run', not 'inkwell chat'",
@@ -615,33 +975,23 @@ fn parse_cli_opts(
                 }
                 opts.raw = true;
             }
-            // `--dev` was already split out globally by `strip_dev_flag`.
-            "-v" | "--verbose" => verbose = true,
-            "-h" | "--help" => {
-                print!("{HELP_TEXT}");
-                return Ok(None);
-            }
-            other if other.starts_with('-') => {
-                return Err(CliError::usage(format!("unknown option for {cmd}: {other}")));
-            }
-            other if model.is_none() => model = Some(other.to_owned()),
-            other => {
-                return Err(CliError::usage(format!(
-                    "unexpected extra positional argument: {other}"
-                )));
-            }
+            _ => return Ok(false),
         }
+        Ok(true)
+    })?;
+    let Some((model, shared)) = parsed else {
+        return Ok(None);
+    };
+    if let Some(ctx) = shared.ctx {
+        opts.ctx = ctx;
     }
-    inkwell_run::runner::set_verbose(verbose);
+    if let Some(effort) = shared.effort {
+        opts.effort = effort;
+    }
+    inkwell_run::runner::set_verbose(shared.verbose);
     // Validate the prompt before the model picker, which may download gigabytes.
     check_run_prompt(cmd, &opts)?;
-    opts.model = if let Some(m) = model {
-        m
-    } else {
-        let chosen = models::select_or_download_model().map_err(CliError::model)?;
-        note_vision(&chosen);
-        chosen.path
-    };
+    opts.model = resolve_model(model)?;
     Ok(Some(opts))
 }
 
@@ -680,16 +1030,18 @@ fn main() {
             return;
         }
         "-V" | "--version" => {
-            println!("inkwell {}", env!("CARGO_PKG_VERSION"));
+            if let Err(e) = print_version(&mut args) {
+                exit_with(&e);
+            }
             return;
         }
+        "-v" | "--verbose" => exit_with(&bare_verbose_error()),
         "models" => {
-            if let Some(extra) = args.next() {
-                exit_with(&CliError::usage(format!(
-                    "unexpected argument for 'inkwell models': {extra}"
-                )));
+            match parse_models_args(args) {
+                Ok(ModelsRequest::Catalog) => models::print_model_catalog(),
+                Ok(ModelsRequest::Help) => print!("{MODELS_HELP}"),
+                Err(e) => exit_with(&e),
             }
-            models::print_model_catalog();
             return;
         }
         "update" => {
@@ -723,19 +1075,69 @@ fn main() {
     // Anything that is not a known subcommand must be a model path on disk.
     // A typo'd subcommand exits cleanly instead of panicking inside GgufFile::open.
     if !std::path::Path::new(&path).exists() {
-        exit_with(&CliError::usage(format!("unknown command '{path}'")));
+        exit_with(&unknown_command(&path));
     }
     if let Err(e) = dev::run_legacy(path, args) {
-        exit_with(&CliError::runtime(e));
+        exit_with(&e);
+    }
+}
+
+/// Test-only helpers shared by the modules in this binary.
+#[cfg(test)]
+pub(crate) mod test_support {
+    /// A scratch directory under `std::env::temp_dir()` that deletes itself.
+    ///
+    /// Tests used to repeat the create/`remove_dir_all` boilerplate, and every
+    /// early `expect` failure leaked the directory. A guard removes it on drop,
+    /// panic included.
+    pub(crate) struct TempDir(std::path::PathBuf);
+
+    impl TempDir {
+        /// A fresh directory named after `tag`, unique per process/thread/call.
+        pub(crate) fn new(tag: &str) -> Self {
+            use std::sync::atomic::{AtomicUsize, Ordering};
+            static NEXT: AtomicUsize = AtomicUsize::new(0);
+            let dir = std::env::temp_dir().join(format!(
+                "inkwell-test-{tag}-{}-{:?}-{}",
+                std::process::id(),
+                std::thread::current().id(),
+                NEXT.fetch_add(1, Ordering::Relaxed)
+            ));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).expect("create test temp dir");
+            Self(dir)
+        }
+    }
+
+    impl std::ops::Deref for TempDir {
+        type Target = std::path::Path;
+
+        fn deref(&self) -> &Self::Target {
+            &self.0
+        }
+    }
+
+    // Generic `P: AsRef<Path>` callers (`fs::read_dir`) do not use `Deref`.
+    impl AsRef<std::path::Path> for TempDir {
+        fn as_ref(&self) -> &std::path::Path {
+            &self.0
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::{
-        check_run_prompt, dev_enabled_from, parse_cli_opts, parse_ctx, parse_max_tokens,
-        parse_serve_and_run, parse_temp, parse_top_p, strip_dev_flag, truthy_flag, CliError,
-        DevMode, HELP_TEXT, MAX_CTX, MIN_CTX,
+        bare_verbose_error, check_run_prompt, dev_enabled_from, parse_cli_opts, parse_ctx,
+        parse_host, parse_max_tokens, parse_models_args, parse_serve_and_run, parse_temp,
+        parse_top_p, print_version, strip_dev_flag, truthy_flag, unknown_command, CliError, DevMode,
+        ModelsRequest, HELP_TEXT, MAX_CTX, MIN_CTX, MODELS_HELP,
     };
     use crate::cli_ui::CliRunOpts;
     use crate::models;
@@ -1025,5 +1427,223 @@ mod tests {
 
         // `--help` is not an error and performs no work.
         assert!(crate::update::run_update(iter(&["--help"])).is_ok());
+    }
+
+    #[test]
+    fn options_accept_the_equals_spelling() {
+        // chat / run: every value-taking long option works with `--flag=value`.
+        let opts = parse_cli_opts(
+            iter(&[
+                "m.gguf",
+                "--prompt=hi",
+                "--system=be brief",
+                "--ctx=2048",
+                "--max-tokens=7",
+                "--temp=0.5",
+                "--top-p=0.9",
+                "--top-k=5",
+                "--effort=low",
+            ]),
+            "run",
+            DevMode::Off,
+        )
+        .expect("inline values parse")
+        .expect("help was not requested");
+        assert_eq!(opts.model, "m.gguf");
+        assert_eq!(opts.prompt.as_deref(), Some("hi"));
+        assert_eq!(opts.system.as_deref(), Some("be brief"));
+        assert_eq!(opts.ctx, 2048);
+        assert_eq!(opts.max_tokens, 7);
+        assert!((opts.temperature - 0.5).abs() < 1e-6);
+        assert!((opts.top_p - 0.9).abs() < 1e-6);
+        assert_eq!(opts.top_k, 5);
+        assert_eq!(opts.effort, "low");
+
+        // A positional model path that contains `=` is not split.
+        let opts = parse_cli_opts(iter(&["m=1.gguf", "-p", "hi"]), "run", DevMode::Off)
+            .expect("positional with =")
+            .expect("help was not requested");
+        assert_eq!(opts.model, "m=1.gguf");
+
+        // The attached value goes through the same range checks.
+        let err = parse_cli_opts(iter(&["m.gguf", "-p", "hi", "--temp=-1"]), "run", DevMode::Off)
+            .expect_err("negative temp");
+        assert_eq!(err.exit_code(), 2);
+        assert_eq!(err.to_string(), "invalid temp: -1 (must be finite and >= 0.0)");
+        let err = parse_cli_opts(iter(&["m.gguf", "-p", "hi", "--ctx=1"]), "run", DevMode::Off)
+            .expect_err("ctx below the minimum");
+        assert_eq!(err.exit_code(), 2);
+
+        // A switch never takes a value, and an empty value is still validated.
+        let err = parse_cli_opts(iter(&["m.gguf", "-p", "hi", "--raw=1"]), "run", DevMode::Off)
+            .expect_err("--raw takes no value");
+        assert_eq!(err.to_string(), "option --raw does not take a value");
+        let err = parse_cli_opts(iter(&["m.gguf", "-p", "hi", "--ctx="]), "run", DevMode::Off)
+            .expect_err("empty ctx");
+        assert_eq!(err.to_string(), "invalid ctx: ");
+
+        // serve: only the error paths are exercised, since a valid parse binds.
+        let err = parse_serve_and_run(iter(&["m.gguf", "--port=65536"]), DevMode::Off)
+            .expect_err("port overflow");
+        assert_eq!(err.to_string(), "invalid port: 65536");
+        let err = parse_serve_and_run(iter(&["m.gguf", "--ctx=1"]), DevMode::Off)
+            .expect_err("ctx below the minimum");
+        assert_eq!(err.exit_code(), 2);
+
+        // update: `--version=<tag>` reaches the tag validator, not curl.
+        let err = crate::update::run_update(iter(&["--version=../bad"]))
+            .expect_err("a path-like tag must be rejected");
+        assert_eq!(err.exit_code(), 2);
+        assert!(err.to_string().contains("unsafe release tag"), "got: {err}");
+        let err = crate::update::run_update(iter(&["--check=1"]))
+            .expect_err("--check takes no value");
+        assert_eq!(err.to_string(), "option --check does not take a value");
+        let err = crate::update::run_update(iter(&["--help=1"]))
+            .expect_err("--help takes no value");
+        assert_eq!(err.to_string(), "option --help does not take a value");
+    }
+
+    #[test]
+    fn models_command_help_exits_cleanly() {
+        assert_eq!(
+            parse_models_args(iter(&[])).expect("bare models lists the catalog"),
+            ModelsRequest::Catalog
+        );
+        for flag in ["-h", "--help"] {
+            assert_eq!(
+                parse_models_args(iter(&[flag])).expect("help is not an error"),
+                ModelsRequest::Help,
+                "{flag}"
+            );
+        }
+        for extra in [vec!["nope"], vec!["--help", "nope"]] {
+            let err = parse_models_args(iter(&extra)).expect_err("unexpected argument");
+            assert_eq!(err.exit_code(), 2, "got: {err}");
+        }
+        for needle in ["INKWELL_MODELS_DIR", "~/models", "-h, --help"] {
+            assert!(
+                MODELS_HELP.contains(needle),
+                "models help must document {needle:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn unknown_first_argument_names_a_missing_path_or_suggests_a_command() {
+        // A path-shaped argument is a model path, not a misspelled command.
+        for path in [
+            "~/models/m.gguf",
+            "models/foo.gguf",
+            "weights.safetensors",
+            "/tmp/x.safetensors.index.json",
+        ] {
+            let err = unknown_command(path);
+            assert_eq!(err.exit_code(), 2, "{path}");
+            assert_eq!(err.to_string(), format!("model path not found: {path}"));
+        }
+
+        // Transposed or truncated subcommands get a spelling hint.
+        for (typo, cmd) in [
+            ("serv", "serve"),
+            ("caht", "chat"),
+            ("rnu", "run"),
+            ("modles", "models"),
+            ("updat", "update"),
+        ] {
+            let err = unknown_command(typo);
+            assert_eq!(err.exit_code(), 2, "{typo}");
+            assert_eq!(
+                err.to_string(),
+                format!("unknown command '{typo}'; did you mean '{cmd}'?")
+            );
+        }
+
+        // Something unrelated gets no misleading suggestion.
+        assert_eq!(
+            unknown_command("frobnicate").to_string(),
+            "unknown command 'frobnicate'"
+        );
+    }
+
+    #[test]
+    fn host_option_rejects_empty_and_spaced_addresses() {
+        assert_eq!(parse_host("0.0.0.0").expect("plain ipv4"), "0.0.0.0");
+        assert_eq!(parse_host("[::1]").expect("ipv6"), "[::1]");
+        for bad in ["", " ", "127.0.0.1 8080", "local host", "\t"] {
+            let err = parse_host(bad).expect_err("bad host must be rejected");
+            assert_eq!(err.exit_code(), 2, "{bad:?}");
+            assert!(err.to_string().starts_with("invalid host:"), "got: {err}");
+        }
+        // The real serve parser refuses before a socket is created.
+        for argv in [vec!["m.gguf", "--host="], vec!["m.gguf", "--host", "127.0.0.1 8080"]] {
+            let err = parse_serve_and_run(iter(&argv), DevMode::Off).expect_err("bad host");
+            assert_eq!(err.exit_code(), 2, "{argv:?}");
+        }
+    }
+
+    #[test]
+    fn config_sections_and_quoted_values_are_read_correctly() {
+        // A key inside a section configures that command, not the CLI.
+        assert!(!dev_enabled_from(None, None, "[serve]\ndev = true\n"));
+        assert!(!dev_enabled_from(None, None, "[serve]\ndev = true\n[run]\nverbose = true\n"));
+        assert!(!dev_enabled_from(None, None, "[serve]\nport = 8080\n"));
+
+        // A top-level key before the first section still counts.
+        assert!(dev_enabled_from(None, None, "dev = true\n[serve]\ndev = false\n"));
+        assert!(dev_enabled_from(None, None, "verbose = true\n"));
+
+        // `#` inside a quoted value is part of the value, not a comment.
+        assert!(dev_enabled_from(None, None, "note = \"a # b\"\ndev = true\n"));
+        assert!(dev_enabled_from(None, None, "dev = true  # on\n"));
+        assert!(!dev_enabled_from(None, None, "dev = false  # on\n"));
+
+        // Quoted booleans are booleans.
+        assert!(dev_enabled_from(None, None, "dev = \"true\"\n"));
+        assert!(!dev_enabled_from(None, None, "dev = 'false'\n"));
+
+        // The environment still wins over every config form.
+        assert!(!dev_enabled_from(Some("0"), None, "dev = true\n"));
+        assert!(!dev_enabled_from(Some("0"), None, "dev = \"true\"\n[serve]\ndev = true\n"));
+    }
+
+    #[test]
+    fn help_documents_env_config_and_exit_codes() {
+        for needle in [
+            "INKWELL_MODELS_DIR",
+            "INKWELL_DEV",
+            "INKWELL_VERBOSE",
+            "$XDG_CONFIG_HOME/inkwell/config.toml",
+            "EXIT CODES:",
+            "0  Success",
+            "1  Runtime error",
+            "2  Usage error",
+        ] {
+            assert!(HELP_TEXT.contains(needle), "help must document {needle:?}");
+        }
+    }
+
+    #[test]
+    fn version_rejects_extra_arguments_like_models_does() {
+        assert!(
+            print_version(&mut iter(&[])).is_ok(),
+            "'inkwell --version' with no argument prints and succeeds"
+        );
+        let err = print_version(&mut iter(&["extra"])).expect_err("extra argument");
+        assert_eq!(err.exit_code(), 2);
+        assert_eq!(
+            err.to_string(),
+            "unexpected argument for 'inkwell --version': extra"
+        );
+    }
+
+    #[test]
+    fn bare_verbose_is_a_usage_error_with_a_hint() {
+        // `inkwell -v` alone has nothing to be verbose about; it must not fall
+        // through to "unknown command '-v'" or start the interactive menu.
+        let err = bare_verbose_error();
+        assert_eq!(err.exit_code(), 2);
+        let msg = err.to_string();
+        assert!(msg.contains("-v/--verbose is an option"), "got: {msg}");
+        assert!(msg.contains("inkwell serve -v"), "got: {msg}");
     }
 }

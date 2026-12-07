@@ -114,18 +114,18 @@ Options:\n\
 
 /// Parse `update` arguments. `Ok(None)` means `--help` was printed.
 fn parse_update_args(
-    args: &mut std::vec::IntoIter<String>,
+    args: std::vec::IntoIter<String>,
 ) -> Result<Option<UpdateAction>, crate::CliError> {
+    let mut cursor = crate::Argv::new(args);
     let mut chosen: Option<UpdateAction> = None;
-    while let Some(arg) = args.next() {
+    while let Some(arg) = cursor.advance() {
         let action = match arg.as_str() {
             "--check" => UpdateAction::Check,
             "--rollback" => UpdateAction::Rollback,
             "--refresh-wrapper" => UpdateAction::RefreshWrapper,
             "--version" => {
-                let raw = args
-                    .next()
-                    .ok_or_else(|| crate::CliError::usage("missing value for --version"))?;
+                // `--version=v0.1.3` and `--version v0.1.3` are equivalent.
+                let raw = cursor.value("--version")?;
                 // A tag never starts with '-': that is a swallowed flag, i.e. a
                 // missing value, not a release to install.
                 if raw.starts_with('-') {
@@ -144,6 +144,7 @@ fn parse_update_args(
                 UpdateAction::InstallTag(tag)
             }
             "-h" | "--help" => {
+                cursor.no_value("--help")?;
                 println!("{UPDATE_HELP}");
                 return Ok(None);
             }
@@ -153,37 +154,76 @@ fn parse_update_args(
                 )));
             }
         };
+        // Switches never take a value: `--check=1` is a typo, not a request.
+        if !matches!(action, UpdateAction::InstallTag(_)) {
+            cursor.no_value(&arg)?;
+        }
         exclusive_action(&mut chosen, action).map_err(crate::CliError::usage)?;
     }
     Ok(Some(chosen.unwrap_or(UpdateAction::Install)))
 }
 
 /// Entry point for `inkwell update [--check | --rollback | --refresh-wrapper | --version <tag>]`.
-pub fn run_update(mut args: std::vec::IntoIter<String>) -> Result<(), crate::CliError> {
-    let Some(action) = parse_update_args(&mut args)? else {
+pub fn run_update(args: std::vec::IntoIter<String>) -> Result<(), crate::CliError> {
+    let Some(action) = parse_update_args(args)? else {
         return Ok(());
     };
-    let root = data_root()?;
+    // `--check` only reads the remote tag: it must work on a host without HOME
+    // (a container, a bare `env -i`), so resolve the data root after this.
+    if needs_data_root(&action) {
+        return run_action(&action, &data_root()?);
+    }
+    run_check()
+}
+
+/// Whether `action` touches `~/.local/share/inkwell` and needs a resolvable root.
+const fn needs_data_root(action: &UpdateAction) -> bool {
+    !matches!(action, UpdateAction::Check)
+}
+
+/// Report whether a newer release exists. Reads nothing from disk.
+fn run_check() -> Result<(), crate::CliError> {
+    let tag = fetch_latest_tag()?;
+    validate_tag(&tag)?;
+    println!("{}", check_message(CURRENT_VERSION, &tag));
+    Ok(())
+}
+
+/// Perform `action` against the install root `root`.
+fn run_action(action: &UpdateAction, root: &Path) -> Result<(), crate::CliError> {
     match action {
         UpdateAction::RefreshWrapper => {
-            let wrapper = write_wrapper(&root)?;
+            let wrapper = write_wrapper(root)?;
             println!("Refreshed inkwell wrapper ({}).", wrapper.display());
             Ok(())
         }
-        UpdateAction::Rollback => rollback(&root).map_err(crate::CliError::runtime),
-        UpdateAction::Check => {
-            let tag = fetch_latest_tag()?;
-            validate_tag(&tag)?;
-            println!("{}", check_message(CURRENT_VERSION, &tag));
-            Ok(())
-        }
-        UpdateAction::Install => install_release(&root, None),
-        UpdateAction::InstallTag(tag) => install_release(&root, Some(tag)),
+        UpdateAction::Rollback => rollback(root).map_err(crate::CliError::runtime),
+        // `--check` never reaches here (it needs no root), but report the same
+        // verdict rather than panicking if the dispatch ever changes.
+        UpdateAction::Check => run_check(),
+        UpdateAction::Install => install_release(root, None),
+        UpdateAction::InstallTag(tag) => install_release(root, Some(tag.clone())),
     }
+}
+
+
+/// Refuse a host that has no prebuilt bundle before any download starts.
+///
+/// Release assets are named `inkwell-<tag>-linux-x86_64-cuda12.tar.gz`, so any
+/// other host would otherwise fail with a bare `curl` 404 for an asset that was
+/// never built (`macos/aarch64` has no bundle at all).
+fn check_platform(os: &str, arch: &str) -> Result<(), String> {
+    if (os, arch) == ("linux", "x86_64") {
+        return Ok(());
+    }
+    Err(format!(
+        "no prebuilt release bundle for {os}/{arch} (supported: linux/x86_64)"
+    ))
 }
 
 /// Install `tag`, or the newest release when `tag` is `None`.
 fn install_release(root: &Path, tag: Option<String>) -> Result<(), crate::CliError> {
+    check_platform(std::env::consts::OS, std::env::consts::ARCH)?;
     let tag = if let Some(tag) = tag {
         tag
     } else {
@@ -251,13 +291,20 @@ fn fetch_and_activate(root: &Path, tag: &str) -> Result<PathBuf, crate::CliError
     // The verified bundle is complete before it appears at versions/<tag>.
     // Keep any prior install in a backup until the replacement rename succeeds.
     if dest.exists() {
-        fs::rename(&dest, &backup_dest)
-            .map_err(|e| format!("failed to move aside existing install: {e}"))?;
+        if let Err(e) = fs::rename(&dest, &backup_dest) {
+            // The new bundle is still only a temp dir: drop it so a failed
+            // install does not leave a half-installed versions/ entry behind.
+            let _ = fs::remove_dir_all(&tmp_dest);
+            return Err(crate::CliError::Runtime(format!(
+                "failed to move aside existing install: {e}"
+            )));
+        }
     }
     if let Err(e) = fs::rename(&tmp_dest, &dest) {
         if backup_dest.exists() {
             let _ = fs::rename(&backup_dest, &dest);
         }
+        let _ = fs::remove_dir_all(&tmp_dest);
         return Err(crate::CliError::Runtime(format!(
             "failed to install verified release: {e}"
         )));
@@ -265,10 +312,26 @@ fn fetch_and_activate(root: &Path, tag: &str) -> Result<PathBuf, crate::CliError
     let _ = fs::remove_dir_all(&backup_dest);
 
     atomic_swap_current(root, &PathBuf::from("versions").join(tag))?;
-    refresh_wrapper(root)?;
+    // `current` already points at the new version: a wrapper failure must not
+    // turn a successful update into an exit 1.
+    refresh_wrapper_or_warn(root);
     drop(staging);
     prune_old_versions(root, tag);
     Ok(dest)
+}
+
+/// Refresh the launcher, downgrading a failure to a warning with the exact
+/// command that repairs it. Used after `current` has already been swapped, when
+/// aborting would leave a working install and a confusing non-zero exit.
+fn refresh_wrapper_or_warn(root: &Path) {
+    let shown = bin_wrapper_path()
+        .map_or_else(|_| "~/.local/bin/inkwell".to_owned(), |p| p.display().to_string());
+    if let Err(e) = refresh_wrapper(root) {
+        eprintln!(
+            "warning: the new version is active but the launcher at {shown} could not be rewritten: {e}"
+        );
+        eprintln!("warning: run 'inkwell update --refresh-wrapper' to retry");
+    }
 }
 
 /// Number of a finished `curl` run, or a readable stand-in for a signal.
@@ -597,6 +660,12 @@ fn refresh_wrapper(root: &Path) -> Result<(), String> {
 ///
 /// Shared by `--rollback` and prune so both agree on what counts as an
 /// installed version and on the mtime ordering.
+///
+/// Hidden directories are skipped: `fetch_and_activate` extracts into
+/// `.versions/.{tag}.tmp-<pid>` and parks a replaced install in
+/// `.{tag}.old-<pid>`. Those are transient, may hold a half-extracted binary,
+/// and are newer than every real install, so counting them would point
+/// `current` at a partial directory or make prune delete the real target.
 fn version_dirs(versions_dir: &Path) -> Result<Vec<(std::time::SystemTime, String)>, String> {
     let entries = fs::read_dir(versions_dir)
         .map_err(|e| format!("failed to read {}: {e}", versions_dir.display()))?;
@@ -605,14 +674,25 @@ fn version_dirs(versions_dir: &Path) -> Result<Vec<(std::time::SystemTime, Strin
         if !entry.path().is_dir() {
             continue;
         }
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if is_transient_name(&name) {
+            continue;
+        }
         let mtime = entry
             .metadata()
             .and_then(|m| m.modified())
             .unwrap_or(std::time::UNIX_EPOCH);
-        list.push((mtime, entry.file_name().to_string_lossy().into_owned()));
+        list.push((mtime, name));
     }
     list.sort_by_key(|(mtime, _)| std::cmp::Reverse(*mtime));
     Ok(list)
+}
+
+/// Transient entries the updater creates under `versions/`: hidden names
+/// (`.{tag}.tmp-<pid>`, `.{tag}.old-<pid>`), whatever the caller built the list
+/// from. Defense in depth for the two consumers below.
+fn is_transient_name(name: &str) -> bool {
+    name.starts_with('.')
 }
 
 /// Version `--rollback` switches to: the newest installed tag that is not the
@@ -623,7 +703,7 @@ fn pick_rollback_target(
 ) -> Option<String> {
     installed
         .iter()
-        .filter(|(_, name)| Some(name.as_str()) != current)
+        .filter(|(_, name)| !is_transient_name(name) && Some(name.as_str()) != current)
         .max_by_key(|(mtime, _)| *mtime)
         .map(|(_, name)| name.clone())
 }
@@ -652,7 +732,9 @@ fn rollback(root: &Path) -> Result<(), String> {
         return Err("no previous version installed to roll back to".to_owned());
     };
     atomic_swap_current(root, &PathBuf::from("versions").join(&prev))?;
-    refresh_wrapper(root)?;
+    // The rollback already happened; a wrapper failure is a warning, not a
+    // failed rollback.
+    refresh_wrapper_or_warn(root);
     println!("Rolled back inkwell to {prev}.");
     Ok(())
 }
@@ -678,6 +760,11 @@ fn versions_to_prune(list: &[(std::time::SystemTime, String)], keep_tag: &str) -
     let mut delete = Vec::new();
     let mut kept_previous = 0usize;
     for (_, name) in sorted {
+        // Transient `.{tag}.tmp-*` / `.{tag}.old-*` entries are not versions:
+        // they must not occupy the "one previous version" slot either.
+        if is_transient_name(name) {
+            continue;
+        }
         if name == keep_tag {
             continue;
         }
@@ -693,14 +780,23 @@ fn versions_to_prune(list: &[(std::time::SystemTime, String)], keep_tag: &str) -
 #[cfg(test)]
 mod tests {
     use super::{
-        check_message, curl_failure, exclusive_action, exit_code_label, parse_semver, pid_scoped,
-        pick_rollback_target, refresh_wrapper_to, sh_quote, validate_tag, verify_sha256,
-        versions_to_prune, wrapper_script, StagingDir, UpdateAction,
+        check_message, check_platform, curl_failure, exclusive_action, exit_code_label,
+        needs_data_root, parse_semver, pid_scoped, pick_rollback_target, refresh_wrapper_to,
+        sh_quote, validate_tag, verify_sha256, version_dirs, versions_to_prune, wrapper_script,
+        StagingDir, UpdateAction,
     };
+    use crate::test_support::TempDir;
     use std::fs;
     use std::path::{Path, PathBuf};
     use std::process::Command;
     use std::time::{Duration, UNIX_EPOCH};
+
+    /// Create `versions/<name>` holding a placeholder binary.
+    fn fake_install(versions: &Path, name: &str) {
+        let dir = versions.join(name);
+        fs::create_dir_all(&dir).expect("create version dir");
+        fs::write(dir.join("inkwell"), b"").expect("write placeholder binary");
+    }
 
     #[test]
     fn semver_tags_compare_numerically() {
@@ -766,6 +862,53 @@ mod tests {
     }
 
     #[test]
+    fn platform_check_accepts_linux_x86_64_and_names_what_it_supports() {
+        assert!(check_platform("linux", "x86_64").is_ok());
+        for (os, arch) in [
+            ("linux", "aarch64"),
+            ("macos", "aarch64"),
+            ("macos", "x86_64"),
+            ("windows", "x86_64"),
+        ] {
+            let err = check_platform(os, arch).expect_err("no bundle is built for this host");
+            assert_eq!(
+                err,
+                format!("no prebuilt release bundle for {os}/{arch} (supported: linux/x86_64)")
+            );
+        }
+    }
+
+    #[test]
+    fn prune_never_spends_the_previous_version_slot_on_a_temp_dir() {
+        // A killed install leaves `.v0.1.4.tmp-<pid>` behind; it is newer than
+        // every real install, so counting it as a version made prune keep it as
+        // the single previous version and delete both real installs.
+        let dir = TempDir::new("update-prune-temp");
+        let root = dir.to_path_buf();
+        let versions = root.join("versions");
+        fake_install(&versions, "v0.1.2");
+        fake_install(&versions, "v0.1.3");
+        fake_install(&versions, ".v0.1.4.tmp-99");
+        fake_install(&versions, "v0.1.4");
+
+        super::prune_old_versions(&root, "v0.1.4");
+
+        assert!(versions.join("v0.1.4").is_dir(), "the new install survives");
+        let previous = ["v0.1.2", "v0.1.3"]
+            .iter()
+            .filter(|name| versions.join(name).is_dir())
+            .count();
+        assert_eq!(
+            previous, 1,
+            "exactly one real previous version must survive for --rollback"
+        );
+        assert!(
+            versions.join(".v0.1.4.tmp-99").is_dir(),
+            "a transient dir is not a version: prune must not account for it"
+        );
+    }
+
+    #[test]
     fn prune_keeps_current_plus_one_previous_version() {
         let at = |secs: u64| UNIX_EPOCH + Duration::from_secs(secs);
         let list = vec![
@@ -789,12 +932,7 @@ mod tests {
 
     #[test]
     fn verify_sha256_checks_the_named_asset_without_shelling_out() {
-        let base = std::env::temp_dir().join(format!(
-            "inkwell-verify-test-{}-{:?}",
-            std::process::id(),
-            std::thread::current().id()
-        ));
-        fs::create_dir_all(&base).expect("temp dir");
+        let base = TempDir::new("verify");
         let tarball = base.join("inkwell.tar.gz");
         fs::write(&tarball, b"abc").expect("write tarball");
         let sums = base.join("SHA256SUMS");
@@ -817,7 +955,6 @@ mod tests {
         let err = verify_sha256(&tarball, &sums, "inkwell.tar.gz")
             .expect_err("hash mismatch must be rejected");
         assert!(err.contains("SHA-256 mismatch"), "got: {err}");
-        let _ = fs::remove_dir_all(&base);
     }
 
     #[test]
@@ -840,10 +977,7 @@ mod tests {
 
     #[test]
     fn staging_dir_removes_itself_on_drop() {
-        let base = std::env::temp_dir().join(format!(
-            "inkwell-staging-test-{}",
-            std::process::id()
-        ));
+        let base = TempDir::new("staging");
         let path = {
             let staging = StagingDir::create(&base.join("v0.0.1")).expect("create staging dir");
             let path = staging.path().to_path_buf();
@@ -852,7 +986,6 @@ mod tests {
             path
         };
         assert!(!path.exists(), "staging dir must be removed on drop");
-        let _ = fs::remove_dir_all(&base);
     }
 
     #[test]
@@ -870,21 +1003,19 @@ mod tests {
             "the staging dir must carry the pid"
         );
 
-        let tmp = std::env::temp_dir().join(format!("inkwell-pid-test-{}", std::process::id()));
+        let tmp = TempDir::new("pid");
         let tag_dir = tmp.join("staging").join("v0.1.2");
         let staging = StagingDir::create(&tag_dir).expect("create staging dir");
         assert_eq!(
             staging.path(),
             tag_dir.with_file_name(format!("v0.1.2-{pid}"))
         );
-        drop(staging);
-        let _ = fs::remove_dir_all(&tmp);
     }
 
     #[cfg(unix)]
     #[test]
     fn atomic_swap_current_points_at_the_target_and_leaves_no_temp_link() {
-        let base = std::env::temp_dir().join(format!("inkwell-swap-test-{}", std::process::id()));
+        let base = TempDir::new("swap");
         let root = base.join("data");
         fs::create_dir_all(root.join("versions").join("v0.1.2")).expect("create version dir");
 
@@ -909,7 +1040,6 @@ mod tests {
             !pid_scoped(&root.join(".current.tmp"), ".").exists(),
             "a failed swap must not leave a temp symlink behind"
         );
-        let _ = fs::remove_dir_all(&base);
     }
 
     #[test]
@@ -997,11 +1127,7 @@ mod tests {
     fn wrapper_resolves_cuda_lib_and_env_defaults() {
         use std::os::unix::fs::PermissionsExt;
 
-        let base = std::env::temp_dir().join(format!(
-            "inkwell-wrapper-test-{}",
-            std::process::id()
-        ));
-        let _ = fs::remove_dir_all(&base);
+        let base = TempDir::new("wrapper");
         let root = base.join("data");
         let current = root.join("current");
         let cuda_space = base.join("cuda with space");
@@ -1087,8 +1213,6 @@ mod tests {
             !stdout3.contains(":/lib64"),
             "wrapper must never fall back to /lib64: {stdout3}"
         );
-
-        let _ = fs::remove_dir_all(&base);
     }
 
     #[test]
@@ -1104,11 +1228,7 @@ mod tests {
     fn refresh_wrapper_delegates_to_installed_binary_and_falls_back() {
         use std::os::unix::fs::PermissionsExt;
 
-        let base = std::env::temp_dir().join(format!(
-            "inkwell-refresh-test-{}",
-            std::process::id()
-        ));
-        let _ = fs::remove_dir_all(&base);
+        let base = TempDir::new("refresh");
         let root = base.join("data");
         let current = root.join("current");
         let wrapper = base.join("bin").join("inkwell");
@@ -1141,7 +1261,89 @@ mod tests {
             fallback.contains("try_cuda_dir"),
             "expected fallback wrapper template, got: {fallback}"
         );
+    }
 
-        let _ = fs::remove_dir_all(&base);
+    #[test]
+    fn hidden_temp_version_dirs_are_ignored_by_scan_rollback_and_prune() {
+        // `fetch_and_activate` extracts into `.versions/.{tag}.tmp-<pid>` and
+        // parks the replaced install in `.{tag}.old-<pid>`. Both are newer than
+        // every real install, so treating them as versions let `--rollback`
+        // point `current` at a half-extracted directory and let prune delete
+        // the real rollback target instead of the temp dir.
+        let base = TempDir::new("dot-versions");
+        let versions = base.join("versions");
+        fake_install(&versions, "v0.1.2");
+        fake_install(&versions, "v0.1.3");
+        fake_install(&versions, ".v0.1.3.tmp-1234");
+        fake_install(&versions, ".v0.1.2.old-5678");
+
+        let mut names: Vec<String> = version_dirs(&versions)
+            .expect("read versions dir")
+            .into_iter()
+            .map(|(_, name)| name)
+            .collect();
+        names.sort();
+        assert_eq!(
+            names,
+            ["v0.1.2", "v0.1.3"],
+            "version_dirs must see only real installs"
+        );
+
+        // Rollback (as `rollback()` builds the list) skips temp dirs.
+        let installed: Vec<_> = version_dirs(&versions)
+            .expect("read versions dir")
+            .into_iter()
+            .filter(|(_, name)| versions.join(name).join("inkwell").is_file())
+            .collect();
+        assert_eq!(
+            pick_rollback_target(&installed, Some("v0.1.3")),
+            Some("v0.1.2".to_owned()),
+            "rollback must land on the real previous version, not .old-5678"
+        );
+
+        // A hand-built list is filtered defensively too.
+        let at = |secs: u64| UNIX_EPOCH + Duration::from_secs(secs);
+        let hand_built = vec![
+            (at(9), ".v0.1.3.tmp-1234".to_owned()),
+            (at(8), ".v0.1.2.old-5678".to_owned()),
+            (at(2), "v0.1.2".to_owned()),
+        ];
+        assert_eq!(
+            pick_rollback_target(&hand_built, None),
+            Some("v0.1.2".to_owned())
+        );
+
+        // Prune: temp dirs must neither be deleted nor take the single
+        // "previous version" slot that keeps the rollback target alive.
+        let listed = vec![
+            (at(9), ".v0.1.3.tmp-1234".to_owned()),
+            (at(8), ".v0.1.2.old-5678".to_owned()),
+            (at(7), "v0.1.3".to_owned()),
+            (at(6), "v0.1.2".to_owned()),
+            (at(1), "v0.1.1".to_owned()),
+        ];
+        assert_eq!(
+            versions_to_prune(&listed, "v0.1.3"),
+            ["v0.1.1"],
+            "v0.1.2 (the rollback target) must survive"
+        );
+    }
+
+    #[test]
+    fn check_needs_no_data_root() {
+        // `--check` only reads the latest remote tag, so it must keep working
+        // when HOME is unset (`env -i inkwell update --check`).
+        assert!(!needs_data_root(&UpdateAction::Check));
+        for action in [
+            UpdateAction::Install,
+            UpdateAction::Rollback,
+            UpdateAction::RefreshWrapper,
+            UpdateAction::InstallTag("v0.1.2".to_owned()),
+        ] {
+            assert!(
+                needs_data_root(&action),
+                "{action:?} writes under the data root"
+            );
+        }
     }
 }

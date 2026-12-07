@@ -14,21 +14,21 @@ pub const CANCELLED: &str = "cancelled";
 
 /// A curated Hugging Face EXL3 model preset.
 #[derive(Debug, Clone, Copy)]
-pub struct HfPreset {
+struct HfPreset {
     /// Short local directory slug under `~/models/`.
-    pub slug: &'static str,
+    slug: &'static str,
     /// Hugging Face repository ID (`owner/repo`).
-    pub repo_id: &'static str,
+    repo_id: &'static str,
     /// Human-readable quantization / footprint note.
-    pub detail: &'static str,
+    detail: &'static str,
     /// Approximate download size.
-    pub size_label: &'static str,
+    size_label: &'static str,
     /// SHA-256 of `model.safetensors.index.json` (used for fast local deduplication).
-    pub index_sha256: &'static str,
+    index_sha256: &'static str,
 }
 
 /// Curated EXL3-only presets for v0.1.
-pub const EXL3_PRESETS: &[HfPreset] = &[
+const EXL3_PRESETS: &[HfPreset] = &[
     HfPreset {
         slug: "inkling-2-mini-exl3-2.26bpw",
         repo_id: "vcruz305/Inkling-2-Mini-SAGE-REXL3-2.26bpw",
@@ -54,22 +54,22 @@ pub const EXL3_PRESETS: &[HfPreset] = &[
 
 /// A discovered local EXL3 model directory.
 #[derive(Debug, Clone)]
-pub struct LocalModel {
+struct LocalModel {
     /// Directory name.
-    pub name: String,
+    name: String,
     /// Absolute path.
-    pub path: PathBuf,
+    path: PathBuf,
     /// Total bytes of non-symlink `.safetensors` shards in this directory.
-    pub size_bytes: u64,
+    size_bytes: u64,
     /// SHA-256 of `model.safetensors.index.json`.
-    pub index_sha256: String,
+    index_sha256: String,
     /// Matched curated preset (when SHA-256 matches).
-    pub matched_preset: Option<&'static HfPreset>,
+    matched_preset: Option<&'static HfPreset>,
 }
 
 /// Root directory where local models live (`$INKWELL_MODELS_DIR` or `~/models`).
 #[must_use]
-pub fn models_dir() -> PathBuf {
+fn models_dir() -> PathBuf {
     if let Ok(d) = std::env::var("INKWELL_MODELS_DIR") {
         if !d.trim().is_empty() {
             return PathBuf::from(d);
@@ -236,7 +236,7 @@ impl Sha256 {
 
 /// SHA-256 of `data` as lowercase hex.
 #[must_use]
-pub fn sha256_hex(data: &[u8]) -> String {
+fn sha256_hex(data: &[u8]) -> String {
     let mut hasher = Sha256::new();
     hasher.update(data);
     hasher.hex()
@@ -270,7 +270,7 @@ fn index_sha256(dir: &Path) -> String {
 
 /// Scan `models_dir()` for downloaded EXL3 model directories.
 #[must_use]
-pub fn discover_local_exl3() -> Vec<LocalModel> {
+fn discover_local_exl3() -> Vec<LocalModel> {
     let root = models_dir();
     let Ok(rd) = fs::read_dir(&root) else {
         return Vec::new();
@@ -278,7 +278,7 @@ pub fn discover_local_exl3() -> Vec<LocalModel> {
     let mut found = Vec::new();
     for entry in rd.flatten() {
         let p = entry.path();
-        if is_exl3_dir(&p) {
+        if is_usable_exl3(&p) {
             let name = p
                 .file_name()
                 .and_then(|s| s.to_str())
@@ -484,7 +484,7 @@ fn install_staged(staging: &Path, dest: &Path) -> Result<PathBuf, String> {
 /// temporary staging directory and is renamed into place only after the
 /// snapshot really is the preset the catalog advertises; on failure only the
 /// staging directory is removed, so an earlier working install survives.
-pub fn download_preset(preset: &HfPreset) -> Result<PathBuf, String> {
+fn download_preset(preset: &HfPreset) -> Result<PathBuf, String> {
     let dest = models_dir().join(preset.slug);
     let staging = staging_dir(preset.slug);
     // Leftovers from a killed run are never a working install: clear them.
@@ -576,6 +576,14 @@ fn bad_shards(dir: &Path) -> Result<Vec<String>, String> {
     let index: serde_json::Value = serde_json::from_str(&raw)
         .map_err(|e| format!("invalid {}: {e}", index_path.display()))?;
     let shards = shard_names(&index, &index_path)?;
+    if shards.is_empty() {
+        // An index with no weight entries describes a model with no weights:
+        // loading it can only fail, so it is not an installed model.
+        return Ok(vec![format!(
+            "{} lists no weight shards",
+            index_path.display()
+        )]);
+    }
 
     let mut problems = Vec::new();
     let mut on_disk = 0u64;
@@ -602,6 +610,18 @@ fn bad_shards(dir: &Path) -> Result<Vec<String>, String> {
         }
     }
     Ok(problems)
+}
+
+/// Whether `dir` is an installed model the CLI can actually load.
+///
+/// The index alone is not enough: a half-deleted or interrupted install keeps
+/// `model.safetensors.index.json` while losing weight shards, and offering such
+/// a directory makes `inkwell serve` fail deep inside the loader. So the shards
+/// the index names must all be present, non-empty, and add up to at least the
+/// declared `metadata.total_size`. An unreadable or invalid index counts as
+/// unusable rather than as an error: discovery must keep scanning.
+fn is_usable_exl3(dir: &Path) -> bool {
+    is_exl3_dir(dir) && bad_shards(dir).is_ok_and(|problems| problems.is_empty())
 }
 
 /// Check a downloaded snapshot against the preset's catalog hash, then check
@@ -658,6 +678,9 @@ pub fn select_or_download_model() -> Result<ModelChoice, String> {
     // menu on stdout: take the first local model silently, or fail with a hint.
     if !io::stdin().is_terminal() {
         if let Some(first) = local.first() {
+            // Say which model was picked: a script reading stdout must stay
+            // machine-readable, but silently choosing a 10 GB model is worse.
+            eprintln!("inkwell: using {}", first.path.display());
             return Ok(ModelChoice {
                 path: first.path.to_string_lossy().into_owned(),
                 vision_enabled: vision == VisionTower::On,
@@ -745,18 +768,7 @@ pub fn select_or_download_model() -> Result<ModelChoice, String> {
 #[cfg(test)]
 mod tests {
     use super::{sha256_file, sha256_hex};
-    use std::path::PathBuf;
-
-    /// Fresh, test-local scratch directory (removed by each caller when done).
-    fn tmp(tag: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!(
-            "inkwell-models-{tag}-{}-{:?}",
-            std::process::id(),
-            std::thread::current().id()
-        ));
-        let _ = std::fs::remove_dir_all(&dir);
-        dir
-    }
+    use crate::test_support::TempDir;
 
     /// NIST FIPS 180-4 example vectors plus the padding boundaries that a
     /// hand-rolled SHA-256 gets wrong.
@@ -798,13 +810,8 @@ mod tests {
 
     #[test]
     fn sha256_file_hashes_through_the_streaming_path() {
-        let dir = std::env::temp_dir().join(format!(
-            "inkwell-sha-test-{}-{:?}",
-            std::process::id(),
-            std::thread::current().id()
-        ));
-        std::fs::create_dir_all(&dir).expect("temp dir");
-        let path: PathBuf = dir.join("payload.bin");
+        let dir = TempDir::new("sha");
+        let path = dir.join("payload.bin");
         // 40 bytes -> one 4-byte block then the 64 KiB read buffer tail.
         std::fs::write(&path, b"abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq")
             .expect("write payload");
@@ -813,7 +820,6 @@ mod tests {
             "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1"
         );
         assert!(sha256_file(&dir.join("missing.bin")).is_err());
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -851,14 +857,8 @@ mod tests {
     }
 
     /// Build a directory holding `index` plus the files in `shards`.
-    fn snapshot_dir(tag: &str, index: &[u8], shards: &[(&str, &[u8])]) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!(
-            "inkwell-verify-{tag}-{}-{:?}",
-            std::process::id(),
-            std::thread::current().id()
-        ));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).expect("snapshot dir");
+    fn snapshot_dir(tag: &str, index: &[u8], shards: &[(&str, &[u8])]) -> TempDir {
+        let dir = TempDir::new(tag);
         std::fs::write(dir.join("model.safetensors.index.json"), index).expect("write index");
         for (name, body) in shards {
             std::fs::write(dir.join(name), body).expect("write shard");
@@ -902,7 +902,6 @@ mod tests {
             ],
         );
         super::verify_download(&preset, &dir).expect("complete snapshot must verify");
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -916,7 +915,6 @@ mod tests {
             dir.join("model.safetensors.index.json").is_file(),
             "verification must not delete the snapshot it rejected"
         );
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -925,7 +923,6 @@ mod tests {
         let dir = snapshot_dir("noweightmap", index, &[]);
         let err = super::bad_shards(&dir).expect_err("no weight_map must be an error");
         assert!(err.contains("no weight_map"), "unexpected: {err}");
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -955,7 +952,6 @@ mod tests {
         let err = super::verify_download(&preset, &short).expect_err("truncated shards must fail");
         assert!(err.contains("incomplete"), "got: {err}");
         assert!(err.contains("truncated download"), "got: {err}");
-        let _ = std::fs::remove_dir_all(&short);
 
         // Exactly total_size bytes on disk is accepted (a complete shard is
         // always a little larger, so `>=` is the right comparison).
@@ -972,7 +968,6 @@ mod tests {
             "a complete shard set must pass"
         );
         super::verify_download(&preset, &complete).expect("complete snapshot must verify");
-        let _ = std::fs::remove_dir_all(&complete);
 
         // Without metadata.total_size the size check is skipped, not assumed.
         let no_total = br#"{"weight_map":{"a":"model-00001-of-00001.safetensors"}}"#;
@@ -981,13 +976,65 @@ mod tests {
             super::bad_shards(&dir).expect("the index parses"),
             Vec::<String>::new()
         );
+    }
+
+    #[test]
+    fn unusable_installs_are_not_offered_as_models() {
+        let index = br#"{"weight_map":{"a":"model-00001-of-00002.safetensors","b":"model-00002-of-00002.safetensors"}}"#;
+        let shard1 = "model-00001-of-00002.safetensors";
+        let shard2 = "model-00002-of-00002.safetensors";
+        let dir = snapshot_dir(
+            "usable",
+            index,
+            &[(shard1, b"weights"), (shard2, b"more weights")],
+        );
+        assert!(
+            super::is_usable_exl3(&dir),
+            "index plus every named shard is a usable model"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+
+        // A half-deleted install keeps the index and loses a shard: the old
+        // index-only check offered it, and loading it failed later.
+        let dir = snapshot_dir("half-deleted", index, &[(shard1, b"weights")]);
+        assert!(
+            super::is_exl3_dir(&dir),
+            "the index is still there, so this is the case being guarded"
+        );
+        assert!(
+            !super::is_usable_exl3(&dir),
+            "a missing shard must not be offered as a model"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+
+        // A truncated shard (zero bytes) is just as unusable.
+        let dir = snapshot_dir("empty-shard", index, &[(shard1, b"weights"), (shard2, b"")]);
+        assert!(
+            !super::is_usable_exl3(&dir),
+            "an empty shard must not be offered as a model"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+
+        // An index with no weight entries describes no weights at all.
+        let dir = snapshot_dir("no-shards", br#"{"weight_map":{}}"#, &[]);
+        assert!(
+            !super::is_usable_exl3(&dir),
+            "an index that names no shard must not be offered as a model"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+
+        // An unreadable index is a discovery miss, not a crash.
+        let dir = snapshot_dir("bad-index", b"{not json", &[(shard1, b"weights")]);
+        assert!(
+            !super::is_usable_exl3(&dir),
+            "an invalid index must not be offered as a model"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
     fn is_exl3_dir_requires_the_safetensors_index() {
-        let dir = tmp("exl3");
-        std::fs::create_dir_all(&dir).expect("create dir");
+        let dir = TempDir::new("exl3");
         assert!(!super::is_exl3_dir(&dir), "an empty directory is not a model");
         std::fs::write(dir.join("model.safetensors"), b"weights").expect("write shard");
         assert!(
@@ -1000,13 +1047,11 @@ mod tests {
             !super::is_exl3_dir(&dir.join("model.safetensors.index.json")),
             "a plain file is not a model directory"
         );
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
     fn safetensors_size_sums_only_real_shard_files() {
-        let dir = tmp("size");
-        std::fs::create_dir_all(&dir).expect("create dir");
+        let dir = TempDir::new("size");
         std::fs::write(dir.join("model-00001.safetensors"), vec![0u8; 10]).expect("write shard");
         std::fs::write(dir.join("model-00002.safetensors"), vec![0u8; 32]).expect("write shard");
         std::fs::write(dir.join("model.safetensors.index.json"), b"{}").expect("write index");
@@ -1032,7 +1077,6 @@ mod tests {
             0,
             "a missing directory is empty, not an error"
         );
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -1057,7 +1101,7 @@ mod tests {
 
     #[test]
     fn install_staged_replaces_the_previous_snapshot() {
-        let dir = tmp("install");
+        let dir = TempDir::new("install");
         let dest = dir.join("model");
         let staging = dir.join("model.partial.1");
         std::fs::create_dir_all(dest.join("nested")).expect("create previous install");
@@ -1083,12 +1127,11 @@ mod tests {
             leftovers.is_empty(),
             "the backup must be deleted after a successful install: {leftovers:?}"
         );
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
     fn install_staged_restores_the_previous_snapshot_when_the_rename_fails() {
-        let dir = tmp("install-fail");
+        let dir = TempDir::new("install-fail");
         let dest = dir.join("model");
         std::fs::create_dir_all(&dest).expect("create previous install");
         std::fs::write(dest.join("keep.txt"), b"keep").expect("write old file");
@@ -1102,6 +1145,5 @@ mod tests {
             dest.join("keep.txt").is_file(),
             "the previous install must be restored, not lost: {err}"
         );
-        let _ = std::fs::remove_dir_all(&dir);
     }
 }

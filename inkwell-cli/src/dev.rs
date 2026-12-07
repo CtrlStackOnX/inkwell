@@ -26,7 +26,7 @@
 )]
 
 use crate::engine::TOKENIZER_GGUF;
-use crate::run_on_big_stack;
+use crate::{run_on_big_stack, CliError};
 use inkwell_core::InklingConfig;
 use inkwell_gguf::GgufFile;
 use inkwell_tokenizer::Tokenizer;
@@ -53,8 +53,76 @@ fn load_tokenizer(g: &GgufFile) -> Result<Tokenizer, String> {
     Tokenizer::from_gguf(g).map_err(|e| format!("failed to load tokenizer: {e}"))
 }
 
-/// Run one legacy mode for `path`. Returns `Err` for malformed usage.
-pub fn run_legacy(path: String, mut args: std::vec::IntoIter<String>) -> Result<(), String> {
+/// One legacy harness mode, with its value arguments already consumed.
+#[derive(Debug)]
+enum Mode {
+    /// No mode given: print the model summary and exit.
+    Summary,
+    Run,
+    Types,
+    Graph,
+    SampleBench,
+    Pager,
+    Kv,
+    Model,
+    TokBench,
+    Tok(String),
+    EncodeFile { input: String, output: String },
+    DecodeFile { input: String, output: String },
+}
+
+/// Every mode `inkwell <model> <mode>` accepts, for usage errors.
+const MODE_LIST: &str = "--run, --types, --graph, --samplebench, --pager, --kv, --model, \
+                        --tokbench, --tok <text>, --encode-file <in> <out>, \
+                        --decode-file <in> <out>";
+
+/// Parse the mode and its arguments before the model is opened.
+///
+/// Opening a GGUF, resolving the config, and printing the dump used to happen
+/// first, so a typo cost a multi-GB mmap and a screen of output. Validating argv
+/// up front fails instantly with a usage error (exit 2).
+fn parse_mode(
+    mode: Option<String>,
+    args: &mut std::vec::IntoIter<String>,
+    path: &str,
+) -> Result<Mode, CliError> {
+    let Some(mode) = mode else {
+        return Ok(Mode::Summary);
+    };
+    let mut take = |flag: &str| {
+        args.next().ok_or_else(|| {
+            CliError::usage(format!("{flag} needs an argument\nvalid modes: {MODE_LIST}"))
+        })
+    };
+    match mode.as_str() {
+        "--run" => Ok(Mode::Run),
+        "--types" => Ok(Mode::Types),
+        "--graph" => Ok(Mode::Graph),
+        "--samplebench" => Ok(Mode::SampleBench),
+        "--pager" => Ok(Mode::Pager),
+        "--kv" => Ok(Mode::Kv),
+        "--model" => Ok(Mode::Model),
+        "--tokbench" => Ok(Mode::TokBench),
+        "--tok" => Ok(Mode::Tok(take("--tok <text>")?)),
+        "--encode-file" => {
+            let input = take("--encode-file <text-file> <ids-file>")?;
+            let output = take("--encode-file <text-file> <ids-file>")?;
+            Ok(Mode::EncodeFile { input, output })
+        }
+        "--decode-file" => {
+            let input = take("--decode-file <ids-file> <text-file>")?;
+            let output = take("--decode-file <ids-file> <text-file>")?;
+            Ok(Mode::DecodeFile { input, output })
+        }
+        other => Err(CliError::usage(format!(
+            "unknown mode for {path}: {other}\nvalid modes: {MODE_LIST}"
+        ))),
+    }
+}
+
+/// Run one legacy mode for `path`. Usage mistakes exit 2, failures exit 1.
+pub fn run_legacy(path: String, mut args: std::vec::IntoIter<String>) -> Result<(), CliError> {
+    let mode = parse_mode(args.next(), &mut args, &path)?;
     inkwell_run::prof::init();
     let st_dir = std::path::Path::new(&path).is_dir();
     let g = {
@@ -67,89 +135,80 @@ pub fn run_legacy(path: String, mut args: std::vec::IntoIter<String>) -> Result<
     } else {
         InklingConfig::from_gguf(&g).map_err(|e| format!("invalid GGUF config: {e}"))?
     };
-    println!("{cfg:?}");
-    println!("visits/token: {}", cfg.n_visits());
+    // Diagnostics go to stderr: `--tok`/`--encode-file` write machine-readable
+    // results to stdout, and a config dump in front of them breaks every script
+    // that parses the output.
+    eprintln!("{cfg:?}");
+    eprintln!("visits/token: {}", cfg.n_visits());
     let mut total = 0u64;
     for t in g.tensors.values() {
         total += t.nbytes;
     }
-    println!(
+    eprintln!(
         "tensors: {}, weights {} MiB",
         g.tensors.len(),
         total / 1_048_576
     );
 
-    let mode = args.next();
-    match mode.as_deref() {
-        None => Ok(()),
-        Some("--encode-file") => encode_file(&g, &mut args),
-        Some("--decode-file") => decode_file(&g, &mut args),
+    match mode {
+        Mode::Summary => Ok(()),
+        Mode::EncodeFile { input, output } => encode_file(&g, &input, &output),
+        Mode::DecodeFile { input, output } => decode_file(&g, &input, &output),
         // deep ggml graphs (48 visits) overflow the default 8 MB stack in
         // ggml_build_forward_expand's recursive DFS — run on a big-stack thread
-        Some("--run") => run_on_big_stack(move || run_e2e(&g, &cfg, &path)),
-        Some("--types") => {
+        Mode::Run => run_on_big_stack(move || run_e2e(&g, &cfg, &path)).map_err(CliError::runtime),
+        Mode::Types => {
             print_types(&g);
             Ok(())
         }
-        Some("--graph") => {
+        Mode::Graph => {
             dump_graph(&cfg);
             Ok(())
         }
-        Some("--samplebench") => {
+        Mode::SampleBench => {
             sample_bench(&cfg);
             Ok(())
         }
-        Some("--pager") => {
-            bench_pager(&g, &cfg);
-            Ok(())
-        }
-        Some("--kv") => {
+        Mode::Pager => bench_pager(&g, &cfg).map_err(CliError::runtime),
+        Mode::Kv => {
             dump_kv(&cfg);
             Ok(())
         }
-        Some("--model") => {
-            dump_model(&g);
-            Ok(())
-        }
-        Some("--tokbench") => {
-            bench_tok(&g, 1000);
-            Ok(())
-        }
-        Some("--tok") => {
-            let text = args.next().ok_or_else(|| "--tok <text>".to_owned())?;
-            let tok = load_tokenizer(&g)?;
+        Mode::Model => dump_model(&g).map_err(CliError::runtime),
+        Mode::TokBench => bench_tok(&g, 1000).map_err(CliError::runtime),
+        Mode::Tok(text) => {
+            let tok = load_tokenizer(&g).map_err(CliError::runtime)?;
             let ids = tok.encode(&text);
             println!("n={} ids={ids:?}", ids.len());
-            let back = tok.decode(&ids).map_err(|e| format!("decode error: {e}"))?;
+            let back = tok
+                .decode(&ids)
+                .map_err(|e| CliError::runtime(format!("decode error: {e}")))?;
             println!("roundtrip: {back:?}");
             Ok(())
         }
-        Some(other) => Err(format!("unknown mode for {path}: {other}")),
     }
 }
 
-fn encode_file(g: &GgufFile, args: &mut std::vec::IntoIter<String>) -> Result<(), String> {
-    let usage = || "--encode-file <text-file> <ids-file>".to_owned();
-    let input = args.next().ok_or_else(usage)?;
-    let output = args.next().ok_or_else(usage)?;
-    let text = std::fs::read_to_string(&input).map_err(|e| format!("failed to read {input}: {e}"))?;
-    let ids = load_tokenizer(g)?.encode(&text);
+fn encode_file(g: &GgufFile, input: &str, output: &str) -> Result<(), CliError> {
+    let text = std::fs::read_to_string(input)
+        .map_err(|e| CliError::runtime(format!("failed to read {input}: {e}")))?;
+    let ids = load_tokenizer(g).map_err(CliError::runtime)?.encode(&text);
     let mut bytes = Vec::with_capacity(ids.len() * 4);
     for id in ids {
         bytes.extend_from_slice(&id.to_le_bytes());
     }
-    std::fs::write(&output, bytes).map_err(|e| format!("failed to write {output}: {e}"))
+    std::fs::write(output, bytes)
+        .map_err(|e| CliError::runtime(format!("failed to write {output}: {e}")))
 }
 
-fn decode_file(g: &GgufFile, args: &mut std::vec::IntoIter<String>) -> Result<(), String> {
-    let usage = || "--decode-file <ids-file> <text-file>".to_owned();
-    let input = args.next().ok_or_else(usage)?;
-    let output = args.next().ok_or_else(usage)?;
-    let ids = read_ids_file(std::ffi::OsStr::new(&input))?;
-    let text = load_tokenizer(g)?
+fn decode_file(g: &GgufFile, input: &str, output: &str) -> Result<(), CliError> {
+    let ids = read_ids_file(std::ffi::OsStr::new(input)).map_err(CliError::runtime)?;
+    let text = load_tokenizer(g)
+        .map_err(CliError::runtime)?
         .decode(&ids)
-        .map_err(|e| format!("decode error: {e}"))?;
-    std::fs::write(&output, text).map_err(|e| format!("failed to write {output}: {e}"))
+        .map_err(|e| CliError::runtime(format!("decode error: {e}")))?;
+    std::fs::write(output, text)
+        .map_err(|e| CliError::runtime(format!("failed to write {output}: {e}")))
 }
 
 fn print_types(g: &GgufFile) {
@@ -164,9 +223,9 @@ fn print_types(g: &GgufFile) {
     }
 }
 
-fn bench_tok(g: &GgufFile, iters: u32) {
+fn bench_tok(g: &GgufFile, iters: u32) -> Result<(), String> {
     use std::time::Instant;
-    let tok = load_tokenizer(g).expect("tok");
+    let tok = load_tokenizer(g)?;
     let text = "The quick brown fox jumps over the lazy dog. 42 + 17 = 59. def main():\n    print('hello world') # comment\n";
     let t = Instant::now();
     let mut n = 0;
@@ -184,7 +243,10 @@ fn bench_tok(g: &GgufFile, iters: u32) {
     let ids = tok.encode(text);
     let t = Instant::now();
     for _ in 0..iters {
-        std::hint::black_box(tok.decode(&ids).expect("d"));
+        let decoded = tok
+            .decode(&ids)
+            .map_err(|e| format!("decode error: {e}"))?;
+        std::hint::black_box(decoded);
     }
     let d = t.elapsed();
     println!(
@@ -192,6 +254,7 @@ fn bench_tok(g: &GgufFile, iters: u32) {
         d,
         (iters as usize * ids.len()) as f64 / d.as_secs_f64()
     );
+    Ok(())
 }
 
 fn dump_kv(cfg: &InklingConfig) {
@@ -223,8 +286,9 @@ fn dump_kv(cfg: &InklingConfig) {
     }
 }
 
-fn dump_model(g: &GgufFile) {
-    let m = inkwell_model::ModelWeights::from_gguf(g).expect("model");
+fn dump_model(g: &GgufFile) -> Result<(), String> {
+    let m = inkwell_model::ModelWeights::from_gguf(g)
+        .map_err(|e| format!("failed to load model weights: {e}"))?;
     println!("layers: {} | global ok", m.layers.len());
     println!(
         "total: {} MiB | experts: {} MiB ({:.1}%)",
@@ -232,6 +296,7 @@ fn dump_model(g: &GgufFile) {
         m.expert_bytes() / 1_048_576,
         100.0 * m.expert_bytes() as f64 / (m.total_bytes().max(1) as f64)
     );
+    Ok(())
 }
 
 /// Simulated decode through the pager: each layer picks 8 experts,
@@ -241,11 +306,12 @@ fn dump_model(g: &GgufFile) {
 const RHO: u64 = 55; // % chance an expert repeats from previous token
 const N_TOK: u64 = 300;
 
-fn bench_pager(g: &GgufFile, cfg: &InklingConfig) {
+fn bench_pager(g: &GgufFile, cfg: &InklingConfig) -> Result<(), String> {
     use inkwell_model::ModelWeights;
     use inkwell_pager::{ExpertLayout, Pager};
 
-    let m = ModelWeights::from_gguf(g).expect("model");
+    let m = ModelWeights::from_gguf(g)
+        .map_err(|e| format!("failed to load model weights: {e}"))?;
     // A config claiming zero experts would divide by zero here, and one claiming
     // more layers than the file has would index past `bytes_per_expert`.
     let n_expert = cfg.n_expert.max(1) as usize;
@@ -347,6 +413,7 @@ fn bench_pager(g: &GgufFile, cfg: &InklingConfig) {
             ceiling
         );
     }
+    Ok(())
 }
 
 fn sample_bench(cfg: &InklingConfig) {
@@ -447,6 +514,20 @@ fn op_name(op: &inkwell_graph::Op) -> &'static str {
     }
 }
 
+/// Append a little-endian `u32` to a diagnostic dump file.
+fn dump_u32(f: &mut std::fs::File, v: u32) -> Result<(), String> {
+    use std::io::Write as _;
+    f.write_all(&v.to_le_bytes())
+        .map_err(|e| format!("failed to write dump file: {e}"))
+}
+
+/// Append a little-endian `f32` to a diagnostic dump file.
+fn dump_f32(f: &mut std::fs::File, v: f32) -> Result<(), String> {
+    use std::io::Write as _;
+    f.write_all(&v.to_le_bytes())
+        .map_err(|e| format!("failed to write dump file: {e}"))
+}
+
 /// Read a file of little-endian `u32` token ids.
 fn read_ids_file(path: &std::ffi::OsStr) -> Result<Vec<u32>, String> {
     let shown = std::path::Path::new(path).display();
@@ -471,7 +552,6 @@ fn read_ids_file(path: &std::ffi::OsStr) -> Result<Vec<u32>, String> {
 fn run_e2e(gg: &GgufFile, cfg: &InklingConfig, path: &str) -> Result<(), String> {
     use inkwell_run::runner::Runner;
     use std::time::Instant;
-    inkwell_run::prof::init();
     let max_ctx: i64 = std::env::var("INKWELL_MAX_CTX")
         .ok()
         .and_then(|v| v.parse().ok())
@@ -480,7 +560,8 @@ fn run_e2e(gg: &GgufFile, cfg: &InklingConfig, path: &str) -> Result<(), String>
         let repo = {
             let _g = inkwell_run::prof::guard("strepo_open");
             Box::leak(Box::new(
-                inkwell_st::StRepo::open(std::path::Path::new(path)).expect("st repo"),
+                inkwell_st::StRepo::open(std::path::Path::new(path))
+                    .map_err(|e| format!("failed to open safetensors repo {path}: {e}"))?,
             ))
         };
         inkwell_run::prof::mark("strepo_done");
@@ -495,10 +576,12 @@ fn run_e2e(gg: &GgufFile, cfg: &InklingConfig, path: &str) -> Result<(), String>
     } else {
         {
             let _g = inkwell_run::prof::guard("tokenizer");
-            Tokenizer::from_gguf(gg).expect("tokenizer").encode(
-                &std::env::var("INKWELL_PROMPT")
-                    .unwrap_or_else(|_| "The capital of France is".into()),
-            )
+            Tokenizer::from_gguf(gg)
+                .map_err(|e| format!("failed to load tokenizer: {e}"))?
+                .encode(
+                    &std::env::var("INKWELL_PROMPT")
+                        .unwrap_or_else(|_| "The capital of France is".into()),
+                )
         }
     };
     if ids.is_empty() {
@@ -533,9 +616,7 @@ fn run_e2e(gg: &GgufFile, cfg: &InklingConfig, path: &str) -> Result<(), String>
                 r.step_prompt_state(id, pos);
                 pos += 1;
             }
-            if !use_prefill {
-                eprintln!("prompt lm_head/logits skipped for non-final encode rows");
-            }
+            eprintln!("prompt lm_head/logits skipped for non-final encode rows");
         }
         eprintln!(
             "encode {} tok in {:?} ({})",
@@ -586,7 +667,11 @@ fn run_e2e(gg: &GgufFile, cfg: &InklingConfig, path: &str) -> Result<(), String>
     // ~0.5ms of unbuffered stderr + scans on the token boundary); default off.
     let stepdbg = std::env::var_os("INKWELL_STEPDBG").is_some() || vtest8;
     let mut logit_dump = std::env::var_os("INKWELL_LOGIT_DUMP")
-        .map(|path| std::fs::File::create(path).expect("logit dump file"));
+        .map(|path| {
+            std::fs::File::create(&path)
+                .map_err(|e| format!("failed to create logit dump {}: {e}", path.to_string_lossy()))
+        })
+        .transpose()?;
     // Optional cache-warming generation rows: they execute normally but are
     // excluded from the final decode timing. This matters for state-reload
     // benchmarks because snapshots do not serialize expert-cache contents.
@@ -614,12 +699,10 @@ fn run_e2e(gg: &GgufFile, cfg: &InklingConfig, path: &str) -> Result<(), String>
         let vl = r.step_block(&blk, pos);
         let nv = vl.len() / 8;
         if let Some(f) = &mut logit_dump {
-            use std::io::Write as _;
             for j in 0..8 {
-                f.write_all(&(nv as u32).to_le_bytes())
-                    .expect("logit dump write");
+                dump_u32(f, nv as u32)?;
                 for x in &vl[j * nv..(j + 1) * nv] {
-                    f.write_all(&x.to_le_bytes()).expect("logit dump write");
+                    dump_f32(f, *x)?;
                 }
             }
         }
@@ -644,11 +727,9 @@ fn run_e2e(gg: &GgufFile, cfg: &InklingConfig, path: &str) -> Result<(), String>
             best = argmax(&logits);
             fed_id = id;
             if let Some(f) = &mut logit_dump {
-                use std::io::Write as _;
-                f.write_all(&(logits.len() as u32).to_le_bytes())
-                    .expect("logit dump write");
+                dump_u32(f, logits.len() as u32)?;
                 for x in &logits {
-                    f.write_all(&x.to_le_bytes()).expect("logit dump write");
+                    dump_f32(f, *x)?;
                 }
             }
             if stepdbg {
@@ -735,14 +816,18 @@ fn run_e2e(gg: &GgufFile, cfg: &InklingConfig, path: &str) -> Result<(), String>
     }
     let dec_t = t1.elapsed();
     if let Some(path) = std::env::var_os("INKWELL_GEN_IDS_DUMP") {
-        use std::io::Write as _;
-        let mut f = std::fs::File::create(path).expect("create generated ids dump");
+        let mut f = std::fs::File::create(&path).map_err(|e| {
+            format!(
+                "failed to create generated ids dump {}: {e}",
+                path.to_string_lossy()
+            )
+        })?;
         for id in &gen_ids {
-            f.write_all(&id.to_le_bytes()).expect("write generated id");
+            dump_u32(&mut f, *id)?;
         }
     }
     let text = Tokenizer::from_gguf(gg)
-        .expect("tokenizer")
+        .map_err(|e| format!("failed to load tokenizer: {e}"))?
         .decode(&gen_ids)
         .unwrap_or_else(|_| "<decode error>".into());
     eprintln!("generated text: {text:?}");
@@ -783,11 +868,10 @@ fn run_e2e(gg: &GgufFile, cfg: &InklingConfig, path: &str) -> Result<(), String>
     }
 
     if std::env::var("INKWELL_SPEC").as_deref() == Ok("mtp") {
-        run_spec_mtp(&mut r, gg, &ids, &gen_ids, id, pos, path, max_ctx);
-        return Ok(());
+        return run_spec_mtp(&mut r, gg, &ids, &gen_ids, id, pos, path, max_ctx);
     }
     if let Ok(spec) = std::env::var("INKWELL_SPEC") {
-        run_spec_ngram(&mut r, gg, &ids, &gen_ids, id, pos, &spec);
+        run_spec_ngram(&mut r, gg, &ids, &gen_ids, id, pos, &spec)?;
     }
     Ok(())
 }
@@ -802,16 +886,19 @@ fn run_spec_mtp(
     mpos: i64,
     path: &str,
     max_ctx: i64,
-) {
+) -> Result<(), String> {
     let pos = mpos;
     // DSpark draft: bootstrap feats via a throwaway block on `id` at pos,
     // then cycles of step_block(vtok) -> accept -> ctx_append -> propose.
     let blk0 = [id; 8];
     let _ = r.step_block(&blk0, pos); // creates block_feats
     r.rollback_conv(1);
+    let Some(unembed) = r.unembed_desc() else {
+        return Err("the loaded runner exposes no unembed descriptor for the MTP draft".to_owned());
+    };
     let mut mtp = inkwell_run::draft::Mtp::new(
         path,
-        r.unembed_desc().expect("unembed"),
+        unembed,
         r.block_feats_ptr(),
         max_ctx as usize,
     );
@@ -828,8 +915,10 @@ fn run_spec_mtp(
             bases.push(b);
             b += 8;
         }
-        if !bases.is_empty() && *bases.last().unwrap() != last_full {
-            bases.push(last_full); // final overlapping chunk ends at pos-1
+        if let Some(&last) = bases.last() {
+            if last != last_full {
+                bases.push(last_full); // final overlapping chunk ends at pos-1
+            }
         }
         bases.dedup();
         for &bc in &bases {
@@ -943,7 +1032,7 @@ fn run_spec_mtp(
         }
         eprintln!("          draft={:.1}ms", td.elapsed().as_secs_f64() * 1e3);
     }
-    report_spec(gg, &spec_ids, t2.elapsed(), rounds, accepted, rounds.max(1) * 7);
+    report_spec(gg, &spec_ids, t2.elapsed(), rounds, accepted, rounds.max(1) * 7)
 }
 
 /// Print the spec-decode outcome shared by both draft strategies.
@@ -957,10 +1046,10 @@ fn report_spec(
     rounds: u64,
     accepted: u64,
     drafted: u64,
-) {
+) -> Result<(), String> {
     let secs = elapsed.as_secs_f64().max(1e-9);
     let text = Tokenizer::from_gguf(gg)
-        .expect("tokenizer")
+        .map_err(|e| format!("failed to load tokenizer: {e}"))?
         .decode(spec_ids)
         .unwrap_or_else(|_| "<decode error>".into());
     eprintln!("spec text: {text:?}");
@@ -971,6 +1060,7 @@ fn report_spec(
         100.0 * accepted as f64 / drafted.max(1) as f64,
         spec_ids.len() as f64 / rounds.max(1) as f64
     );
+    Ok(())
 }
 
 /// `INKWELL_SPEC=<k>`: n-gram draft verified through `step_block`.
@@ -982,7 +1072,7 @@ fn run_spec_ngram(
     mut id: u32,
     mut pos: i64,
     spec: &str,
-) {
+) -> Result<(), String> {
     // spec decode: rounds of [committed id + <=7 drafts] through step_block;
     // accept the matching prefix, emit it + the bonus row, rewind conv.
     let k: usize = spec.parse().unwrap_or(7).min(7);
@@ -1021,7 +1111,10 @@ fn run_spec_ngram(
         let ne = emitted.len();
         hist.extend_from_slice(&emitted);
         spec_ids.extend_from_slice(&emitted);
-        id = *emitted.last().unwrap();
+        // `emitted` always holds at least `verify[n]`.
+        if let Some(&last) = emitted.last() {
+            id = last;
+        }
         pos += ne as i64;
         rounds += 1;
         drafted += nd as u64;
@@ -1029,7 +1122,7 @@ fn run_spec_ngram(
         eprintln!("spec r{rounds}: verify={ms:.1}ms draft={nd} accept={n} emit={ne} pos={pos}");
         r.rollback_conv(ne);
     }
-    report_spec(gg, &spec_ids, t2.elapsed(), rounds, accepted, drafted);
+    report_spec(gg, &spec_ids, t2.elapsed(), rounds, accepted, drafted)
 }
 
 /// Index of the largest logit. `total_cmp` keeps NaN ordering deterministic,
@@ -1119,7 +1212,72 @@ fn residual_sample(vrow: &[f32], drow: &[f32], rng: &mut u64) -> u32 {
 
 #[cfg(test)]
 mod tests {
-    use super::{argmax, read_ids_file, rng_unit, top, xorshift64};
+    use super::{argmax, parse_mode, read_ids_file, rng_unit, top, xorshift64, Mode, MODE_LIST};
+    use crate::test_support::TempDir;
+
+    fn argv(list: &[&str]) -> std::vec::IntoIter<String> {
+        list.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>().into_iter()
+    }
+
+    #[test]
+    fn unknown_mode_is_a_usage_error_that_lists_the_valid_modes() {
+        // The mode is validated before the model is opened, so a typo costs
+        // nothing and exits 2 rather than after a multi-GB mmap.
+        let missing = TempDir::new("no-model");
+        let path = missing.join("does-not-exist.gguf");
+        let err = parse_mode(Some("--nope".to_owned()), &mut argv(&[]), &path.to_string_lossy())
+            .expect_err("unknown mode");
+        assert_eq!(err.exit_code(), 2);
+        let msg = err.to_string();
+        assert!(msg.contains("unknown mode for"), "got: {msg}");
+        assert!(msg.contains("--nope"), "got: {msg}");
+        assert!(msg.contains(MODE_LIST), "got: {msg}");
+    }
+
+    #[test]
+    fn mode_value_arguments_are_required_up_front() {
+        let path = "/models/m.gguf";
+        for (list, flag) in [
+            (vec!["--tok"], "--tok"),
+            (vec!["--encode-file"], "--encode-file"),
+            (vec!["--encode-file", "in.txt"], "--encode-file"),
+            (vec!["--decode-file"], "--decode-file"),
+            (vec!["--decode-file", "in.ids"], "--decode-file"),
+        ] {
+            let mut it = argv(&list);
+            let mode = it.next();
+            let err = parse_mode(mode, &mut it, path).expect_err("missing value");
+            assert_eq!(err.exit_code(), 2, "{list:?}");
+            assert!(err.to_string().starts_with(flag), "got: {err}");
+        }
+    }
+
+    #[test]
+    fn modes_parse_without_touching_the_filesystem() {
+        let path = "/models/m.gguf";
+        let mut it = argv(&["--run"]);
+        assert!(matches!(
+            parse_mode(it.next(), &mut it, path).expect("--run parses"),
+            Mode::Run
+        ));
+        let mut it = argv(&["--tok", "hello world"]);
+        match parse_mode(it.next(), &mut it, path).expect("--tok parses") {
+            Mode::Tok(text) => assert_eq!(text, "hello world"),
+            _ => panic!("--tok must parse to Mode::Tok"),
+        }
+        let mut it = argv(&["--encode-file", "in.txt", "out.ids"]);
+        match parse_mode(it.next(), &mut it, path).expect("--encode-file parses") {
+            Mode::EncodeFile { input, output } => {
+                assert_eq!((input.as_str(), output.as_str()), ("in.txt", "out.ids"));
+            }
+            _ => panic!("--encode-file must parse to Mode::EncodeFile"),
+        }
+        let mut it = argv(&[]);
+        assert!(
+            matches!(parse_mode(None, &mut it, path).expect("no mode"), Mode::Summary),
+            "a bare model path prints the summary"
+        );
+    }
 
     #[test]
     fn argmax_handles_empty_and_hostile_rows() {
@@ -1143,12 +1301,7 @@ mod tests {
 
     #[test]
     fn read_ids_file_rejects_torn_words() {
-        let dir = std::env::temp_dir().join(format!(
-            "inkwell-ids-test-{}-{:?}",
-            std::process::id(),
-            std::thread::current().id()
-        ));
-        std::fs::create_dir_all(&dir).expect("temp dir");
+        let dir = TempDir::new("ids");
 
         let good = dir.join("good.ids");
         std::fs::write(&good, [1u32.to_le_bytes(), 2u32.to_le_bytes()].concat()).expect("write ids");
@@ -1163,7 +1316,6 @@ mod tests {
             read_ids_file(dir.join("missing.ids").as_os_str()).is_err(),
             "a missing file must be an error, not a panic"
         );
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
