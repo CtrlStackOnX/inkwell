@@ -1,16 +1,65 @@
 //! Inkling-2 chat template rendering and structured output stream parsing.
 
+use serde_json::{Map, Value};
+use std::collections::BTreeMap;
+
 use inkwell_tokenizer::Tokenizer;
 
+/// One OpenAI-compatible function tool definition.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ToolSpec {
+    /// Tool type (typically `"function"`).
+    pub tool_type: String,
+    /// Function name.
+    pub name: String,
+    /// Human-readable description shown to the model.
+    pub description: String,
+    /// JSON Schema object describing the function parameters.
+    pub parameters: Value,
+}
+
+/// One tool invocation emitted by or replayed for an assistant turn.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ToolCall {
+    /// Caller-assigned tool call id (e.g. `"call_0"`).
+    pub id: String,
+    /// Invoked function name.
+    pub name: String,
+    /// JSON-encoded arguments object (e.g. `{"city":"Paris"}`).
+    pub arguments: String,
+}
+
 /// One chat turn in an OpenAI-compatible conversation.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct ChatMessage {
-    /// `"system"`, `"user"`, `"assistant"`, or `"tool"`.
+    /// `"system"`, `"developer"`, `"user"`, `"assistant"`, or `"tool"`.
     pub role: String,
     /// Message text content.
     pub content: String,
     /// Optional prior assistant reasoning trace.
     pub reasoning_content: Option<String>,
+    /// Optional message name (e.g. tool name on `role: "tool"`).
+    pub name: Option<String>,
+    /// Optional `tool_call_id` on `role: "tool"` messages.
+    pub tool_call_id: Option<String>,
+    /// Optional tool calls on `role: "assistant"` messages.
+    pub tool_calls: Vec<ToolCall>,
+}
+
+impl ChatMessage {
+    /// Template token that opens a turn for `role`, or `None` when the role is
+    /// not part of the Inkling template. One definition shared by the renderer
+    /// and the HTTP server's up-front role validation.
+    #[must_use]
+    pub fn role_token(role: &str) -> Option<&'static str> {
+        match role {
+            "system" | "developer" => Some("<|message_system|>"),
+            "user" => Some("<|message_user|>"),
+            "assistant" => Some("<|message_model|>"),
+            "tool" => Some("<|message_tool|>"),
+            _ => None,
+        }
+    }
 }
 
 /// Parse `reasoning_effort` (`"none"`, `"minimal"`, `"low"`, `"medium"`, `"high"`, `"xhigh"`, `"max"`, or float in `[0.0, 0.99]`).
@@ -74,7 +123,119 @@ fn push_part(parts: &mut Vec<PromptPart>, kind: PromptPartKind, text: &str) {
     }
 }
 
-fn chat_prompt_parts(messages: &[ChatMessage], effort: f32) -> Result<Vec<PromptPart>, String> {
+fn canonicalize_json(value: &Value) -> Value {
+    match value {
+        Value::Object(map) => {
+            let sorted: BTreeMap<&String, Value> =
+                map.iter().map(|(k, v)| (k, canonicalize_json(v))).collect();
+            let mut out = Map::new();
+            for (k, v) in sorted {
+                out.insert(k.clone(), v);
+            }
+            Value::Object(out)
+        }
+        Value::Array(items) => Value::Array(items.iter().map(canonicalize_json).collect()),
+        other => other.clone(),
+    }
+}
+
+fn serialize_canonical_json(value: &Value) -> Result<String, String> {
+    serde_json::to_string(&canonicalize_json(value))
+        .map_err(|e| format!("failed to serialize canonical JSON: {e}"))
+}
+
+fn serialize_tool_declarations(tools: &[ToolSpec]) -> Result<String, String> {
+    let specs: Vec<Value> = tools
+        .iter()
+        .map(|t| {
+            let mut obj = Map::new();
+            obj.insert(
+                "description".to_owned(),
+                Value::String(t.description.clone()),
+            );
+            obj.insert("name".to_owned(), Value::String(t.name.clone()));
+            obj.insert("parameters".to_owned(), canonicalize_json(&t.parameters));
+            obj.insert(
+                "type".to_owned(),
+                Value::String(if t.tool_type.is_empty() {
+                    "function".to_owned()
+                } else {
+                    t.tool_type.clone()
+                }),
+            );
+            Value::Object(obj)
+        })
+        .collect();
+    serde_json::to_string(&specs)
+        .map_err(|e| format!("failed to serialize tool declarations: {e}"))
+}
+
+fn serialize_tool_call_payload(tc: &ToolCall) -> Result<String, String> {
+    let args_val = if tc.arguments.trim().is_empty() {
+        Value::Object(Map::new())
+    } else {
+        let parsed: Value = serde_json::from_str(&tc.arguments).map_err(|e| {
+            format!(
+                "tool call '{}' arguments must be valid JSON: {e}",
+                tc.name
+            )
+        })?;
+        if !parsed.is_object() {
+            return Err(format!(
+                "tool call '{}' arguments must be a JSON object",
+                tc.name
+            ));
+        }
+        parsed
+    };
+    let name_json = serde_json::to_string(&tc.name)
+        .map_err(|e| format!("failed to serialize tool name: {e}"))?;
+    let args_json = serialize_canonical_json(&args_val)?;
+    Ok(format!(r#"{{"name":{name_json},"args":{args_json}}}"#))
+}
+
+fn resolve_header_name<'a>(msg: &'a ChatMessage, messages: &'a [ChatMessage]) -> Option<&'a str> {
+    if msg.role == "tool" {
+        if let Some(name) = msg.name.as_deref().filter(|s| !s.is_empty()) {
+            return Some(name);
+        }
+        if let Some(call_id) = msg.tool_call_id.as_deref().filter(|s| !s.is_empty()) {
+            for prev in messages {
+                if prev.role == "assistant" {
+                    for tc in &prev.tool_calls {
+                        if tc.id == call_id && !tc.name.is_empty() {
+                            return Some(tc.name.as_str());
+                        }
+                    }
+                }
+            }
+        }
+        None
+    } else if msg.role == "assistant" {
+        msg.name.as_deref().filter(|s| !s.is_empty())
+    } else {
+        None
+    }
+}
+
+fn push_message_header(
+    parts: &mut Vec<PromptPart>,
+    role_tok: &str,
+    header_name: Option<&str>,
+    content_tok: &str,
+) {
+    push_part(parts, PromptPartKind::Template, role_tok);
+    if let Some(name) = header_name {
+        push_part(parts, PromptPartKind::Content, name);
+    }
+    push_part(parts, PromptPartKind::Template, content_tok);
+}
+
+fn chat_prompt_parts(
+    messages: &[ChatMessage],
+    tools: &[ToolSpec],
+    effort: f32,
+) -> Result<Vec<PromptPart>, String> {
     let mut parts = Vec::new();
     let mut effort_emitted = false;
     let effort_block = format!(
@@ -82,25 +243,32 @@ fn chat_prompt_parts(messages: &[ChatMessage], effort: f32) -> Result<Vec<Prompt
         format_effort(effort)
     );
 
+    if !tools.is_empty() {
+        let decl_json = serialize_tool_declarations(tools)?;
+        push_part(&mut parts, PromptPartKind::Template, "<|message_system|>");
+        push_part(&mut parts, PromptPartKind::Content, "tool_declare");
+        push_part(&mut parts, PromptPartKind::Template, "<|content_xml|>");
+        push_part(&mut parts, PromptPartKind::Content, &decl_json);
+        push_part(&mut parts, PromptPartKind::Template, "<|end_message|>");
+    }
+
     for msg in messages {
-        let role_tok = match msg.role.as_str() {
-            "system" | "developer" => "<|message_system|>",
-            "user" => "<|message_user|>",
-            "assistant" => "<|message_model|>",
-            "tool" => "<|message_tool|>",
-            other => return Err(format!("unsupported message role: {other}")),
+        let Some(role_tok) = ChatMessage::role_token(&msg.role) else {
+            return Err(format!("unsupported message role: {}", msg.role));
         };
         if !effort_emitted && msg.role != "system" && msg.role != "developer" {
             push_part(&mut parts, PromptPartKind::Template, &effort_block);
             effort_emitted = true;
         }
+        let header_name = resolve_header_name(msg, messages);
         if msg.role == "assistant" {
             if let Some(rc) = &msg.reasoning_content {
                 if !rc.is_empty() {
-                    push_part(
+                    push_message_header(
                         &mut parts,
-                        PromptPartKind::Template,
-                        &format!("{role_tok}<|content_thinking|>"),
+                        role_tok,
+                        header_name,
+                        "<|content_thinking|>",
                     );
                     push_part(&mut parts, PromptPartKind::Content, rc);
                     push_part(&mut parts, PromptPartKind::Template, "<|end_message|>");
@@ -108,15 +276,44 @@ fn chat_prompt_parts(messages: &[ChatMessage], effort: f32) -> Result<Vec<Prompt
             }
         }
         if !msg.content.is_empty() || msg.role != "assistant" {
-            push_part(
-                &mut parts,
-                PromptPartKind::Template,
-                &format!("{role_tok}<|content_text|>"),
-            );
+            push_message_header(&mut parts, role_tok, header_name, "<|content_text|>");
             push_part(&mut parts, PromptPartKind::Content, &msg.content);
             push_part(&mut parts, PromptPartKind::Template, "<|end_message|>");
         }
-        if msg.role == "assistant" {
+        if msg.role == "assistant" && !msg.tool_calls.is_empty() {
+            for tc in &msg.tool_calls {
+                if tc.name.is_empty() {
+                    return Err("tool call function name must not be empty".to_owned());
+                }
+                if let Some(name) = header_name {
+                    if name != tc.name {
+                        return Err(format!(
+                            "assistant name {name} does not match its tool call {}",
+                            tc.name
+                        ));
+                    }
+                }
+                let payload = serialize_tool_call_payload(tc)?;
+                push_part(&mut parts, PromptPartKind::Template, "<|message_model|>");
+                push_part(&mut parts, PromptPartKind::Content, &tc.name);
+                push_part(
+                    &mut parts,
+                    PromptPartKind::Template,
+                    "<|content_invoke_tool_json|>",
+                );
+                push_part(&mut parts, PromptPartKind::Content, &payload);
+                push_part(&mut parts, PromptPartKind::Template, "<|end_message|>");
+            }
+        }
+        // Only close the assistant turn when something was actually emitted for
+        // it; an empty assistant message must not leave a stray end-sampling token.
+        let assistant_emitted = !msg.content.is_empty()
+            || msg
+                .reasoning_content
+                .as_deref()
+                .is_some_and(|rc| !rc.is_empty())
+            || !msg.tool_calls.is_empty();
+        if msg.role == "assistant" && assistant_emitted {
             push_part(
                 &mut parts,
                 PromptPartKind::Template,
@@ -129,7 +326,7 @@ fn chat_prompt_parts(messages: &[ChatMessage], effort: f32) -> Result<Vec<Prompt
         push_part(&mut parts, PromptPartKind::Template, &effort_block);
     }
 
-    if effort == 0.0 {
+    if effort == 0.0 && tools.is_empty() {
         push_part(
             &mut parts,
             PromptPartKind::Template,
@@ -141,8 +338,29 @@ fn chat_prompt_parts(messages: &[ChatMessage], effort: f32) -> Result<Vec<Prompt
 }
 
 /// Render chat messages using the Inkling-2 chat template from GGUF metadata.
+///
+/// This is the reference string renderer; [`encode_chat_prompt`] is what the
+/// engine calls (it keeps user content out of special-token encoding). Kept for
+/// the template-equivalence tests.
+#[cfg_attr(
+    not(test),
+    allow(dead_code, reason = "reference renderer used by template tests")
+)]
 pub fn render_chat_prompt(messages: &[ChatMessage], effort: f32) -> Result<String, String> {
-    Ok(chat_prompt_parts(messages, effort)?
+    render_chat_prompt_with_tools(messages, &[], effort)
+}
+
+/// Render chat messages and optional tool declarations using the Inkling-2 template.
+#[cfg_attr(
+    not(test),
+    allow(dead_code, reason = "reference renderer used by template tests")
+)]
+pub fn render_chat_prompt_with_tools(
+    messages: &[ChatMessage],
+    tools: &[ToolSpec],
+    effort: f32,
+) -> Result<String, String> {
+    Ok(chat_prompt_parts(messages, tools, effort)?
         .iter()
         .map(|p| p.text.as_str())
         .collect())
@@ -155,8 +373,18 @@ pub fn encode_chat_prompt(
     messages: &[ChatMessage],
     effort: f32,
 ) -> Result<Vec<u32>, String> {
+    encode_chat_prompt_with_tools(tokenizer, messages, &[], effort)
+}
+
+/// Encode chat messages and optional tool declarations as an Inkling-2 prompt.
+pub fn encode_chat_prompt_with_tools(
+    tokenizer: &Tokenizer,
+    messages: &[ChatMessage],
+    tools: &[ToolSpec],
+    effort: f32,
+) -> Result<Vec<u32>, String> {
     let mut out = Vec::new();
-    for part in chat_prompt_parts(messages, effort)? {
+    for part in chat_prompt_parts(messages, tools, effort)? {
         match part.kind {
             PromptPartKind::Template => out.extend(tokenizer.encode_with_special(&part.text)),
             PromptPartKind::Content => out.extend(tokenizer.encode(&part.text)),
@@ -168,10 +396,16 @@ pub fn encode_chat_prompt(
 /// Output channel for structured Inkling-2 generation tokens.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum StreamChannel {
+    /// Header text between `<|message_model|>` and `<|content_*|>` (e.g. tool name).
+    Header,
     /// Assistant reasoning trace (`<|content_thinking|>`).
     Reasoning,
     /// Assistant visible text (`<|content_text|>`).
     Content,
+    /// Assistant JSON tool invocation payload (`<|content_invoke_tool_json|>`).
+    ToolJson,
+    /// Assistant text tool invocation payload (`<|content_invoke_tool_text|>`).
+    ToolText,
 }
 
 /// Action produced when feeding one generated token id to [`InklingStreamParser`].
@@ -179,10 +413,55 @@ pub enum StreamChannel {
 pub enum TokenAction {
     /// Emit this token's decoded bytes on the given channel.
     Emit(StreamChannel),
+    /// `<|end_message|>` closed the active channel block.
+    EndMessage(StreamChannel),
     /// Control token consumed internally (do not display).
     Skip,
     /// End of assistant turn (`<|content_model_end_sampling|>` or `<|endoftext|>`).
     Stop,
+}
+
+/// Special token ids the stream parser needs. Resolved once when the engine is
+/// loaded so a generation request never pays repeated `token_id()` lookups.
+#[expect(
+    clippy::struct_field_names,
+    reason = "every field is a special token id"
+)]
+#[derive(Debug, Clone, Copy)]
+pub struct InklingSpecialIds {
+    /// End-of-sequence token id.
+    pub eos_id: u32,
+    /// `<|endoftext|>` id (when the vocabulary defines it).
+    pub eot_id: Option<u32>,
+    /// `<|message_model|>` id (when the vocabulary defines it).
+    pub msg_model_id: Option<u32>,
+    /// `<|content_text|>` id (when the vocabulary defines it).
+    pub content_text_id: Option<u32>,
+    /// `<|content_thinking|>` id (when the vocabulary defines it).
+    pub content_thinking_id: Option<u32>,
+    /// `<|content_invoke_tool_json|>` id (when the vocabulary defines it).
+    pub content_invoke_tool_json_id: Option<u32>,
+    /// `<|content_invoke_tool_text|>` id (when the vocabulary defines it).
+    pub content_invoke_tool_text_id: Option<u32>,
+    /// `<|end_message|>` id (when the vocabulary defines it).
+    pub end_message_id: Option<u32>,
+}
+
+impl InklingSpecialIds {
+    /// Resolve every parser special id from `tok`.
+    #[must_use]
+    pub fn new(tok: &Tokenizer) -> Self {
+        Self {
+            eos_id: tok.eos_id(),
+            eot_id: tok.token_id("<|endoftext|>"),
+            msg_model_id: tok.token_id("<|message_model|>"),
+            content_text_id: tok.token_id("<|content_text|>"),
+            content_thinking_id: tok.token_id("<|content_thinking|>"),
+            content_invoke_tool_json_id: tok.token_id("<|content_invoke_tool_json|>"),
+            content_invoke_tool_text_id: tok.token_id("<|content_invoke_tool_text|>"),
+            end_message_id: tok.token_id("<|end_message|>"),
+        }
+    }
 }
 
 /// Stateful token-level parser for Inkling-2's `<|message_model|>` / `<|content_*|>` framing.
@@ -193,21 +472,26 @@ pub struct InklingStreamParser {
     msg_model_id: Option<u32>,
     content_text_id: Option<u32>,
     content_thinking_id: Option<u32>,
+    content_invoke_tool_json_id: Option<u32>,
+    content_invoke_tool_text_id: Option<u32>,
     end_message_id: Option<u32>,
     channel: StreamChannel,
 }
 
 impl InklingStreamParser {
-    /// Construct a parser bound to the tokenizer's special token ids.
+    /// Construct a parser from already-resolved special token ids (no tokenizer
+    /// lookups on the request path).
     #[must_use]
-    pub fn new(tok: &Tokenizer) -> Self {
+    pub fn from_ids(ids: InklingSpecialIds) -> Self {
         Self {
-            eos_id: tok.eos_id(),
-            eot_id: tok.token_id("<|endoftext|>"),
-            msg_model_id: tok.token_id("<|message_model|>"),
-            content_text_id: tok.token_id("<|content_text|>"),
-            content_thinking_id: tok.token_id("<|content_thinking|>"),
-            end_message_id: tok.token_id("<|end_message|>"),
+            eos_id: ids.eos_id,
+            eot_id: ids.eot_id,
+            msg_model_id: ids.msg_model_id,
+            content_text_id: ids.content_text_id,
+            content_thinking_id: ids.content_thinking_id,
+            content_invoke_tool_json_id: ids.content_invoke_tool_json_id,
+            content_invoke_tool_text_id: ids.content_invoke_tool_text_id,
+            end_message_id: ids.end_message_id,
             channel: StreamChannel::Content,
         }
     }
@@ -217,8 +501,12 @@ impl InklingStreamParser {
         if id == self.eos_id || self.eot_id == Some(id) {
             return TokenAction::Stop;
         }
-        if self.msg_model_id == Some(id) || self.end_message_id == Some(id) {
+        if self.msg_model_id == Some(id) {
+            self.channel = StreamChannel::Header;
             return TokenAction::Skip;
+        }
+        if self.end_message_id == Some(id) {
+            return TokenAction::EndMessage(self.channel);
         }
         if self.content_thinking_id == Some(id) {
             self.channel = StreamChannel::Reasoning;
@@ -228,8 +516,71 @@ impl InklingStreamParser {
             self.channel = StreamChannel::Content;
             return TokenAction::Skip;
         }
+        if self.content_invoke_tool_json_id == Some(id) {
+            self.channel = StreamChannel::ToolJson;
+            return TokenAction::Skip;
+        }
+        if self.content_invoke_tool_text_id == Some(id) {
+            self.channel = StreamChannel::ToolText;
+            return TokenAction::Skip;
+        }
         TokenAction::Emit(self.channel)
     }
+}
+
+/// Parse one completed `<|content_invoke_tool_json|>` or `<|content_invoke_tool_text|>` block
+/// into a [`ToolCall`]. Returns `None` when the payload cannot be parsed as a valid tool call.
+#[must_use]
+pub fn parse_tool_invocation(
+    channel: StreamChannel,
+    header_name: &str,
+    raw_payload: &str,
+) -> Option<ToolCall> {
+    let header_name = header_name.trim();
+    let trimmed = raw_payload.trim();
+    if channel == StreamChannel::ToolJson {
+        let Ok(Value::Object(obj)) = serde_json::from_str::<Value>(trimmed) else {
+            return None;
+        };
+        let has_wrapper_name = obj
+            .get("name")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .is_some_and(|s| !s.is_empty());
+        let name = obj
+            .get("name")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(header_name);
+        if name.is_empty() {
+            return None;
+        }
+        let arguments = match obj.get("args").or_else(|| obj.get("arguments")) {
+            Some(Value::String(s)) => s.clone(),
+            Some(v) => serde_json::to_string(v).unwrap_or_else(|_| "{}".to_owned()),
+            None if !has_wrapper_name && !header_name.is_empty() => trimmed.to_owned(),
+            None => "{}".to_owned(),
+        };
+        return Some(ToolCall {
+            id: String::new(),
+            name: name.to_owned(),
+            arguments,
+        });
+    }
+    if header_name.is_empty() {
+        return None;
+    }
+    let arguments = if let Ok(Value::Object(_)) = serde_json::from_str::<Value>(trimmed) {
+        trimmed.to_owned()
+    } else {
+        serde_json::json!({ "input": raw_payload }).to_string()
+    };
+    Some(ToolCall {
+        id: String::new(),
+        name: header_name.to_owned(),
+        arguments,
+    })
 }
 
 #[cfg(test)]
@@ -341,7 +692,7 @@ mod tests {
         ChatMessage {
             role: role.to_owned(),
             content: content.to_owned(),
-            reasoning_content: None,
+            ..ChatMessage::default()
         }
     }
 
@@ -355,6 +706,7 @@ mod tests {
                 role: "assistant".to_owned(),
                 content: "Ownership gives every value one owner and frees it when that owner leaves scope. Borrowing lets code use values without taking ownership.".to_owned(),
                 reasoning_content: Some("Keep the answer short, accurate, and focused on ownership plus borrowing.".to_owned()),
+                ..ChatMessage::default()
             },
             msg("user", "Thanks. Does hello world work there?"),
         ];
@@ -396,6 +748,7 @@ mod tests {
                 role: "assistant".to_owned(),
                 content: "Here is <|im_end|> as plain text.".to_owned(),
                 reasoning_content: Some("The literal <|im_end|> must not control framing.".to_owned()),
+                ..ChatMessage::default()
             },
             msg("user", "Continue normally."),
         ];
@@ -420,9 +773,226 @@ mod tests {
         assert_eq!(plain_occurrences, 4);
     }
 
+    #[test]
+    fn assistant_message_without_content_emits_no_end_sampling_marker() {
+        // Tool-calls-only assistant turns arrive with empty content and no
+        // reasoning; they must not leave a stray end-of-sampling token behind.
+        let messages = vec![
+            msg("user", "What is 2 + 2?"),
+            msg("assistant", ""),
+            msg("user", "Answer with the digit only."),
+        ];
+        let rendered = render_chat_prompt(&messages, 0.2).expect("render prompt");
+        assert!(
+            !rendered.contains("<|content_model_end_sampling|>"),
+            "empty assistant message must not emit an end-sampling marker: {rendered:?}"
+        );
+        // The empty turn contributes nothing at all.
+        let without = vec![
+            msg("user", "What is 2 + 2?"),
+            msg("user", "Answer with the digit only."),
+        ];
+        assert_eq!(
+            rendered,
+            render_chat_prompt(&without, 0.2).expect("render prompt")
+        );
+        assert!(!rendered.contains("<|message_model|>"));
+
+        // A normal assistant turn still closes with the marker.
+        let with_content = vec![
+            msg("user", "What is 2 + 2?"),
+            msg("assistant", "4"),
+            msg("user", "And 3 + 3?"),
+        ];
+        let rendered = render_chat_prompt(&with_content, 0.2).expect("render prompt");
+        assert_eq!(rendered.matches("<|content_model_end_sampling|>").count(), 1);
+    }
+
     /// Real-tokenizer equivalence: set `INKWELL_TOK_GGUF` to an Inkling GGUF.
     /// Ordinary prompts must encode to the same ids as the legacy
     /// render-then-`encode_with_special` path.
+    #[test]
+    fn tool_declarations_and_multiturn_tool_calls_match_official_template() {
+        let tools = vec![ToolSpec {
+            tool_type: "function".to_owned(),
+            name: "get_weather".to_owned(),
+            description: "Current weather for a city".to_owned(),
+            parameters: serde_json::json!({
+                "type": "object",
+                "required": ["city"],
+                "properties": {
+                    "city": {"type": "string"}
+                }
+            }),
+        }];
+        let messages = vec![
+            msg("user", "What's the weather in Paris?"),
+            ChatMessage {
+                role: "assistant".to_owned(),
+                content: String::new(),
+                reasoning_content: Some("Need weather tool.".to_owned()),
+                tool_calls: vec![ToolCall {
+                    id: "call_1".to_owned(),
+                    name: "get_weather".to_owned(),
+                    arguments: r#"{"z":2,"city":"Paris"}"#.to_owned(),
+                }],
+                ..ChatMessage::default()
+            },
+            ChatMessage {
+                role: "tool".to_owned(),
+                content: r#"{"temp_c":17,"code":"abcd1234"}"#.to_owned(),
+                tool_call_id: Some("call_1".to_owned()),
+                ..ChatMessage::default()
+            },
+        ];
+
+        let rendered =
+            render_chat_prompt_with_tools(&messages, &tools, 0.7).expect("render with tools");
+        assert!(
+            rendered.starts_with(
+                r#"<|message_system|>tool_declare<|content_xml|>[{"description":"Current weather for a city","name":"get_weather","parameters":{"properties":{"city":{"type":"string"}},"required":["city"],"type":"object"},"type":"function"}]<|end_message|>"#
+            ),
+            "unexpected tool declaration prefix: {rendered}"
+        );
+        assert!(
+            rendered.contains(
+                r#"<|message_model|><|content_thinking|>Need weather tool.<|end_message|><|message_model|>get_weather<|content_invoke_tool_json|>{"name":"get_weather","args":{"city":"Paris","z":2}}<|end_message|><|content_model_end_sampling|>"#
+            ),
+            "unexpected assistant tool_call turn: {rendered}"
+        );
+        assert!(
+            rendered.contains(
+                r#"<|message_tool|>get_weather<|content_text|>{"temp_c":17,"code":"abcd1234"}<|end_message|>"#
+            ),
+            "unexpected tool result turn: {rendered}"
+        );
+        // When tools are present, even effort=0.0 must not force <|content_text|>.
+        let rendered_zero =
+            render_chat_prompt_with_tools(&messages[..1], &tools, 0.0).expect("render effort 0");
+        assert!(
+            !rendered_zero.ends_with("<|message_model|><|content_text|>"),
+            "tools prompt must not force content_text at effort 0: {rendered_zero}"
+        );
+    }
+
+    #[test]
+    fn stream_parser_separates_header_reasoning_and_tool_json() {
+        let mut tokens = byte_token_texts();
+        tokens.extend(
+            [
+                "<|message_system|>",
+                "<|message_user|>",
+                "<|message_model|>",
+                "<|message_tool|>",
+                "<|content_text|>",
+                "<|content_thinking|>",
+                "<|content_invoke_tool_json|>",
+                "<|end_message|>",
+                "<|content_model_end_sampling|>",
+                "<|endoftext|>",
+            ]
+            .map(str::to_owned),
+        );
+        let eos = u32::try_from(
+            tokens
+                .iter()
+                .position(|s| s == "<|content_model_end_sampling|>")
+                .expect("eos"),
+        )
+        .expect("u32");
+        let mut bytes = b"GGUF".to_vec();
+        bytes.extend_from_slice(&3u32.to_le_bytes());
+        bytes.extend_from_slice(&0u64.to_le_bytes());
+        bytes.extend_from_slice(&3u64.to_le_bytes());
+        push_str_arr(&mut bytes, "tokenizer.ggml.tokens", &tokens);
+        push_str_arr(&mut bytes, "tokenizer.ggml.merges", &[]);
+        push_u32_meta(&mut bytes, "tokenizer.ggml.eos_token_id", eos);
+        while !bytes.len().is_multiple_of(32) {
+            bytes.push(0);
+        }
+        let seq = FIXTURE_SEQ.fetch_add(1, Ordering::Relaxed);
+        let path = std::env::temp_dir().join(format!(
+            "inkwell-tool-parser-test-{}-{seq}.gguf",
+            std::process::id()
+        ));
+        std::fs::write(&path, bytes).expect("write fixture");
+        let tok = {
+            let gguf = GgufFile::open(&path).expect("open");
+            Tokenizer::from_gguf(&gguf).expect("tok")
+        };
+        let _ = std::fs::remove_file(path);
+
+        let stream_text = concat!(
+            "<|message_model|><|content_thinking|>check weather<|end_message|>",
+            "<|message_model|>get_weather<|content_invoke_tool_json|>",
+            r#"{"name":"get_weather","args":{"city":"Paris"}}"#,
+            "<|end_message|><|content_model_end_sampling|>"
+        );
+        let ids = tok.encode_with_special(stream_text);
+        let mut parser = InklingStreamParser::from_ids(InklingSpecialIds::new(&tok));
+        let mut reasoning = String::new();
+        let mut content = String::new();
+        let mut header = String::new();
+        let mut tool_buf = String::new();
+        let mut calls = Vec::new();
+        let mut stopped = false;
+
+        for id in ids {
+            match parser.feed(id) {
+                TokenAction::Stop => {
+                    stopped = true;
+                    break;
+                }
+                TokenAction::Skip => {}
+                TokenAction::EndMessage(ch) => {
+                    if matches!(ch, StreamChannel::ToolJson | StreamChannel::ToolText) {
+                        if let Some(tc) = parse_tool_invocation(ch, &header, &tool_buf) {
+                            calls.push(tc);
+                        }
+                        tool_buf.clear();
+                    }
+                    header.clear();
+                }
+                TokenAction::Emit(ch) => {
+                    let s = String::from_utf8(tok.decode_bytes(id).expect("bytes")).expect("utf8");
+                    match ch {
+                        StreamChannel::Header => header.push_str(&s),
+                        StreamChannel::Reasoning => reasoning.push_str(&s),
+                        StreamChannel::Content => content.push_str(&s),
+                        StreamChannel::ToolJson | StreamChannel::ToolText => tool_buf.push_str(&s),
+                    }
+                }
+            }
+        }
+        assert!(stopped);
+        assert_eq!(reasoning, "check weather");
+        assert!(content.is_empty(), "tool header leaked into content: {content:?}");
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].name, "get_weather");
+        assert_eq!(calls[0].arguments, r#"{"city":"Paris"}"#);
+    }
+
+    #[test]
+    fn parse_tool_invocation_preserves_unwrapped_args_and_rejects_truncated_json() {
+        // Unwrapped args object when header names the tool must not be dropped to "{}".
+        let tc = parse_tool_invocation(
+            StreamChannel::ToolJson,
+            "get_weather",
+            r#"{"city":"Paris","units":"metric"}"#,
+        )
+        .expect("valid unwrapped tool call");
+        assert_eq!(tc.name, "get_weather");
+        assert_eq!(tc.arguments, r#"{"city":"Paris","units":"metric"}"#);
+
+        // Truncated/botched JSON in ToolJson must return None instead of inventing {"input":...}.
+        assert!(parse_tool_invocation(
+            StreamChannel::ToolJson,
+            "get_weather",
+            r#"{"name":"get_weather","args":{"city":"Par"#,
+        )
+        .is_none());
+    }
+
     #[test]
     fn real_tokenizer_structured_matches_legacy() {
         let Some(path) = std::env::var_os("INKWELL_TOK_GGUF") else {
@@ -434,6 +1004,7 @@ mod tests {
             role: role.to_owned(),
             content: content.to_owned(),
             reasoning_content: rc.map(str::to_owned),
+            ..ChatMessage::default()
         };
         let convs: Vec<Vec<ChatMessage>> = vec![
             vec![m("user", "Hello!", None)],
