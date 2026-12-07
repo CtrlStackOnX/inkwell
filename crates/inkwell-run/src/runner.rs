@@ -6298,8 +6298,12 @@ impl Runner {
         let res_block = ip % (self.cfg.attn_res_block_size as usize) == 0;
         let attn_out = if res_block { cur } else { a.ptr("woout") };
         if res_block {
+            // Four residual bank slots. Past the fourth checkpoint (only
+            // possible with `attn_res_block_size < 6`) the newest residuals
+            // share `blk3`; `pf_mix_stack` caps how many of them a mix reads,
+            // so the stack never exceeds the kernel's state array.
             let bi = blocks.len().min(3);
-            pf_copy(a.ptr(match bi {0=>"blk0",1=>"blk1",2=>"blk2",_=>"blk3"}), cur, hbytes);
+            pf_copy(a.ptr(pf_bank_name(&bi)), cur, hbytes);
             blocks.push(bi);
         }
         unsafe {
