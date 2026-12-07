@@ -1,8 +1,8 @@
 //! Sampling over model logits: the llama.cpp sampler chain in Rust.
 //!
-//! Order matters (same as upstream): penalties first, then
-//! top-k, typical, top-p, min-p, temperature, then the pick
-//! (greedy, weighted or Mirostat is left to the caller for now).
+//! Order matters (same as upstream): penalties first, then top-k, top-p,
+//! min-p, temperature, then the pick (greedy or weighted; Mirostat is left to
+//! the caller for now).
 
 /// Repetition/frequency/presence penalties.
 #[derive(Debug, Clone, Copy, Default)]
@@ -23,9 +23,20 @@ pub struct Rng(u64);
 
 impl Rng {
     /// Seed.
+    ///
+    /// The state is the splitmix64 finalizer of `seed`, which is a bijection
+    /// on `u64`: distinct seeds give distinct states and different streams.
+    /// (`seed | 1` used to map 0/1 and 2/3 onto the same stream, and left
+    /// neighbouring seeds starting from neighbouring states.) The finalizer's
+    /// zero preimage is remapped to a fixed non-zero state, because xorshift
+    /// would stay stuck on zero.
     #[must_use]
     pub fn new(seed: u64) -> Self {
-        Self(seed | 1)
+        let mut z = seed.wrapping_add(0x9e37_79b9_7f4a_7c15);
+        z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        z ^= z >> 31;
+        Self(if z == 0 { 0x9e37_79b9_7f4a_7c15 } else { z })
     }
 
     /// Uniform float in [0, 1) with exact 24-bit spacing.
@@ -190,10 +201,11 @@ impl Sampler {
 
         // The restricted candidate set: a small fixed top-k. Select it by
         // insertion into that small array instead of materializing and
-        // partitioning the full vocabulary.
-        if self.top_k != 0 {
-            let k = self.top_k.min(logits.len());
-            let mut cand = top_k_candidates(logits, k);
+        // partitioning the full vocabulary. A `top_k` at or above the
+        // vocabulary length keeps every token, so it falls through to the
+        // paths below rather than sorting the whole vocabulary.
+        if self.top_k != 0 && self.top_k < logits.len() {
+            let mut cand = top_k_candidates(logits, self.top_k);
             if cand.is_empty() {
                 return 0;
             }
@@ -221,21 +233,20 @@ impl Sampler {
 
         if min_p <= 0.0 {
             // Default full-vocabulary sampling: no candidate vector, no sort.
-            // One pass for the denominator and one scan to draw, eight wide
-            // with the FMA exponential on AVX2.
-            let sum = exp_sum(logits, max, inv_t);
-            let target = rng.uniform() * sum;
-            return draw_weights(logits, max, inv_t, target);
+            // A single eight-wide exponential pass produces the denominator
+            // *and* the per-block partial sums that locate the winning token,
+            // so only one 256-token block is ever evaluated twice.
+            return draw_full(logits, max, inv_t, rng);
         }
 
-        // top-p off but min-p on: a full ordering is still required.
-        let mut cand = all_candidates(logits);
-        if cand.is_empty() {
-            return 0;
-        }
-        let max = cand[0].1;
-        let sum = softmax_weights(&mut cand, max, inv_t);
-        self.pick(&mut cand, sum, rng)
+        // top-p off but min-p on: min-p is a pure logit floor, so a filtered
+        // pass over the vocabulary replaces ordering it. A token survives
+        // exactly when its weight reaches `min_p` times the top weight, which
+        // needs no denominator: `w_i / Z >= (1 / Z) * min_p` is `w_i >= min_p`.
+        let floor = min_p_floor(max, t, min_p);
+        let mut cand = Vec::new();
+        collect_min_p(logits, max, inv_t, floor, min_p.min(1.0), &mut cand);
+        Self::draw(&cand, rng)
     }
 
     /// Nucleus threshold as the rest of the sampler uses it: `NaN` is the
@@ -262,40 +273,15 @@ impl Sampler {
     /// Apply top-p and min-p to a candidate set whose `logit` field already
     /// holds `exp((logit - max) / temperature)`, then draw proportionally.
     fn pick(&self, cand: &mut Vec<(u32, f32)>, sum: f32, rng: &mut Rng) -> u32 {
-        self.apply_thresholds(cand, sum);
+        apply_thresholds(cand, sum, self.top_p_eff(), self.min_p_eff());
         Self::draw(cand, rng)
     }
 
     /// Truncate `cand` (descending weights, `sum` = softmax denominator) to
     /// the top-p nucleus and then to the min-p set, in place.
+    #[cfg(test)]
     fn apply_thresholds(&self, cand: &mut Vec<(u32, f32)>, sum: f32) {
-        let top_p = self.top_p_eff();
-        let min_p = self.min_p_eff();
-        // The iteration order (descending logit) and per-term division mirror
-        // the original sampler chain.
-        let mut cutoff = 0;
-        let mut acc = 0.0f32;
-        for (i, c) in cand.iter().enumerate() {
-            acc += c.1 / sum;
-            cutoff = i + 1;
-            if acc >= top_p {
-                break;
-            }
-        }
-        cand.truncate(cutoff);
-        if min_p > 0.0 && !cand.is_empty() {
-            // A min-p above 1 would drop even the top token and make the
-            // sampler silently return token 0, so the threshold clamps at 1:
-            // the top candidate then always survives.
-            let thresh = cand[0].1 / sum * min_p.min(1.0);
-            let top = cand[0];
-            cand.retain(|c| c.1 / sum >= thresh);
-            if cand.is_empty() {
-                // Only reachable through a degenerate `sum` (NaN); the best
-                // token is still the sanest answer.
-                cand.push(top);
-            }
-        }
+        apply_thresholds(cand, sum, self.top_p_eff(), self.min_p_eff());
     }
 
     /// Draw proportionally to the (already truncated) `cand` weights.
@@ -319,7 +305,6 @@ impl Sampler {
     /// bin, so a single non-transcendental pass over the vocabulary finds a
     /// mathematically safe cutoff. Only the tokens above it are collected,
     /// sorted and truncated by exact cumulative probability.
-    #[expect(clippy::cast_possible_truncation, reason = "vocab < u32::MAX")]
     fn topp_nucleus(&self, logits: &[f32], t: f32) -> Vec<(u32, f32)> {
         let Some(max) = finite_max(logits) else {
             return Vec::new();
@@ -331,16 +316,17 @@ impl Sampler {
         // comparison in `apply_thresholds` never sees a token this scan
         // dropped.
         let mp_cut = if min_p > 0.0 {
-            let c = t.mul_add(min_p.min(1.0).ln(), max);
-            c - 1e-4 * (1.0 + c.abs())
+            min_p_floor(max, t, min_p)
         } else {
             f32::NEG_INFINITY
         };
-        let cut = topp_cut(logits, max, t, self.top_p_eff(), mp_cut);
+        let top_p = self.top_p_eff();
+        let cut = topp_cut(logits, max, t, top_p, mp_cut);
         // `n_above` is only a size hint and can over-count by the whole tail
-        // of the histogram, so it is capped tight: the nucleus is normally a
-        // small minority of the vocabulary and the vector grows if it is not.
-        let mut packed = Vec::with_capacity(cut.n_above.min(1024));
+        // of the histogram, so it is capped: the nucleus is normally a small
+        // minority of the vocabulary, and a few doublings are far cheaper than
+        // the list reallocations the cap used to cause.
+        let mut packed = Vec::with_capacity(cut.n_above.min(16_384));
         collect_topp(logits, cut.thr, &mut packed);
         if packed.is_empty() {
             return Vec::new();
@@ -351,13 +337,7 @@ impl Sampler {
         packed.sort_unstable();
         let top = key_logit((packed[0] >> 32) as u32);
         let inv_t = (1.0 / t).min(f32::MAX);
-        let mut cand = Vec::with_capacity(packed.len());
-        let mut sum = 0.0f64;
-        for p in packed {
-            let w = exp_fast((key_logit((p >> 32) as u32) - top) * inv_t);
-            sum += f64::from(w);
-            cand.push((p as u32, w));
-        }
+        let (mut cand, sum) = weighted_candidates(&packed, top, inv_t);
         // Denominator: the exact mass of the collected candidates plus the
         // upper bound of the mass the cutoff left out. Using the upper bound
         // keeps the resulting nucleus a subset of the exact one.
@@ -366,9 +346,66 @@ impl Sampler {
             reason = "f64 sum of f32 weights stays in f32 range"
         )]
         let z = (sum + cut.tail_upper) as f32;
-        self.apply_thresholds(&mut cand, z);
+        apply_thresholds(&mut cand, z, top_p, min_p);
         cand
     }
+}
+
+/// Logit floor min-p implies: every token below `max + temperature * ln(min_p)`
+/// carries less than `min_p` times the top weight.
+///
+/// `min_p` clamps at 1, so the floor never rises above `max` and the top token
+/// always survives; the floor then drops by a hair so the exact comparisons in
+/// [`apply_thresholds`] never see a token this floor already dropped.
+fn min_p_floor(max: f32, t: f32, min_p: f32) -> f32 {
+    let c = t.mul_add(min_p.min(1.0).ln(), max);
+    c - 1e-4 * (1.0 + c.abs())
+}
+
+/// Truncate `cand` to the top-p nucleus and then to the min-p set, in place.
+///
+/// `cand` holds `(id, weight)` in descending weight order and `sum` is the
+/// softmax denominator the weights came from. `top_p` and `min_p` are already
+/// in their effective ranges ([`Sampler::top_p_eff`], [`Sampler::min_p_eff`]).
+fn apply_thresholds(cand: &mut Vec<(u32, f32)>, sum: f32, top_p: f32, min_p: f32) {
+    if cand.is_empty() {
+        return;
+    }
+    // Both thresholds cut a prefix of the descending list, so one pass finds
+    // the shorter of the two cutoffs. Both tests are weight comparisons —
+    // `acc >= top_p * sum` and `w >= top_weight * min_p` — so no candidate is
+    // divided by the denominator.
+    // A min-p above 1 would drop even the top token and make the sampler
+    // silently return token 0, so the threshold clamps at 1: the top candidate
+    // then always survives.
+    let min_thresh = if min_p > 0.0 {
+        cand[0].1 * min_p.min(1.0)
+    } else {
+        f32::NEG_INFINITY
+    };
+    // A degenerate (NaN) denominator cannot rank anything, so the walk stops
+    // on its first term and keeps the top token, exactly as the fallback below
+    // would.
+    let top_thresh = if sum.is_nan() { 0.0 } else { top_p * sum };
+    let mut cutoff = 0usize;
+    let mut acc = 0.0f32;
+    for (i, c) in cand.iter().enumerate() {
+        // A NaN weight (degenerate `sum`) also stops the walk.
+        if c.1.is_nan() || c.1 < min_thresh {
+            break;
+        }
+        acc += c.1;
+        cutoff = i + 1;
+        if acc >= top_thresh {
+            break;
+        }
+    }
+    if cutoff == 0 {
+        // Only reachable through a degenerate `sum` (NaN); the best token is
+        // still the sanest answer.
+        cutoff = 1;
+    }
+    cand.truncate(cutoff);
 }
 
 // ---------------------------------------------------------------------------
@@ -388,6 +425,9 @@ const EXP_MIN: f32 = -88.0;
 /// Above this exponent `exp(x)` overflows f32 and the exponent field would
 /// spill into the sign bit.
 const EXP_MAX: f32 = 88.7;
+/// `1.5 * 2**23`: adding it to a value and subtracting it again rounds that
+/// value to the nearest integer without a call to `roundf`.
+const EXP_MAGIC: f32 = 12_582_912.0;
 /// `1/2!` .. `1/7!`: the even-power tail of `exp(r)`, evaluated as
 /// `1 + r + r**2 * (C1 + r * (C2 + ... + r**6 * C7))`. Truncating after
 /// `r**8` keeps the relative error near 5e-8 on the reduced range
@@ -409,15 +449,17 @@ const EXP_C7: f32 = 0.000_024_801_588;
 /// softmax guarantees; `x < -88` returns 0.0 (the true value is under f32's
 /// smallest normal), `x > 88.7` returns `+inf`, and `NaN` propagates.
 ///
-/// Multiplication and addition are written out rather than fused: on a target
-/// without FMA `mul_add` is a libm call, which costs more than the whole
-/// polynomial. The AVX2 variant below does use FMA.
+/// The nearest-integer rounding is the `1.5 * 2**23` magic constant and the
+/// reduction is plain multiply and subtract, not `round`/`mul_add`: on the
+/// baseline x86-64 target those lower to `roundf`/`fmaf` libm calls, which cost
+/// an order of magnitude more than the polynomial itself. The AVX2 variant
+/// below uses the hardware round and FMA instructions.
 #[inline]
 #[expect(
     clippy::cast_possible_truncation,
     clippy::cast_sign_loss,
     clippy::many_single_char_names,
-    reason = "the clamps pin k to -127..=128; x/k/r/p/y are the standard range-reduction symbols"
+    reason = "the clamps pin k to -128..=128; x/k/r/p/y are the standard range-reduction symbols"
 )]
 fn exp_fast(x: f32) -> f32 {
     if x < EXP_MIN {
@@ -426,9 +468,11 @@ fn exp_fast(x: f32) -> f32 {
     if x > EXP_MAX {
         return f32::INFINITY;
     }
-    let k = (x * EXP_LOG2E).round();
-    let mut r = k.mul_add(-EXP_LN2_HI, x);
-    r = k.mul_add(-EXP_LN2_LO, r);
+    // Adding and subtracting `1.5 * 2**23` rounds to the nearest integer in the
+    // f32 significand; `|x * log2 e| <= 128`, so the result is exact.
+    let k = x * EXP_LOG2E + EXP_MAGIC - EXP_MAGIC;
+    let mut r = x - k * EXP_LN2_HI;
+    r -= k * EXP_LN2_LO;
     let mut p = EXP_C7;
     p = p * r + EXP_C6;
     p = p * r + EXP_C5;
@@ -486,27 +530,139 @@ fn draw_weights(logits: &[f32], max: f32, inv_t: f32, target: f32) -> u32 {
     draw_weights_scalar(logits, max, inv_t, target)
 }
 
-#[expect(clippy::cast_possible_truncation, reason = "vocab < u32::MAX")]
 fn draw_weights_scalar(logits: &[f32], max: f32, inv_t: f32, target: f32) -> u32 {
     let mut acc = 0.0f32;
-    for (i, &l) in logits.iter().enumerate() {
+    walk_weights(logits, 0, max, inv_t, &mut acc, target)
+        .unwrap_or_else(|| last_positive(logits, max, inv_t))
+}
+
+/// Walk one run of logits, adding every strictly positive weight to `acc`, and
+/// return the first token where the running mass reaches `target`.
+///
+/// A token whose weight rounds to zero (or whose logit is not finite) can never
+/// win, which is what stops `target == 0.0` from selecting an impossible token:
+/// the scalar comparison `acc >= 0.0` would otherwise fire on the first entry,
+/// however small its probability.
+#[expect(clippy::cast_possible_truncation, reason = "vocab < u32::MAX")]
+fn walk_weights(
+    logits: &[f32],
+    offset: usize,
+    max: f32,
+    inv_t: f32,
+    acc: &mut f32,
+    target: f32,
+) -> Option<u32> {
+    for (k, &l) in logits.iter().enumerate() {
         if !l.is_finite() {
             continue;
         }
-        acc += exp_fast((l - max) * inv_t);
-        if acc >= target {
+        let w = exp_fast((l - max) * inv_t);
+        if w > 0.0 {
+            *acc += w;
+            if *acc >= target {
+                return Some((offset + k) as u32);
+            }
+        }
+    }
+    None
+}
+
+/// Last token with a strictly positive weight: the answer for a degenerate
+/// draw, where the target sits at or beyond the mass the walk can accumulate.
+/// Only reachable through rounding in a vectorized sum, but it still has to
+/// name a real (possible) token — the maximum logit always weighs 1.
+#[expect(clippy::cast_possible_truncation, reason = "vocab < u32::MAX")]
+fn last_positive(logits: &[f32], max: f32, inv_t: f32) -> u32 {
+    let mut i = logits.len();
+    while i > 0 {
+        i -= 1;
+        let l = logits[i];
+        if l.is_finite() && exp_fast((l - max) * inv_t) > 0.0 {
             return i as u32;
         }
     }
-    last_finite(logits)
+    0
 }
 
-/// Last finite index: the answer for a degenerate draw, where the target sits
-/// at or beyond the accumulated mass. Only reachable through rounding in a
-/// vectorized sum, but it still has to name a real token.
-#[expect(clippy::cast_possible_truncation, reason = "vocab < u32::MAX")]
-fn last_finite(logits: &[f32]) -> u32 {
-    logits.iter().rposition(|l| l.is_finite()).unwrap_or(0) as u32
+/// Weights re-evaluated to pick the winning token in the single-pass draw.
+const DRAW_BLOCK: usize = 256;
+
+/// Block-sum slots kept on the stack: `DRAW_BLOCK * DRAW_BLOCKS` = 262144
+/// tokens, a whole 200k vocabulary in 4 KiB that stays in L1. Longer
+/// vocabularies take the two-pass draw instead of a bigger stack array.
+const DRAW_BLOCKS: usize = 1024;
+
+/// Draw from the full-vocabulary softmax with a single exponential pass.
+///
+/// The pass sums `exp((l - max) * inv_t)` per [`DRAW_BLOCK`]-token block while
+/// it evaluates the weights, so the denominator falls out of the same work that
+/// locates the drawn block. Walking the ~800 block sums finds the one block
+/// where the cumulative mass passes the target, and only that block's 256
+/// weights are evaluated a second time. Same token as the two-pass
+/// [`draw_weights`], up to the f32 rounding of the running sum.
+fn draw_full(logits: &[f32], max: f32, inv_t: f32, rng: &mut Rng) -> u32 {
+    // A vocabulary that fits in a single block gains nothing from the block
+    // array, and one longer than the stack array cannot use it: both take the
+    // two-pass draw over the vocabulary instead.
+    if logits.len() <= DRAW_BLOCK || logits.len().div_ceil(DRAW_BLOCK) > DRAW_BLOCKS {
+        let sum = exp_sum(logits, max, inv_t);
+        return draw_weights(logits, max, inv_t, rng.uniform() * sum);
+    }
+    let nblocks = logits.len().div_ceil(DRAW_BLOCK);
+    let mut blocks = [0.0f32; DRAW_BLOCKS];
+    let blocks = &mut blocks[..nblocks];
+    let total = fill_block_sums(logits, max, inv_t, blocks);
+    draw_from_blocks(logits, max, inv_t, blocks, rng.uniform() * total)
+}
+
+/// Per-block weight sums, and their total, in one pass over the vocabulary.
+fn fill_block_sums(logits: &[f32], max: f32, inv_t: f32, blocks: &mut [f32]) -> f32 {
+    #[cfg(target_arch = "x86_64")]
+    if avx2_fma() {
+        // SAFETY: AVX2 and FMA are present (checked above).
+        return unsafe { fill_block_sums_avx2(logits, max, inv_t, blocks) };
+    }
+    fill_block_sums_scalar(logits, max, inv_t, blocks)
+}
+
+fn fill_block_sums_scalar(logits: &[f32], max: f32, inv_t: f32, blocks: &mut [f32]) -> f32 {
+    let mut total = 0.0f32;
+    for (b, out) in blocks.iter_mut().enumerate() {
+        let start = b * DRAW_BLOCK;
+        let end = (start + DRAW_BLOCK).min(logits.len());
+        let mut sum = 0.0f32;
+        for &l in &logits[start..end] {
+            if l.is_finite() {
+                sum += exp_fast((l - max) * inv_t);
+            }
+        }
+        *out = sum;
+        total += sum;
+    }
+    total
+}
+
+/// The token whose cumulative weight passes `target`, using the block sums to
+/// skip whole blocks.
+fn draw_from_blocks(logits: &[f32], max: f32, inv_t: f32, blocks: &[f32], target: f32) -> u32 {
+    let mut acc = 0.0f32;
+    for (b, &sum) in blocks.iter().enumerate() {
+        // A zero-sum block holds no token with any probability, so it can
+        // never satisfy the target — not even `target == 0.0`.
+        if sum > 0.0 && acc + sum >= target {
+            let start = b * DRAW_BLOCK;
+            let end = (start + DRAW_BLOCK).min(logits.len());
+            if let Some(id) = walk_weights(&logits[start..end], start, max, inv_t, &mut acc, target)
+            {
+                return id;
+            }
+            // The walk consumed the whole block without crossing, so `acc`
+            // already carries its mass; skip the bookkeeping add below.
+            continue;
+        }
+        acc += sum;
+    }
+    last_positive(logits, max, inv_t)
 }
 
 /// AVX2 plus FMA: the vector exponential needs both, since its polynomial is
@@ -628,14 +784,19 @@ unsafe fn draw_weights_avx2(logits: &[f32], max: f32, inv_t: f32, target: f32) -
         // SAFETY: `lanes` holds exactly the eight lanes of the weight vector.
         unsafe { _mm256_storeu_ps(lanes.as_mut_ptr(), _mm256_and_ps(live, w)) };
         let chunk: f32 = lanes.iter().sum();
-        if acc + chunk < target {
+        // A vector with no positive weight can never hold the winning token,
+        // so it is skipped whatever the target is (including 0.0).
+        if chunk <= 0.0 || acc + chunk < target {
             acc += chunk;
             i += 8;
             continue;
         }
         // The target falls inside this vector: walk its lanes with the same
-        // partial sums the scalar reference builds.
+        // partial sums the scalar reference builds, ignoring zero weights.
         for (lane, &weight) in lanes.iter().enumerate() {
+            if weight <= 0.0 {
+                continue;
+            }
             acc += weight;
             if acc >= target {
                 return (i + lane) as u32;
@@ -646,14 +807,74 @@ unsafe fn draw_weights_avx2(logits: &[f32], max: f32, inv_t: f32, target: f32) -
     while i < logits.len() {
         let l = logits[i];
         if l.is_finite() {
-            acc += exp_fast((l - max) * inv_t);
-            if acc >= target {
-                return i as u32;
+            let w = exp_fast((l - max) * inv_t);
+            if w > 0.0 {
+                acc += w;
+                if acc >= target {
+                    return i as u32;
+                }
             }
         }
         i += 1;
     }
-    last_finite(logits)
+    last_positive(logits, max, inv_t)
+}
+
+/// Eight-wide [`fill_block_sums_scalar`]: four vectors (32 logits) per
+/// iteration, so four independent exponential chains keep the FMA unit busy,
+/// then one horizontal sum per block.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn fill_block_sums_avx2(logits: &[f32], max: f32, inv_t: f32, blocks: &mut [f32]) -> f32 {
+    use core::arch::x86_64::{
+        _mm256_add_ps, _mm256_and_ps, _mm256_loadu_ps, _mm256_mul_ps, _mm256_set1_ps,
+        _mm256_setzero_ps, _mm256_storeu_ps, _mm256_sub_ps,
+    };
+    let vmax = _mm256_set1_ps(max);
+    let vinv = _mm256_set1_ps(inv_t);
+    let mut lanes = [0f32; 8];
+    let mut total = 0.0f32;
+    for (b, out) in blocks.iter_mut().enumerate() {
+        let start = b * DRAW_BLOCK;
+        let end = (start + DRAW_BLOCK).min(logits.len());
+        let mut acc = _mm256_setzero_ps();
+        let mut i = start;
+        // A block is 256 logits, so this is the whole loop for every block but
+        // the last, partial one.
+        while i + 32 <= end {
+            // SAFETY: `i + 32 <= end <= len`, so all 32 lanes are in bounds.
+            let v = |k: usize| unsafe { _mm256_loadu_ps(logits.as_ptr().add(i + k)) };
+            let (v0, v1, v2, v3) = (v(0), v(8), v(16), v(24));
+            let w = |v: core::arch::x86_64::__m256| {
+                let x = _mm256_mul_ps(_mm256_sub_ps(v, vmax), vinv);
+                _mm256_and_ps(finite_lanes(v), exp8_avx2(x))
+            };
+            let pair = _mm256_add_ps(_mm256_add_ps(w(v0), w(v1)), _mm256_add_ps(w(v2), w(v3)));
+            acc = _mm256_add_ps(acc, pair);
+            i += 32;
+        }
+        while i + 8 <= end {
+            // SAFETY: `i + 8 <= end <= len`, so the lanes are in bounds.
+            let v = unsafe { _mm256_loadu_ps(logits.as_ptr().add(i)) };
+            let live = finite_lanes(v);
+            let x = _mm256_mul_ps(_mm256_sub_ps(v, vmax), vinv);
+            acc = _mm256_add_ps(acc, _mm256_and_ps(live, exp8_avx2(x)));
+            i += 8;
+        }
+        // SAFETY: `lanes` holds exactly the eight lanes of the accumulator.
+        unsafe { _mm256_storeu_ps(lanes.as_mut_ptr(), acc) };
+        let mut sum: f32 = lanes.iter().sum();
+        while i < end {
+            let l = logits[i];
+            if l.is_finite() {
+                sum += exp_fast((l - max) * inv_t);
+            }
+            i += 1;
+        }
+        *out = sum;
+        total += sum;
+    }
+    total
 }
 
 /// Where the top-p nucleus starts, derived from a value histogram.
@@ -698,17 +919,7 @@ fn topp_cut(logits: &[f32], max: f32, t: f32, top_p: f32, min_thr: f32) -> ToppC
     }
     let inv_width = 1.0 / width;
     let mut counts = [0u32; TOPP_BINS];
-    for &l in logits {
-        // The finite check keeps `+inf` out of the top bin, where it would
-        // inflate the mass bound; `NaN` is filtered by the clamp in
-        // `topp_bin`. Tokens below `lo` fall into bin 0, where the bound is
-        // ~`exp(-88)` and their real weight is smaller.
-        if l.is_finite() {
-            let b = topp_bin(l, lo, inv_width);
-            // SAFETY: `topp_bin` clamps to `0..=TOPP_LAST_BIN`.
-            unsafe { *counts.get_unchecked_mut(b) += 1 };
-        }
-    }
+    histogram(logits, lo, inv_width, &mut counts);
     // Every token in bin `i` weighs between `w` (its lower edge) and
     // `w / ratio` (its upper edge), where `ratio = exp(-width/t)` is the only
     // `exp` call this walk needs. f64 keeps the 4095-step geometric walk
@@ -820,6 +1031,101 @@ fn topp_bin(l: f32, lo: f32, inv_width: f32) -> usize {
     }
 }
 
+/// Count every finite logit into its [`topp_bin`], the only pass the top-p
+/// cutoff search needs over the vocabulary.
+fn histogram(logits: &[f32], lo: f32, inv_width: f32, counts: &mut [u32; TOPP_BINS]) {
+    #[cfg(target_arch = "x86_64")]
+    if avx2() {
+        // SAFETY: AVX2 is present (checked above).
+        unsafe { histogram_avx2(logits, lo, inv_width, counts) };
+        return;
+    }
+    histogram_scalar(logits, lo, inv_width, counts);
+}
+
+fn histogram_scalar(logits: &[f32], lo: f32, inv_width: f32, counts: &mut [u32; TOPP_BINS]) {
+    for &l in logits {
+        // The finite check keeps `+inf` out of the top bin, where it would
+        // inflate the mass bound. Tokens below `lo` fall into bin 0, where the
+        // bound is ~`exp(-88)` and their real weight is smaller.
+        if l.is_finite() {
+            let b = topp_bin(l, lo, inv_width);
+            // SAFETY: `topp_bin` clamps to `0..=TOPP_LAST_BIN`.
+            unsafe { *counts.get_unchecked_mut(b) += 1 };
+        }
+    }
+}
+
+/// Eight-wide [`histogram_scalar`]: four vectors (32 logits) are converted per
+/// iteration into a stack buffer and then incremented in one batch, so the bin
+/// read-modify-writes are not queued behind a store the CPU has to forward.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+#[expect(
+    clippy::cast_precision_loss,
+    clippy::cast_sign_loss,
+    reason = "the bin count is 4096 and the float clamp keeps every bin in range"
+)]
+unsafe fn histogram_avx2(logits: &[f32], lo: f32, inv_width: f32, counts: &mut [u32; TOPP_BINS]) {
+    use core::arch::x86_64::{
+        _mm256_cvttps_epi32, _mm256_loadu_ps, _mm256_max_ps, _mm256_min_ps, _mm256_movemask_ps,
+        _mm256_mul_ps, _mm256_set1_ps, _mm256_setzero_ps, _mm256_storeu_si256, _mm256_sub_ps,
+    };
+    let vlo = _mm256_set1_ps(lo);
+    let vinv = _mm256_set1_ps(inv_width);
+    let zero = _mm256_setzero_ps();
+    let last = _mm256_set1_ps(TOPP_LAST_BIN as f32);
+    // Clamping in float space folds NaN to 0 and huge values to the last bin
+    // before the conversion: `_mm256_cvttps_epi32` answers `i32::MIN` for NaN
+    // and out-of-range values, which would land a huge logit in bin 0 instead
+    // of the top bin.
+    let bins_of = |v: core::arch::x86_64::__m256| {
+        let x = _mm256_mul_ps(_mm256_sub_ps(v, vlo), vinv);
+        _mm256_cvttps_epi32(_mm256_min_ps(_mm256_max_ps(x, zero), last))
+    };
+    let mut bins = [0i32; 32];
+    let mut i = 0usize;
+    while i + 32 <= logits.len() {
+        let mut live = 0u32;
+        for k in 0..4 {
+            // SAFETY: `i + 32 <= len`, so all four vectors are in bounds.
+            let v = unsafe { _mm256_loadu_ps(logits.as_ptr().add(i + 8 * k)) };
+            live |= _mm256_movemask_ps(finite_lanes(v)).cast_unsigned() << (8 * k);
+            // SAFETY: `bins` holds exactly the 32 converted lanes.
+            unsafe { _mm256_storeu_si256(bins.as_mut_ptr().add(8 * k).cast(), bins_of(v)) };
+        }
+        for (lane, &bin) in bins.iter().enumerate() {
+            if live & (1 << lane) != 0 {
+                // SAFETY: the float clamp bounds `bin` to `0..=TOPP_LAST_BIN`.
+                unsafe { *counts.get_unchecked_mut(bin as usize) += 1 };
+            }
+        }
+        i += 32;
+    }
+    while i + 8 <= logits.len() {
+        // SAFETY: `i + 8 <= len`, so the eight lanes are in bounds.
+        let v = unsafe { _mm256_loadu_ps(logits.as_ptr().add(i)) };
+        let live = _mm256_movemask_ps(finite_lanes(v));
+        // SAFETY: `bins` holds exactly the eight lanes of the conversion.
+        unsafe { _mm256_storeu_si256(bins.as_mut_ptr().cast(), bins_of(v)) };
+        for (lane, &bin) in bins.iter().take(8).enumerate() {
+            if live & (1 << lane) != 0 {
+                // SAFETY: the float clamp bounds `bin` to `0..=TOPP_LAST_BIN`.
+                unsafe { *counts.get_unchecked_mut(bin as usize) += 1 };
+            }
+        }
+        i += 8;
+    }
+    while i < logits.len() {
+        let l = logits[i];
+        if l.is_finite() {
+            // SAFETY: `topp_bin` clamps to `0..=TOPP_LAST_BIN`.
+            unsafe { *counts.get_unchecked_mut(topp_bin(l, lo, inv_width)) += 1 };
+        }
+        i += 1;
+    }
+}
+
 /// Descending sort key for a finite `f32`: the order-reversed monotone `u32`
 /// image of its bits, so sorting by it ascending sorts the values descending.
 #[inline]
@@ -842,6 +1148,66 @@ fn key_logit(key: u32) -> f32 {
     let asc = !key;
     let bits = if asc & 0x8000_0000 != 0 { asc & 0x7fff_ffff } else { !asc };
     f32::from_bits(bits)
+}
+
+/// Turn sorted [`pack`]ed keys into descending `(id, weight)` candidates,
+/// eight exponentials at a time where AVX2 is available.
+///
+/// The returned `f64` is the exact mass of the candidates: it is accumulated in
+/// key order, so the value does not depend on the vectorization.
+#[expect(clippy::cast_possible_truncation, reason = "vocab < u32::MAX")]
+fn weighted_candidates(packed: &[u64], top: f32, inv_t: f32) -> (Vec<(u32, f32)>, f64) {
+    let mut cand = Vec::with_capacity(packed.len());
+    let mut sum = 0.0f64;
+    #[cfg(target_arch = "x86_64")]
+    if avx2_fma() {
+        // SAFETY: AVX2 and FMA are present (checked above).
+        unsafe { push_weights_avx2(packed, top, inv_t, &mut cand, &mut sum) };
+        return (cand, sum);
+    }
+    for p in packed {
+        let w = exp_fast((key_logit((p >> 32) as u32) - top) * inv_t);
+        sum += f64::from(w);
+        cand.push((*p as u32, w));
+    }
+    (cand, sum)
+}
+
+/// Eight-wide [`weighted_candidates`]. The keys are unpacked one by one (bit
+/// extraction on a `u64` is cheaper than a wide gather), the exponentials run
+/// vectorized.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+#[expect(clippy::cast_possible_truncation, reason = "vocab < u32::MAX")]
+unsafe fn push_weights_avx2(
+    packed: &[u64],
+    top: f32,
+    inv_t: f32,
+    cand: &mut Vec<(u32, f32)>,
+    sum: &mut f64,
+) {
+    use core::arch::x86_64::{_mm256_loadu_ps, _mm256_storeu_ps};
+    let mut x = [0f32; 8];
+    let mut w = [0f32; 8];
+    let mut i = 0usize;
+    while i + 8 <= packed.len() {
+        for (k, lane) in x.iter_mut().enumerate() {
+            *lane = (key_logit((packed[i + k] >> 32) as u32) - top) * inv_t;
+        }
+        // SAFETY: `x` and `w` hold exactly eight `f32` lanes each.
+        let e = exp8_avx2(unsafe { _mm256_loadu_ps(x.as_ptr()) });
+        unsafe { _mm256_storeu_ps(w.as_mut_ptr(), e) };
+        for (k, &weight) in w.iter().enumerate() {
+            *sum += f64::from(weight);
+            cand.push((packed[i + k] as u32, weight));
+        }
+        i += 8;
+    }
+    for p in &packed[i..] {
+        let weight = exp_fast((key_logit((p >> 32) as u32) - top) * inv_t);
+        *sum += f64::from(weight);
+        cand.push((*p as u32, weight));
+    }
 }
 
 /// Collect every finite token with a logit of at least `thr` into `out`.
@@ -878,14 +1244,34 @@ unsafe fn collect_topp_avx2(logits: &[f32], thr: f32, out: &mut Vec<u64>) {
     let vthr = _mm256_set1_ps(thr);
     // `>= thr` plus `<= f32::MAX` rejects NaN (unordered) and `+inf`.
     let vmax = _mm256_set1_ps(f32::MAX);
-    let mut i = 0usize;
-    while i + 8 <= logits.len() {
-        let v = unsafe { _mm256_loadu_ps(logits.as_ptr().add(i)) };
-        let mask = _mm256_and_ps(
+    let mask_of = |v: core::arch::x86_64::__m256| {
+        _mm256_and_ps(
             _mm256_cmp_ps(v, vthr, _CMP_GE_OQ),
             _mm256_cmp_ps(v, vmax, _CMP_LE_OQ),
-        );
-        let mut bits = _mm256_movemask_ps(mask);
+        )
+    };
+    let mut i = 0usize;
+    // Four vectors per iteration: the 32-bit mask skips 32 logits at a time,
+    // which is most of the pass when the cutoff keeps a small nucleus.
+    while i + 32 <= logits.len() {
+        let mut bits = 0u32;
+        for k in 0..4 {
+            // SAFETY: `i + 32 <= len`, so all four vectors are in bounds.
+            let v = unsafe { _mm256_loadu_ps(logits.as_ptr().add(i + 8 * k)) };
+            bits |= _mm256_movemask_ps(mask_of(v)).cast_unsigned() << (8 * k);
+        }
+        while bits != 0 {
+            let lane = bits.trailing_zeros() as usize;
+            bits &= bits - 1;
+            let j = i + lane;
+            out.push(pack(logits[j], j as u32));
+        }
+        i += 32;
+    }
+    while i + 8 <= logits.len() {
+        // SAFETY: `i + 8 <= len`, so the eight lanes are in bounds.
+        let v = unsafe { _mm256_loadu_ps(logits.as_ptr().add(i)) };
+        let mut bits = _mm256_movemask_ps(mask_of(v));
         while bits != 0 {
             let lane = bits.trailing_zeros() as usize;
             bits &= bits - 1;
@@ -923,11 +1309,95 @@ fn finite_candidates(logits: &[f32]) -> Vec<(u32, f32)> {
         .collect()
 }
 
-/// All finite logits as candidates, in descending order.
-fn all_candidates(logits: &[f32]) -> Vec<(u32, f32)> {
-    let mut cand = finite_candidates(logits);
-    cand.sort_unstable_by(desc_cmp);
-    cand
+/// Collect `(id, weight)` for every finite token above `floor` whose weight is
+/// at least `min_p` — the min-p set, with no ordering pass over the vocabulary.
+///
+/// `floor` is the logit floor [`min_p_floor`] derives for the same `min_p`, so
+/// the vector scan and this filter agree on which tokens can survive; the exact
+/// weight comparison is repeated here so a rounding step at the floor can only
+/// ever drop a token from the wide side.
+fn collect_min_p(
+    logits: &[f32],
+    max: f32,
+    inv_t: f32,
+    floor: f32,
+    min_p: f32,
+    out: &mut Vec<(u32, f32)>,
+) {
+    #[cfg(target_arch = "x86_64")]
+    if avx2() {
+        // SAFETY: AVX2 is present (checked above).
+        unsafe { collect_min_p_avx2(logits, max, inv_t, floor, min_p, out) };
+        return;
+    }
+    collect_min_p_scalar(logits, max, inv_t, floor, min_p, out);
+}
+
+fn collect_min_p_scalar(
+    logits: &[f32],
+    max: f32,
+    inv_t: f32,
+    floor: f32,
+    min_p: f32,
+    out: &mut Vec<(u32, f32)>,
+) {
+    push_min_p(logits, 0, max, inv_t, floor, min_p, out);
+}
+
+/// The min-p filter for one run of logits, whose first id is `offset`.
+#[expect(clippy::cast_possible_truncation, reason = "vocab < u32::MAX")]
+fn push_min_p(
+    logits: &[f32],
+    offset: usize,
+    max: f32,
+    inv_t: f32,
+    floor: f32,
+    min_p: f32,
+    out: &mut Vec<(u32, f32)>,
+) {
+    for (k, &l) in logits.iter().enumerate() {
+        if l.is_finite() && l >= floor {
+            let w = exp_fast((l - max) * inv_t);
+            if w >= min_p {
+                out.push(((offset + k) as u32, w));
+            }
+        }
+    }
+}
+
+/// Eight-wide [`collect_min_p_scalar`]: the vector comparison only skips whole
+/// vectors that hold no candidate, so the weights and the exact min-p test stay
+/// scalar and bit-identical to the reference.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn collect_min_p_avx2(
+    logits: &[f32],
+    max: f32,
+    inv_t: f32,
+    floor: f32,
+    min_p: f32,
+    out: &mut Vec<(u32, f32)>,
+) {
+    use core::arch::x86_64::{
+        _mm256_and_ps, _mm256_cmp_ps, _mm256_loadu_ps, _mm256_movemask_ps, _mm256_set1_ps,
+        _CMP_GE_OQ,
+    };
+    let vfloor = _mm256_set1_ps(floor);
+    let mut i = 0usize;
+    while i + 8 <= logits.len() {
+        // SAFETY: `i + 8 <= len`, so the eight lanes are in bounds.
+        let v = unsafe { _mm256_loadu_ps(logits.as_ptr().add(i)) };
+        // `>= floor` rejects NaN; `finite_lanes` rejects the infinities.
+        let any = _mm256_movemask_ps(_mm256_and_ps(
+            _mm256_cmp_ps(v, vfloor, _CMP_GE_OQ),
+            finite_lanes(v),
+        ));
+        if any != 0 {
+            push_min_p(&logits[i..i + 8], i, max, inv_t, floor, min_p, out);
+        }
+        i += 8;
+    }
+    push_min_p(&logits[i..], i, max, inv_t, floor, min_p, out);
 }
 
 /// Return the `k` highest finite logits in descending order. Small `k` uses
@@ -1102,12 +1572,58 @@ fn argmax_finite(logits: &[f32]) -> Option<usize> {
 /// The select-plus-`max` shape is what lets the optimizer turn the scan into
 /// a vector reduction; an `if l.is_finite() && l > best` guard stays scalar.
 fn finite_max(logits: &[f32]) -> Option<f32> {
+    #[cfg(target_arch = "x86_64")]
+    let best = if avx2() {
+        // SAFETY: AVX2 is present (checked above).
+        unsafe { finite_max_avx2(logits) }
+    } else {
+        finite_max_scalar(logits)
+    };
+    #[cfg(not(target_arch = "x86_64"))]
+    let best = finite_max_scalar(logits);
+    (best > f32::NEG_INFINITY).then_some(best)
+}
+
+fn finite_max_scalar(logits: &[f32]) -> f32 {
     let mut best = f32::NEG_INFINITY;
     for &l in logits {
         let v = if l.is_finite() { l } else { f32::NEG_INFINITY };
         best = best.max(v);
     }
-    (best > f32::NEG_INFINITY).then_some(best)
+    best
+}
+
+/// Eight-wide [`finite_max_scalar`]: non-finite lanes are replaced by `-inf`
+/// with a blend, so `NaN` and the infinities can never become the maximum and
+/// the reduction stays a plain `max` chain.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn finite_max_avx2(logits: &[f32]) -> f32 {
+    use core::arch::x86_64::{
+        _mm256_blendv_ps, _mm256_loadu_ps, _mm256_max_ps, _mm256_set1_ps, _mm256_storeu_ps,
+    };
+    let neg_inf = _mm256_set1_ps(f32::NEG_INFINITY);
+    let mut acc = neg_inf;
+    let mut i = 0usize;
+    while i + 8 <= logits.len() {
+        // SAFETY: `i + 8 <= len`, so the eight lanes are in bounds.
+        let v = unsafe { _mm256_loadu_ps(logits.as_ptr().add(i)) };
+        acc = _mm256_max_ps(acc, _mm256_blendv_ps(neg_inf, v, finite_lanes(v)));
+        i += 8;
+    }
+    let mut lanes = [0f32; 8];
+    // SAFETY: `lanes` holds exactly the eight lanes of the accumulator.
+    unsafe { _mm256_storeu_ps(lanes.as_mut_ptr(), acc) };
+    let mut best = f32::NEG_INFINITY;
+    for &v in &lanes {
+        best = best.max(v);
+    }
+    while i < logits.len() {
+        let l = logits[i];
+        best = best.max(if l.is_finite() { l } else { f32::NEG_INFINITY });
+        i += 1;
+    }
+    best
 }
 
 /// Lane-parallel argmax. Each lane keeps the first strict maximum on its
@@ -1254,6 +1770,26 @@ mod tests {
             &logits,
             200,
         );
+        // min-p alone: a weight floor over the whole vocabulary, which used to
+        // order all 200k logits before picking.
+        let min_p_only = Sampler {
+            top_k: 0,
+            top_p: 1.0,
+            min_p: 0.05,
+            temperature: 0.8,
+        };
+        bench_sample_case("min_p_005", &min_p_only, &logits, 200);
+
+        // The same configuration through the pre-optimization path: order the
+        // whole vocabulary, weight it, then truncate. Timed in the same process
+        // so the comparison does not see machine load.
+        let mut sink = reference_nucleus(&logits, &min_p_only).len() as u64;
+        let t0 = Instant::now();
+        for _ in 0..20 {
+            sink = sink.wrapping_add(reference_nucleus(&logits, &min_p_only).len() as u64);
+        }
+        let per_op = t0.elapsed().as_secs_f64() * 1e6 / 20.0;
+        println!("BENCH sampler/min_p_005_full_sort: {per_op:.1} us/op (sink {sink})");
 
         let recent: Vec<u32> = (0..64u32)
             .map(|i| i.wrapping_mul(2_654_435_761) % N32)
@@ -1357,6 +1893,266 @@ mod tests {
         }
         let mean = sum / f64::from(n);
         assert!((mean - 0.5).abs() < 0.005, "mean {mean} is not ~0.5");
+    }
+
+    #[test]
+    #[expect(
+        clippy::float_cmp,
+        reason = "the point is that two seeds never repeat a value exactly"
+    )]
+    fn rng_seeds_give_distinct_streams() {
+        // `seed | 1` made 0/1 and 2/3 the same stream: every seed up to 8 must
+        // start its own sequence, and none may hit the stuck-at-zero state.
+        let mut seen: Vec<Vec<f32>> = Vec::new();
+        for seed in 0..8u64 {
+            let mut rng = Rng::new(seed);
+            let stream: Vec<f32> = (0..4).map(|_| rng.uniform()).collect();
+            assert!(
+                stream.iter().all(|u| (0.0..1.0).contains(u)),
+                "seed {seed} produced {stream:?}"
+            );
+            assert!(
+                !seen.contains(&stream),
+                "seed {seed} repeats an earlier stream: {stream:?}"
+            );
+            seen.push(stream);
+        }
+        // A stream must also not collapse to a constant.
+        let mut rng = Rng::new(2);
+        let first = rng.uniform();
+        assert!(
+            (0..16).any(|_| rng.uniform() != first),
+            "seed 2 is constant"
+        );
+    }
+
+    #[test]
+    fn rng_seed_zero_is_not_a_fixed_point() {
+        // xorshift stays on zero forever, so `new` must never hand it a zero
+        // state, whatever the seed.
+        for seed in [0u64, 1, u64::MAX, 0x9e37_79b9_7f4a_7c15] {
+            let rng = Rng::new(seed);
+            assert_ne!(rng.0, 0, "seed {seed} produced a zero state");
+        }
+    }
+
+    #[test]
+    fn zero_target_never_selects_a_zero_weight_token() {
+        // The leading entries are impossible: NaN and the infinities are not
+        // logits at all, and -1000 / -500 sit so far below the maximum that
+        // their weights underflow to zero. Token 5 is the first real one.
+        let logits = [
+            f32::NAN,
+            f32::INFINITY,
+            f32::NEG_INFINITY,
+            -1000.0,
+            -500.0,
+            3.0,
+            1.0,
+            0.5,
+        ];
+        let max = finite_max(&logits).expect("finite logits");
+        for inv_t in [1.0f32, 0.5, 2.0] {
+            for target in [0.0f32, -0.0] {
+                assert_eq!(draw_weights(&logits, max, inv_t, target), 5);
+                assert_eq!(draw_weights_scalar(&logits, max, inv_t, target), 5);
+            }
+            // A zero-sum block (the whole array underflows except one token)
+            // must be skipped for the same reason.
+            let mut blocks = [0.0f32; DRAW_BLOCKS];
+            let nblocks = logits.len().div_ceil(DRAW_BLOCK);
+            let blocks = &mut blocks[..nblocks];
+            let total = fill_block_sums(&logits, max, inv_t, blocks);
+            assert_eq!(draw_from_blocks(&logits, max, inv_t, blocks, 0.0), 5);
+            assert!(total > 0.0);
+        }
+        // Same through the public entry point, whose uniform can be exactly
+        // 0.0: no draw of a long run may land on a zero-weight token.
+        let mut long = vec![0.0f32; 1000];
+        long[0] = f32::NAN;
+        long[1] = f32::INFINITY;
+        long[2] = f32::NEG_INFINITY;
+        for l in &mut long[3..900] {
+            *l = -1000.0;
+        }
+        let s = Sampler::default();
+        let mut rng = Rng::new(0);
+        for _ in 0..256 {
+            let id = s.sample(&long, &mut rng) as usize;
+            assert!(
+                long[id].is_finite() && long[id] > -100.0,
+                "picked impossible token {id} (logit {})",
+                long[id]
+            );
+        }
+    }
+
+    #[test]
+    fn block_draw_matches_scalar_reference() {
+        // Every boundary is at least 1/600 apart while the running sum only
+        // differs between the two paths by a couple of f32 ulps, so both must
+        // agree on every target, including 0.0 and the full mass.
+        let logits = vec![0.0f32; 600];
+        let (max, inv_t) = (0.0f32, 1.0f32);
+        let nblocks = logits.len().div_ceil(DRAW_BLOCK);
+        let mut blocks = [0.0f32; DRAW_BLOCKS];
+        let blocks = &mut blocks[..nblocks];
+        let total = fill_block_sums(&logits, max, inv_t, blocks);
+        assert_eq!(total, 600.0, "flat weights must sum exactly");
+        let mut targets = vec![0.0f32, f32::MIN_POSITIVE, total * 0.5, total];
+        for i in 0..600u16 {
+            let t = f32::from(i);
+            targets.push(t + 0.25);
+            targets.push(t + 0.5);
+            targets.push(t + 0.75);
+        }
+        for target in targets {
+            let want = draw_weights_scalar(&logits, max, inv_t, target);
+            assert_eq!(
+                draw_from_blocks(&logits, max, inv_t, blocks, target),
+                want,
+                "target {target} differs from the sequential walk"
+            );
+        }
+
+        // A peaked vocabulary exercises the block walk with weights that span
+        // seven orders of magnitude.
+        let peaked: Vec<f32> = (0..512u16).map(|i| -f32::from(i) * 0.01).collect();
+        let max = finite_max(&peaked).expect("finite logits");
+        let nblocks = peaked.len().div_ceil(DRAW_BLOCK);
+        let mut blocks = [0.0f32; DRAW_BLOCKS];
+        let blocks = &mut blocks[..nblocks];
+        let total = fill_block_sums(&peaked, max, inv_t, blocks);
+        let mut rng = Rng::new(0x5eed);
+        for _ in 0..512 {
+            let target = rng.uniform() * total;
+            let want = draw_weights_scalar(&peaked, max, inv_t, target);
+            assert_eq!(
+                draw_from_blocks(&peaked, max, inv_t, blocks, target),
+                want,
+                "target {target} differs on a peaked vocabulary"
+            );
+        }
+    }
+
+    #[test]
+    fn block_sums_match_the_scalar_sum() {
+        // The vectorized block pass sums in a different order than the scalar
+        // walk. Both are f32 sums of up to 200k terms, so the meaningful
+        // reference is the f64 total of the same weights: block sums keep the
+        // per-block partials short, so they must stay well inside f32
+        // accumulation error, and no block may pick up a non-finite value from
+        // a `NaN` or an infinity in the vocabulary.
+        for n in [8usize, 255, 256, 257, 4095, 200_064] {
+            let mut logits = bench_logits(n);
+            if n > 3 {
+                logits[1] = f32::NAN;
+                logits[2] = f32::INFINITY;
+                logits[3] = f32::NEG_INFINITY;
+            }
+            let max = finite_max(&logits).expect("finite logits");
+            for inv_t in [0.5f32, 1.0, 3.0] {
+                let nblocks = n.div_ceil(DRAW_BLOCK);
+                let mut blocks = [0.0f32; DRAW_BLOCKS];
+                let blocks = &mut blocks[..nblocks];
+                let fast = fill_block_sums(&logits, max, inv_t, blocks);
+                let exact: f64 = logits
+                    .iter()
+                    .filter(|l| l.is_finite())
+                    .map(|&l| f64::from(exp_fast((l - max) * inv_t)))
+                    .sum();
+                let rel = (f64::from(fast) - exact).abs() / exact;
+                assert!(
+                    rel < 5e-5,
+                    "n {n} inv_t {inv_t}: block sums {fast} vs exact {exact} (rel {rel})"
+                );
+                // The scalar walk is the one that drifts on a long vocabulary.
+                let scalar = exp_sum_scalar(&logits, max, inv_t);
+                println!(
+                    "BENCH block sums n={n} inv_t={inv_t}: block rel {rel:.2e}, scalar rel {:.2e}",
+                    (f64::from(scalar) - exact).abs() / exact
+                );
+                for &sum in blocks.iter() {
+                    assert!(sum.is_finite() && sum >= 0.0, "bad block sum {sum}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn top_k_at_or_above_the_vocabulary_is_a_no_op() {
+        // `top_k >= vocab` keeps everything, so it must behave like top-k off
+        // and still never pick a non-finite token.
+        let logits = [0.5f32, f32::NAN, 2.5, f32::INFINITY, 1.0, f32::NEG_INFINITY];
+        let s = Sampler {
+            top_k: 100,
+            top_p: 1.0,
+            min_p: 0.0,
+            temperature: 1.0,
+        };
+        let mut rng = Rng::new(4);
+        let mut seen = [false; 6];
+        for _ in 0..512 {
+            let id = s.sample(&logits, &mut rng) as usize;
+            assert!(logits[id].is_finite(), "picked non-finite token {id}");
+            seen[id] = true;
+        }
+        assert!(
+            seen[0] && seen[2] && seen[4],
+            "missing a finite token: {seen:?}"
+        );
+    }
+
+    #[test]
+    fn min_p_only_path_keeps_exactly_the_min_p_set() {
+        // With top-p off, a token survives exactly when its weight reaches
+        // `min_p` times the top weight. The fast path filters on that floor,
+        // so it has to agree with the full reference set, token for token.
+        let logits = test_logits(4096);
+        let t = 0.7f32;
+        let inv_t = 1.0 / t;
+        let max = finite_max(&logits).expect("finite logits");
+        for min_p in [0.001f32, 0.05, 0.2, 0.5, 1.0, 2.0] {
+            let s = Sampler {
+                top_k: 0,
+                top_p: 1.0,
+                min_p,
+                temperature: t,
+            };
+            let thresh = min_p.min(1.0);
+            let mut cand = Vec::new();
+            collect_min_p(
+                &logits,
+                max,
+                inv_t,
+                min_p_floor(max, t, min_p),
+                thresh,
+                &mut cand,
+            );
+            let mut got: Vec<u32> = cand.iter().map(|c| c.0).collect();
+            got.sort_unstable();
+
+            let mut want: Vec<u32> = logits
+                .iter()
+                .enumerate()
+                .filter_map(|(i, &l)| {
+                    let w = exp_fast((l - max) * inv_t);
+                    (l.is_finite() && w >= thresh).then_some(u32::try_from(i).expect("small"))
+                })
+                .collect();
+            want.sort_unstable();
+            assert!(!want.is_empty(), "min_p {min_p} emptied the reference set");
+            assert_eq!(got, want, "min_p {min_p}");
+            // Every draw lands inside that set.
+            let mut rng = Rng::new(u64::from(min_p.to_bits()));
+            for _ in 0..64 {
+                let id = s.sample(&logits, &mut rng);
+                assert!(
+                    want.binary_search(&id).is_ok(),
+                    "min_p {min_p}: drew {id} outside the min-p set"
+                );
+            }
+        }
     }
 
     #[test]
@@ -1476,6 +2272,13 @@ mod tests {
     /// when it has to order the whole vocabulary: every finite logit sorted by
     /// value, weights from the exact vocabulary maximum, exact denominator,
     /// then the same top-p/min-p truncation the histogram path ends with.
+    /// Every finite logit as a candidate, in descending order.
+    fn all_candidates(logits: &[f32]) -> Vec<(u32, f32)> {
+        let mut cand = finite_candidates(logits);
+        cand.sort_unstable_by(desc_cmp);
+        cand
+    }
+
     fn reference_nucleus(logits: &[f32], s: &Sampler) -> Vec<(u32, f32)> {
         let t = s.temperature;
         let mut cand = all_candidates(logits);
@@ -2023,6 +2826,171 @@ mod tests {
         let mut rng = Rng::new(99);
         let tok = s.sample(&logits, &mut rng);
         assert!((tok as usize) < logits.len());
+    }
+
+    #[test]
+    fn min_p_only_path_samples_the_full_sort_nucleus() {
+        // The fast path filters the vocabulary by weight instead of ordering
+        // it. The set it keeps has to be the one the full sort keeps, so the
+        // distribution over logit values is identical: total variation zero.
+        for (name, logits) in nucleus_test_cases() {
+            for &temperature in &[0.3f32, 0.8, 1.5] {
+                for &min_p in &[0.001f32, 0.02, 0.05, 0.5, 1.0] {
+                    let s = Sampler {
+                        top_k: 0,
+                        top_p: 1.0,
+                        min_p,
+                        temperature,
+                    };
+                    let max = finite_max(&logits).expect("finite logit");
+                    let inv_t = (1.0 / temperature).min(f32::MAX);
+                    let mut got = Vec::new();
+                    collect_min_p(
+                        &logits,
+                        max,
+                        inv_t,
+                        min_p_floor(max, temperature, min_p),
+                        min_p.min(1.0),
+                        &mut got,
+                    );
+                    let want = reference_nucleus(&logits, &s);
+                    assert!(!want.is_empty(), "{name} min_p {min_p} reference is empty");
+                    let tv = total_variation(
+                        &value_probs(&logits, &got, temperature),
+                        &value_probs(&logits, &want, temperature),
+                    );
+                    assert!(
+                        tv <= 1e-6,
+                        "{name} t {temperature} min_p {min_p}: total variation {tv} \
+                         over {} vs {} tokens",
+                        got.len(),
+                        want.len()
+                    );
+                    // The draws stay inside that set.
+                    let mut inside = vec![false; logits.len()];
+                    for c in &got {
+                        inside[c.0 as usize] = true;
+                    }
+                    let mut rng = Rng::new(0x5eed_1234);
+                    for _ in 0..32 {
+                        let id = s.sample(&logits, &mut rng) as usize;
+                        assert!(inside[id], "{name} min_p {min_p}: drew {id} outside the set");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn top_p_zero_keeps_only_the_top_token() {
+        // `top_p = 0` is the degenerate nucleus: one token, the first maximum.
+        let logits = [0.5f32, 3.0, 1.5, -2.0, 3.0];
+        let s = Sampler {
+            top_k: 0,
+            top_p: 0.0,
+            min_p: 0.0,
+            temperature: 1.0,
+        };
+        let mut rng = Rng::new(21);
+        for _ in 0..200 {
+            // Ties at the maximum both survive; nothing below them does.
+            let id = s.sample(&logits, &mut rng);
+            assert!(id == 1 || id == 4, "top_p 0 returned {id}");
+        }
+        // A unique maximum comes back every time.
+        let logits = [0.5f32, 3.0, 1.5];
+        for _ in 0..200 {
+            assert_eq!(s.sample(&logits, &mut rng), 1);
+        }
+        // The nucleus itself is a single token whatever min-p says.
+        let nuc = s.topp_nucleus(&logits, 1.0);
+        assert_eq!(nuc.len(), 1, "nucleus {nuc:?}");
+    }
+
+    #[test]
+    fn single_token_vocabulary_always_returns_that_token() {
+        let logits = [2.5f32];
+        let configs = [
+            Sampler::default(),
+            Sampler {
+                top_k: 0,
+                top_p: 0.9,
+                min_p: 0.0,
+                temperature: 0.8,
+            },
+            Sampler {
+                top_k: 1,
+                top_p: 1.0,
+                min_p: 0.0,
+                temperature: 0.8,
+            },
+            Sampler {
+                top_k: 64,
+                top_p: 0.5,
+                min_p: 0.1,
+                temperature: 0.8,
+            },
+            Sampler {
+                top_k: 0,
+                top_p: 0.0,
+                min_p: 1.0,
+                temperature: 1e30,
+            },
+            Sampler {
+                top_k: 0,
+                top_p: 1.0,
+                min_p: 0.0,
+                temperature: 0.0,
+            },
+        ];
+        for s in configs {
+            let mut rng = Rng::new(3);
+            for _ in 0..32 {
+                assert_eq!(s.sample(&logits, &mut rng), 0, "{s:?}");
+            }
+        }
+        // A single non-finite logit has no distribution; token 0 is the answer.
+        let bad = [f32::NAN];
+        for s in [Sampler::default(), Sampler { temperature: 0.0, ..Sampler::default() }] {
+            assert_eq!(s.sample(&bad, &mut Rng::new(1)), 0);
+        }
+    }
+
+    #[test]
+    fn huge_temperature_with_a_nucleus_stays_finite() {
+        // `t = 1e30` flattens every weight to 1.0 and drives `1/t` into the
+        // subnormal range, so the histogram path has to stay finite and keep
+        // its cut inside the vocabulary.
+        let logits = test_logits(512);
+        for &top_p in &[0.01f32, 0.5, 0.9, 0.999] {
+            for &min_p in &[0.0f32, 0.05] {
+                let s = Sampler {
+                    top_k: 0,
+                    top_p,
+                    min_p,
+                    temperature: 1e30,
+                };
+                let nuc = s.topp_nucleus(&logits, 1e30);
+                assert!(!nuc.is_empty(), "top_p {top_p} min_p {min_p} emptied the nucleus");
+                for c in &nuc {
+                    let i = c.0 as usize;
+                    assert!(i < logits.len(), "id {i} outside the vocabulary");
+                    assert!(c.1.is_finite(), "weight {} is not finite", c.1);
+                    assert!(c.1 >= 0.0, "weight {} is negative", c.1);
+                }
+                let mut seen = std::collections::BTreeSet::new();
+                let mut rng = Rng::new(0x00ab_cdef);
+                for _ in 0..64 {
+                    let id = s.sample(&logits, &mut rng);
+                    assert!((id as usize) < logits.len());
+                    seen.insert(id);
+                }
+                assert!(
+                    seen.len() > 1,
+                    "top_p {top_p} min_p {min_p}: a flat distribution collapsed to one token"
+                );
+            }
+        }
     }
 
 }
